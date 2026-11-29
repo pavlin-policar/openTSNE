@@ -1,3 +1,4 @@
+import copy
 import inspect
 import logging
 import pickle
@@ -1112,6 +1113,183 @@ class TestTSNEEmebedding(unittest.TestCase):
         self.assertEqual(restored.dof_, 5)
         partial = restored.prepare_partial(np.random.randn(5, 4))
         self.assertEqual(partial.gradient_descent_params["dof"], 5)
+
+
+class TestEmbeddingCopy(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.RandomState(4)
+        cls.x = rng.randn(100, 4)
+        cls.x_new = rng.randn(20, 4)
+        cls.embedding = TSNE(
+            early_exaggeration_iter=3, n_iter=7, random_state=4
+        ).fit(cls.x)
+        cls.partial_embedding = cls.embedding.prepare_partial(cls.x_new).optimize(3)
+
+    @staticmethod
+    def gains(embedding):
+        return embedding.optimizer.optimizers["embedding"].gains
+
+    def test_deepcopy_can_be_optimized_and_transformed(self):
+        copied = copy.deepcopy(self.embedding)
+
+        self.assertIsInstance(copied, TSNEEmbedding)
+        np.testing.assert_array_equal(copied, self.embedding)
+        self.assertFalse(np.shares_memory(copied, self.embedding))
+        self.assertEqual(copied.optimization_iters_, 10)
+        self.assertEqual(copied.kl_divergence_, self.embedding.kl_divergence_)
+        self.assertEqual(copied.random_state, 4)
+        self.assertEqual(
+            copied.gradient_descent_params, self.embedding.gradient_descent_params
+        )
+
+        np.testing.assert_array_almost_equal(
+            copied.optimize(5), self.embedding.optimize(5)
+        )
+        np.testing.assert_array_almost_equal(
+            copied.transform(self.x_new), self.embedding.transform(self.x_new)
+        )
+
+    def test_deepcopy_duplicates_affinities_and_optimizer(self):
+        copied = copy.deepcopy(self.embedding)
+
+        self.assertIsNot(copied.affinities, self.embedding.affinities)
+        self.assertIsNot(copied.affinities.P, self.embedding.affinities.P)
+        np.testing.assert_array_equal(
+            copied.affinities.P.toarray(), self.embedding.affinities.P.toarray()
+        )
+        self.assertIsNot(copied.optimizer, self.embedding.optimizer)
+        self.assertFalse(
+            np.shares_memory(self.gains(copied), self.gains(self.embedding))
+        )
+        np.testing.assert_array_equal(
+            self.gains(copied), self.gains(self.embedding)
+        )
+
+    def test_shallow_copy_shares_affinities_but_not_optimizer(self):
+        for name, make in [("copy.copy", copy.copy), ("copy", lambda e: e.copy())]:
+            with self.subTest(name):
+                copied = make(self.embedding)
+
+                self.assertIsInstance(copied, TSNEEmbedding)
+                np.testing.assert_array_equal(copied, self.embedding)
+                self.assertFalse(np.shares_memory(copied, self.embedding))
+                self.assertIs(copied.affinities, self.embedding.affinities)
+                self.assertIsNot(copied.optimizer, self.embedding.optimizer)
+                self.assertIsNot(
+                    copied.gradient_descent_params,
+                    self.embedding.gradient_descent_params,
+                )
+                self.assertEqual(
+                    copied.gradient_descent_params,
+                    self.embedding.gradient_descent_params,
+                )
+                self.assertEqual(copied.optimization_iters_, 10)
+
+                np.testing.assert_array_almost_equal(
+                    copied.optimize(5), self.embedding.optimize(5)
+                )
+                copied.transform(self.x_new)
+
+    def test_optimizing_copy_inplace_leaves_original_intact(self):
+        for name, make in [
+            ("copy.deepcopy", copy.deepcopy),
+            ("copy.copy", copy.copy),
+            ("copy", lambda e: e.copy()),
+        ]:
+            with self.subTest(name):
+                positions = np.array(self.embedding)
+                gains = self.gains(self.embedding).copy()
+
+                copied = make(self.embedding)
+                copied.optimize(5, inplace=True)
+
+                self.assertEqual(copied.optimization_iters_, 15)
+                self.assertFalse(np.array_equal(copied, positions))
+                np.testing.assert_array_equal(self.embedding, positions)
+                np.testing.assert_array_equal(self.gains(self.embedding), gains)
+                self.assertEqual(self.embedding.optimization_iters_, 10)
+
+    def test_copy_of_slice_carries_no_embedding_state(self):
+        # A slice no longer holds the points the affinities describe, so it
+        # stays a bare array, and copying it must keep working.
+        for name, make in [
+            ("copy.deepcopy", copy.deepcopy),
+            ("copy.copy", copy.copy),
+            ("copy", lambda e: e.copy()),
+        ]:
+            with self.subTest(name):
+                copied = make(self.embedding[:10])
+                np.testing.assert_array_equal(
+                    copied, np.asarray(self.embedding)[:10]
+                )
+                self.assertFalse(hasattr(copied, "affinities"))
+
+    def test_partial_pickling(self):
+        loaded = pickle.loads(pickle.dumps(self.partial_embedding))
+
+        self.assertIsInstance(loaded, PartialTSNEEmbedding)
+        np.testing.assert_array_equal(loaded, self.partial_embedding)
+        self.assertIsInstance(loaded.reference_embedding, TSNEEmbedding)
+        np.testing.assert_array_equal(loaded.reference_embedding, self.embedding)
+        self.assertEqual(loaded.optimization_iters_, 3)
+        self.assertEqual(loaded.dof_, self.partial_embedding.dof_)
+        self.assertEqual(loaded.kl_divergence_, self.partial_embedding.kl_divergence_)
+
+        np.testing.assert_array_almost_equal(
+            loaded.optimize(3), self.partial_embedding.optimize(3)
+        )
+
+    def test_partial_pickling_of_slice(self):
+        loaded = pickle.loads(pickle.dumps(self.partial_embedding[:5]))
+        np.testing.assert_array_equal(
+            loaded, np.asarray(self.partial_embedding)[:5]
+        )
+
+    def test_unpickling_partial_without_attributes(self):
+        # Pickles written before partial embeddings stored their attributes
+        # hold the array state alone.
+        array_state = np.ndarray.__reduce__(
+            self.partial_embedding.view(np.ndarray)
+        )[2]
+        restored = np.ndarray.__new__(PartialTSNEEmbedding, (0,))
+        restored.__setstate__(array_state)
+
+        np.testing.assert_array_equal(restored, self.partial_embedding)
+
+    def test_partial_deepcopy(self):
+        copied = copy.deepcopy(self.partial_embedding)
+
+        self.assertIsInstance(copied, PartialTSNEEmbedding)
+        np.testing.assert_array_equal(copied, self.partial_embedding)
+        self.assertFalse(np.shares_memory(copied, self.partial_embedding))
+        self.assertIsNot(copied.reference_embedding, self.embedding)
+        np.testing.assert_array_equal(copied.reference_embedding, self.embedding)
+        self.assertIsNot(copied.P, self.partial_embedding.P)
+        self.assertIsNot(copied.optimizer, self.partial_embedding.optimizer)
+        self.assertEqual(copied.optimization_iters_, 3)
+
+        np.testing.assert_array_almost_equal(
+            copied.optimize(3), self.partial_embedding.optimize(3)
+        )
+
+    def test_partial_shallow_copy(self):
+        for name, make in [("copy.copy", copy.copy), ("copy", lambda e: e.copy())]:
+            with self.subTest(name):
+                copied = make(self.partial_embedding)
+
+                self.assertIsInstance(copied, PartialTSNEEmbedding)
+                np.testing.assert_array_equal(copied, self.partial_embedding)
+                self.assertFalse(np.shares_memory(copied, self.partial_embedding))
+                self.assertIs(copied.reference_embedding, self.embedding)
+                self.assertIs(copied.P, self.partial_embedding.P)
+                self.assertIsNot(copied.optimizer, self.partial_embedding.optimizer)
+                self.assertEqual(copied.optimization_iters_, 3)
+
+                positions = np.array(self.partial_embedding)
+                copied.optimize(3, inplace=True)
+                np.testing.assert_array_equal(self.partial_embedding, positions)
+                self.assertEqual(self.partial_embedding.optimization_iters_, 3)
 
 
 class TestPrecomputedDistanceMatrices(unittest.TestCase):

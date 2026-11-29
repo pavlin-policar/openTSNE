@@ -1,3 +1,4 @@
+import copy
 import inspect
 import logging
 import multiprocessing
@@ -107,11 +108,6 @@ def _snapshot_embedding(embedding, dof, optimization_iters):
     the parameter dict are copied, since the running optimization mutates them.
     """
     snapshot = embedding.copy()
-    snapshot.__dict__.update(getattr(embedding, "__dict__", {}))
-    if hasattr(embedding, "optimizer"):
-        snapshot.optimizer = embedding.optimizer.copy()
-    if hasattr(embedding, "gradient_descent_params"):
-        snapshot.gradient_descent_params = dict(embedding.gradient_descent_params)
     snapshot.dof_ = dof
     snapshot.optimization_iters_ = optimization_iters
     return snapshot
@@ -309,7 +305,51 @@ class OptimizationInterrupt(InterruptedError):
         self.final_embedding = final_embedding
 
 
-class PartialTSNEEmbedding(np.ndarray):
+class _EmbeddingArray(np.ndarray):
+    """An array whose explicit copies keep their instance attributes.
+
+    numpy copies the buffer and the type of an ``ndarray`` subclass, but not
+    its instance attributes. :meth:`copy`, ``copy.copy`` and ``copy.deepcopy``
+    carry them over. Views, slices and arithmetic results are left to numpy
+    and hold no attributes, since they no longer contain the points that the
+    attributes describe.
+    """
+
+    def copy(self, order="C"):
+        """Return a copy that can be optimized independently of the original.
+
+        The positions, the optimizer state and the parameter dict are copied.
+        All other attributes, such as the affinities, are shared with the
+        original. Use ``copy.deepcopy`` to duplicate those as well.
+
+        Parameters
+        ----------
+        order: str
+            The memory layout of the copy, as in :meth:`numpy.ndarray.copy`.
+
+        """
+        result = super().copy(order)
+        attributes = dict(self.__dict__)
+        if "optimizer" in attributes:
+            attributes["optimizer"] = attributes["optimizer"].copy()
+        if "gradient_descent_params" in attributes:
+            attributes["gradient_descent_params"] = dict(
+                attributes["gradient_descent_params"]
+            )
+        result.__dict__.update(attributes)
+        return result
+
+    def __copy__(self):
+        return self.copy()
+
+    def __deepcopy__(self, memo):
+        result = super().copy()
+        memo[id(self)] = result
+        result.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        return result
+
+
+class PartialTSNEEmbedding(_EmbeddingArray):
     """A partial t-SNE embedding.
 
     A partial embedding is created when we take an existing
@@ -607,6 +647,40 @@ class PartialTSNEEmbedding(np.ndarray):
 
         return embedding
 
+    # The numpy ndarray pickle state is a tuple of opaque values, so the
+    # instance attributes are appended to it as a single tagged dict.
+    _PICKLE_SENTINEL = "__openTSNE_PartialTSNEEmbedding__"
+    _PICKLE_VERSION = 1
+
+    def __reduce__(self):
+        state = super().__reduce__()
+        payload = {
+            "_sentinel": self._PICKLE_SENTINEL,
+            "_version": self._PICKLE_VERSION,
+            "attributes": dict(self.__dict__),
+        }
+        return state[0], state[1], state[2] + (payload,)
+
+    def __setstate__(self, state):
+        if (
+            isinstance(state[-1], dict)
+            and state[-1].get("_sentinel") == self._PICKLE_SENTINEL
+        ):
+            payload = state[-1]
+            version = payload.get("_version")
+            if version != 1:
+                raise ValueError(
+                    f"Unsupported PartialTSNEEmbedding pickle version: "
+                    f"{version!r}. This pickle was produced by a newer openTSNE."
+                )
+            self.__dict__.update(payload["attributes"])
+            super().__setstate__(state[:-1])
+            return
+
+        # Pickles written before the attributes were stored hold the array
+        # state alone
+        super().__setstate__(state)
+
     @property
     def kl_divergence(self):
         warnings.warn(
@@ -618,7 +692,7 @@ class PartialTSNEEmbedding(np.ndarray):
         return self.kl_divergence_
 
 
-class TSNEEmbedding(np.ndarray):
+class TSNEEmbedding(_EmbeddingArray):
     """A t-SNE embedding.
 
     Please see the :ref:`parameter-guide` for more information.
