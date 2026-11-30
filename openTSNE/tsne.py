@@ -1092,7 +1092,12 @@ class TSNEEmbedding(_EmbeddingArray):
         Parameters
         ----------
         X: np.ndarray
-            The data matrix to be added to the existing embedding.
+            The new samples, with shape ``(n_new, n_features)`` and the same
+            feature order as the reference data. If the reference embedding was
+            built with ``metric="precomputed"``, pass a distance matrix of shape
+            ``(n_new, n_reference)``. Rows correspond to new samples and columns
+            correspond to reference samples in the order used to fit the
+            embedding.
 
         perplexity: float
             Perplexity can be thought of as the continuous :math:`k` number of
