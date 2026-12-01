@@ -8,7 +8,7 @@ from scipy.spatial.distance import squareform, pdist
 from sklearn import datasets
 from sklearn.model_selection import train_test_split
 
-from openTSNE import affinity, nearest_neighbors
+from openTSNE import _tsne, affinity, nearest_neighbors
 from openTSNE.utils import is_package_installed
 from tests.test_tsne import check_mock_called_with_kwargs
 
@@ -338,6 +338,58 @@ class TestMultiscale(unittest.TestCase):
         ms = MultiscaleMixture(self.x, perplexities=perplexity)
         self.assertEqual(ms.perplexities, 30)
         self.assertEqual(ms.effective_perplexities_, [30])
+
+    def test_multiscale_mixture_resets_bounds_across_scales(self):
+        rng = np.random.default_rng(0)
+        x = rng.normal(scale=5.0, size=(120, 4))
+        knn = nearest_neighbors.Sklearn(x, k=75)
+        neighbors, distances = knn.build()
+
+        p_asc = np.asarray(
+            _tsne.compute_gaussian_perplexity(distances, np.array([5.0, 25.0]))
+        )
+        p_desc = np.asarray(
+            _tsne.compute_gaussian_perplexity(distances, np.array([25.0, 5.0]))
+        )
+        np.testing.assert_allclose(p_asc, p_desc, rtol=1e-10, atol=1e-12)
+
+        # Independent per-scale reference mixture
+        def solve_single_scale(d_row, perplexity):
+            lo, hi = -np.inf, np.inf
+            tau = 1.0
+            target = np.log(perplexity)
+            eps = np.finfo(np.float64).eps
+            for _ in range(200):
+                w = np.sqrt(tau) * np.exp(-0.5 * tau * d_row ** 2)
+                s = w.sum() + eps
+                p = w / s
+                entropy = 0.5 * tau * np.sum(p * d_row ** 2) + np.log(s) - 0.5 * np.log(tau)
+                diff = entropy - target
+                if abs(diff) <= 1e-8:
+                    break
+                if diff > 0:
+                    lo = tau
+                    tau = tau * 2.0 if np.isinf(hi) else 0.5 * (tau + hi)
+                else:
+                    hi = tau
+                    tau = tau / 2.0 if np.isinf(lo) else 0.5 * (tau + lo)
+            return np.sqrt(tau) * np.exp(-0.5 * tau * d_row ** 2)
+
+        expected = np.empty_like(distances)
+        for i in range(distances.shape[0]):
+            w = solve_single_scale(distances[i], 5.0) + solve_single_scale(distances[i], 25.0)
+            expected[i] = w / w.sum()
+
+        np.testing.assert_allclose(p_asc, expected, rtol=1e-10, atol=1e-12)
+
+        ms = MultiscaleMixture(x, perplexities=[5, 25], symmetrize=False)
+        rows = np.arange(x.shape[0])[:, None]
+        np.testing.assert_allclose(
+            ms.P.toarray()[rows, neighbors],
+            expected / x.shape[0],
+            rtol=1e-10,
+            atol=1e-12,
+        )
 
 
 class TestUniform(unittest.TestCase):
