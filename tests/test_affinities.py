@@ -1,4 +1,5 @@
 import logging
+import pickle
 import unittest
 from functools import partial
 from unittest.mock import patch
@@ -346,21 +347,21 @@ class TestMultiscale(unittest.TestCase):
         _, distances = knn.build()
 
         p_asc = np.asarray(
-            _tsne.compute_gaussian_perplexity(distances, np.array([5.0, 25.0]))
+            _tsne.compute_gaussian_perplexity(distances, np.array([5.0, 25.0]))[0]
         )
         p_desc = np.asarray(
-            _tsne.compute_gaussian_perplexity(distances, np.array([25.0, 5.0]))
+            _tsne.compute_gaussian_perplexity(distances, np.array([25.0, 5.0]))[0]
         )
         np.testing.assert_allclose(p_asc, p_desc, rtol=1e-10, atol=1e-12)
 
         for perplexity in [5.0, 25.0]:
             p_single = np.asarray(
-                _tsne.compute_gaussian_perplexity(distances, np.array([perplexity]))
+                _tsne.compute_gaussian_perplexity(distances, np.array([perplexity]))[0]
             )
             p_repeated = np.asarray(
                 _tsne.compute_gaussian_perplexity(
                     distances, np.array([perplexity, perplexity])
-                )
+                )[0]
             )
             np.testing.assert_allclose(p_repeated, p_single, rtol=1e-10, atol=1e-12)
 
@@ -549,3 +550,161 @@ class TestGenericAffinity(unittest.TestCase):
             for neighbor_method in ["annoy", "hnsw"]:
                 with self.assertRaisesRegex(ValueError, "does not support callable metrics"):
                     cls(self.x[:50], metric=metric, method=neighbor_method)
+
+
+class TestBandwidths(unittest.TestCase):
+    """The fitted Gaussian bandwidths ``betas_`` exposed by the affinities."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Unit scale, so that every kernel below is finite; NaN rows would
+        # compare equal and hide a mismatch
+        random_state = np.random.RandomState(0)
+        cls.x = random_state.normal(0, 1, (91, 4))
+        # Exact kNN, excluding each point itself
+        D = squareform(pdist(cls.x))
+        order = np.argsort(D, axis=1)[:, 1:]
+        cls.neighbors = order
+        cls.distances = np.take_along_axis(D, order, axis=1)
+
+    @staticmethod
+    def kernel_rows(betas, distances):
+        """Row-normalized exp(-beta_i d_ij^2)."""
+        K = np.exp(-betas[:, None] * distances ** 2)
+        K = K / K.sum(axis=1, keepdims=True)
+        assert np.all(np.isfinite(K))
+        return K
+
+    @staticmethod
+    def perplexity(rows):
+        return np.exp(-np.sum(rows * np.log(rows), axis=1))
+
+    def test_betas_reproduce_conditional_affinities(self):
+        k = 30
+        neighbors, distances = self.neighbors[:, :k], self.distances[:, :k]
+        P, betas, converged = affinity.joint_probabilities_nn(
+            neighbors, distances, [10],
+            symmetrize=False, normalization="point-wise", return_bandwidths=True,
+        )
+        self.assertEqual(betas.shape, (91, 1))
+        self.assertTrue(converged.all())
+
+        expected = self.kernel_rows(betas[:, 0], distances)
+        actual = np.take_along_axis(P.toarray(), neighbors, axis=1)
+        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-14)
+        np.testing.assert_allclose(self.perplexity(expected), 10, rtol=1e-6)
+
+    def test_default_return_is_unchanged(self):
+        P = affinity.joint_probabilities_nn(
+            self.neighbors[:, :30], self.distances[:, :30], [10]
+        )
+        self.assertEqual(P.shape, (91, 91))
+
+    def test_mixture_scales_are_fit_independently(self):
+        # Each scale's bisection must start from a fresh bracket, so the
+        # mixture's precisions equal those fit one scale at a time, in either
+        # order of the perplexities
+        distances = np.ascontiguousarray(self.distances[:, :60])
+        for perplexities in ([5.0, 20.0], [20.0, 5.0]):
+            _, tau, converged = _tsne.compute_gaussian_perplexity(
+                distances, np.array(perplexities)
+            )
+            self.assertTrue(np.asarray(converged).all())
+            for h, perplexity in enumerate(perplexities):
+                _, tau_single, _ = _tsne.compute_gaussian_perplexity(
+                    distances, np.array([perplexity])
+                )
+                np.testing.assert_allclose(
+                    np.asarray(tau)[:, h], np.asarray(tau_single)[:, 0], rtol=1e-12
+                )
+
+    def test_unconverged_bandwidths_match_returned_affinities(self):
+        distances = np.ascontiguousarray(self.distances[:, :30])
+        P, tau, converged = _tsne.compute_gaussian_perplexity(
+            distances, np.array([10.0]), max_iter=3
+        )
+        self.assertFalse(np.asarray(converged).any())
+        expected = self.kernel_rows(np.asarray(tau)[:, 0] / 2, distances)
+        np.testing.assert_allclose(np.asarray(P), expected, rtol=1e-10, atol=1e-14)
+
+    def test_perplexity_based(self):
+        aff = PerplexityBasedNN(self.x, perplexity=10)
+        self.assertEqual(aff.betas_.shape, (91,))
+        self.assertEqual(aff.bandwidth_converged_.shape, (91,))
+        self.assertTrue(aff.bandwidth_converged_.all())
+
+        # Same kNN graph, so the bandwidths match the direct computation
+        _, betas, _ = affinity.joint_probabilities_nn(
+            self.neighbors[:, :30], self.distances[:, :30], [10],
+            return_bandwidths=True,
+        )
+        np.testing.assert_allclose(aff.betas_, betas[:, 0], rtol=1e-12)
+
+    def test_set_perplexity_updates_betas(self):
+        aff = PerplexityBasedNN(self.x, perplexity=20)
+        betas_20 = aff.betas_.copy()
+        aff.set_perplexity(5)
+        # A smaller perplexity means narrower kernels, so larger betas
+        self.assertTrue(np.all(aff.betas_ > betas_20))
+
+    def test_to_new_does_not_change_betas(self):
+        aff = PerplexityBasedNN(self.x, perplexity=10)
+        betas = aff.betas_.copy()
+        aff.to_new(self.x[:10] + 1)
+        np.testing.assert_array_equal(aff.betas_, betas)
+
+    def test_gamma_smoothing_scales_betas(self):
+        plain = PerplexityBasedNN(self.x, perplexity=10)
+        smoothed = GammaSmoothedPerplexityNN(self.x, perplexity=10, gamma=0.7)
+        np.testing.assert_allclose(smoothed.betas_, 0.7 * plain.betas_, rtol=1e-12)
+        np.testing.assert_array_equal(
+            smoothed.bandwidth_converged_, plain.bandwidth_converged_
+        )
+
+    def test_multiscale_classes_agree(self):
+        mixture = MultiscaleMixture(self.x, perplexities=[5, 20])
+        averaged = Multiscale(self.x, perplexities=[5, 20])
+        for aff in (mixture, averaged):
+            self.assertEqual(aff.betas_.shape, (91, 2))
+            self.assertEqual(aff.bandwidth_converged_.shape, (91, 2))
+            self.assertTrue(aff.bandwidth_converged_.all())
+            self.assertTrue(np.all(aff.betas_[:, 0] > aff.betas_[:, 1]))
+        # Both fit each scale on the same kNN graph
+        np.testing.assert_allclose(mixture.betas_, averaged.betas_, rtol=1e-12)
+
+    def test_set_perplexities_updates_betas(self):
+        aff = MultiscaleMixture(self.x, perplexities=[5, 20])
+        aff.set_perplexities([5, 10])
+        self.assertEqual(aff.betas_.shape, (91, 2))
+        self.assertTrue(np.all(aff.betas_[:, 0] > aff.betas_[:, 1]))
+
+    def test_fixed_sigma(self):
+        aff = FixedSigmaNN(self.x, sigma=2)
+        np.testing.assert_array_equal(aff.betas_, np.full(91, 1 / 8))
+        # The bandwidth is given, not searched for
+        self.assertFalse(hasattr(aff, "bandwidth_converged_"))
+
+    def test_non_gaussian_affinities_have_no_betas(self):
+        for aff in (
+            Uniform(self.x, k_neighbors=5),
+            affinity.PrecomputedAffinities(np.eye(91)),
+        ):
+            self.assertFalse(hasattr(aff, "betas_"))
+            self.assertFalse(hasattr(aff, "bandwidth_converged_"))
+
+    def test_pickle_round_trip(self):
+        aff = PerplexityBasedNN(self.x, perplexity=10)
+        loaded = pickle.loads(pickle.dumps(aff))
+        np.testing.assert_array_equal(loaded.betas_, aff.betas_)
+        np.testing.assert_array_equal(
+            loaded.bandwidth_converged_, aff.bandwidth_converged_
+        )
+
+    def test_unpickling_affinities_without_betas(self):
+        # Affinities pickled before `betas_` existed have no such instance
+        # attribute; they fall back to the class-level default
+        aff = PerplexityBasedNN(self.x, perplexity=10)
+        del aff.betas_, aff.bandwidth_converged_
+        loaded = pickle.loads(pickle.dumps(aff))
+        self.assertIsNone(loaded.betas_)
+        self.assertIsNone(loaded.bandwidth_converged_)

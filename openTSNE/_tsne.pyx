@@ -30,13 +30,33 @@ cdef extern from "math.h":
     double INFINITY
 
 
-cpdef double[:, ::1] compute_gaussian_perplexity(
+cpdef tuple compute_gaussian_perplexity(
     double[:, :] distances,
     double[:] desired_perplexities,
     double perplexity_tol=1e-8,
     Py_ssize_t max_iter=200,
     Py_ssize_t num_threads=1,
 ):
+    """Fit a Gaussian precision to every point and scale, and return the
+    row-normalized mixture kernel.
+
+    For point i and scale h, the kernel is
+    ``sqrt(tau[i, h]) * exp(-tau[i, h] * d_ij ** 2 / 2)``, where the precision
+    ``tau[i, h]`` is found by bisection so that the kernel's perplexity over
+    the k neighbors matches ``desired_perplexities[h]``.
+
+    Returns
+    -------
+    P: double[:, ::1]
+        ``n_samples x k_neighbors`` conditional probabilities; each row is the
+        sum of the per-scale kernels, normalized to sum to 1.
+    tau: double[:, ::1]
+        ``n_samples x n_scales`` precisions that produced ``P``.
+    converged: unsigned char[:, ::1]
+        ``n_samples x n_scales``; 1 where the bisection reached
+        ``perplexity_tol`` within ``max_iter`` iterations, 0 otherwise.
+
+    """
     cdef:
         Py_ssize_t n_samples = distances.shape[0]
         Py_ssize_t n_scales = desired_perplexities.shape[0]
@@ -44,6 +64,7 @@ cpdef double[:, ::1] compute_gaussian_perplexity(
         double[:, ::1] P = np.zeros_like(distances, dtype=float, order="C")
         double[:, :, ::1] multiscale_P = np.zeros((n_samples, n_scales, k_neighbors))
         double[:, ::1] tau = np.ones((n_samples, n_scales))
+        unsigned char[:, ::1] converged = np.zeros((n_samples, n_scales), dtype=np.uint8)
 
         Py_ssize_t i, j, h, iteration
         double[:] desired_entropies = np.log(desired_perplexities)
@@ -73,6 +94,11 @@ cpdef double[:, ::1] compute_gaussian_perplexity(
                 entropy_diff = entropy - desired_entropies[h]
 
                 if fabs(entropy_diff) <= perplexity_tol:
+                    converged[i, h] = 1
+                    break
+
+                # Out of iterations: keep the tau that produced this kernel
+                if iteration == max_iter - 1:
                     break
 
                 if entropy_diff > 0:
@@ -99,7 +125,7 @@ cpdef double[:, ::1] compute_gaussian_perplexity(
         for j in range(k_neighbors):
             P[i, j] /= sum_Pi
 
-    return P
+    return P, tau, converged
 
 
 # The attractive forces. `estimate_positive_gradient_nn` dispatches to one of
