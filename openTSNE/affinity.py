@@ -144,12 +144,12 @@ class PerplexityBasedNN(Affinities):
 
     Attributes
     ----------
-    betas_: np.ndarray
-        The fitted Gaussian kernel parameters :math:`\\beta_i` of the initial
-        samples, shape ``(N,)``.
-        Sample :math:`i` weighs its neighbor :math:`j` by
-        :math:`\\exp(-\\beta_i d_{ij}^2)` before normalization, so
-        :math:`\\beta_i = 1 / (2 \\sigma_i^2)` for the bandwidth :math:`\\sigma_i`.
+    sigmas_: np.ndarray
+        The fitted Gaussian bandwidths :math:`\\sigma_i` of the initial
+        samples, shape ``(N,)``. Sample :math:`i` weighs each of its nearest
+        neighbors :math:`j` by :math:`\\exp(-d_{ij}^2 / (2 \\sigma_i^2))`
+        before normalization, where :math:`d_{ij}` is the distance in the
+        chosen metric.
 
     bandwidth_converged_: np.ndarray
         Boolean, shape ``(N,)``. False where the bandwidth search stopped
@@ -159,7 +159,7 @@ class PerplexityBasedNN(Affinities):
 
     # Class-level defaults, so that instances pickled before these attributes
     # existed still load
-    betas_ = None
+    sigmas_ = None
     bandwidth_converged_ = None
 
     def __init__(
@@ -224,7 +224,7 @@ class PerplexityBasedNN(Affinities):
         self.__neighbors, self.__distances = self.knn_index.build()
 
         with utils.Timer("Calculating affinity matrix...", verbose):
-            self.P, betas, converged = self._calculate_P(
+            self.P, sigmas, converged = self._calculate_P(
                 self.__neighbors,
                 self.__distances,
                 [effective_perplexity],
@@ -232,7 +232,7 @@ class PerplexityBasedNN(Affinities):
                 n_jobs=n_jobs,
             )
         # A single perplexity gives a single column; store it as a vector
-        self.betas_, self.bandwidth_converged_ = betas[:, 0], converged[:, 0]
+        self.sigmas_, self.bandwidth_converged_ = sigmas[:, 0], converged[:, 0]
 
         self.perplexity = perplexity
         self.effective_perplexity_ = effective_perplexity
@@ -289,14 +289,14 @@ class PerplexityBasedNN(Affinities):
         with utils.Timer(
             "Perplexity changed. Recomputing affinity matrix...", self.verbose
         ):
-            self.P, betas, converged = self._calculate_P(
+            self.P, sigmas, converged = self._calculate_P(
                 self.__neighbors[:, :k_neighbors],
                 self.__distances[:, :k_neighbors],
                 [self.effective_perplexity_],
                 symmetrize=self.symmetrize,
                 n_jobs=self.n_jobs,
             )
-        self.betas_, self.bandwidth_converged_ = betas[:, 0], converged[:, 0]
+        self.sigmas_, self.bandwidth_converged_ = sigmas[:, 0], converged[:, 0]
 
     def to_new(
         self, data, perplexity=None, return_distances=False, k_neighbors="auto"
@@ -483,11 +483,13 @@ class GammaSmoothedPerplexityNN(PerplexityBasedNN):
 
     Attributes
     ----------
-    betas_: np.ndarray
-        The kernel parameters of the smoothed kernel, shape ``(N,)``. Raising
-        :math:`\\exp(-\\beta_i d_{ij}^2)` to the power :math:`\\gamma` is a
-        Gaussian kernel with parameter :math:`\\gamma \\beta_i`, so these are
-        ``gamma`` times the values that match the perplexity.
+    sigmas_: np.ndarray
+        The bandwidths of the smoothed kernel, shape ``(N,)``. Raising
+        :math:`\\exp(-d_{ij}^2 / (2 \\sigma_i^2))` to the power
+        :math:`\\gamma` is a Gaussian kernel with bandwidth
+        :math:`\\sigma_i / \\sqrt{\\gamma}`, so these are the bandwidths that
+        match the perplexity divided by :math:`\\sqrt{\\gamma}`. With
+        ``gamma=0`` the rows are uniform and the bandwidths are ``inf``.
 
     bandwidth_converged_: np.ndarray
         Boolean, shape ``(N,)``. False where the bandwidth search stopped
@@ -541,7 +543,7 @@ class GammaSmoothedPerplexityNN(PerplexityBasedNN):
         n_jobs=1,
     ):
         # Standard conditional probabilities, with each row summing to 1
-        P, betas, converged = joint_probabilities_nn(
+        P, sigmas, converged = joint_probabilities_nn(
             neighbors,
             distances,
             perplexities,
@@ -557,9 +559,12 @@ class GammaSmoothedPerplexityNN(PerplexityBasedNN):
         if self.gamma != 1.0:
             P.data = P.data**self.gamma
             P = sp.diags(1 / np.asarray(P.sum(axis=1)).ravel()) @ P
-            # exp(-beta d^2)^gamma = exp(-gamma beta d^2), so the power transform
-            # is a Gaussian kernel with beta scaled by gamma
-            betas = betas * self.gamma
+            # exp(-d^2 / (2 sigma^2))^gamma = exp(-d^2 / (2 (sigma / sqrt(gamma))^2)),
+            # so the power transform is a Gaussian kernel with bandwidth
+            # sigma / sqrt(gamma). gamma = 0 gives uniform rows, an infinitely
+            # wide kernel, so sigma = inf there
+            with np.errstate(divide="ignore"):
+                sigmas = sigmas / np.sqrt(self.gamma)
 
         # Symmetrize and normalize, as in the standard affinities
         if symmetrize:
@@ -570,7 +575,7 @@ class GammaSmoothedPerplexityNN(PerplexityBasedNN):
         elif normalization == "point-wise":
             P = sp.diags(np.asarray(1 / P.sum(axis=1)).ravel()) @ P
 
-        return P, betas, converged
+        return P, sigmas, converged
 
 
 def get_knn_index(
@@ -680,20 +685,19 @@ def joint_probabilities_nn(
     n_jobs: int
         Number of threads.
     return_bandwidths: bool
-        If True, also return the fitted Gaussian kernel parameters and whether
-        each bandwidth search converged.
+        If True, also return the fitted Gaussian bandwidths and whether each
+        bandwidth search converged.
 
     Returns
     -------
     csr_matrix
         A `n_samples * n_reference_samples` matrix containing the probabilities
         that a new sample would appear as a neighbor of a reference point.
-    betas: np.ndarray
+    sigmas: np.ndarray
         Returned if ``return_bandwidths=True``. A `n_samples * n_scales` array
-        of the Gaussian kernel parameters :math:`\\beta_i`, one column per
+        of the Gaussian bandwidths :math:`\\sigma_i`, one column per
         perplexity, where point :math:`i` weighs its neighbor :math:`j` by
-        :math:`\\exp(-\\beta_i d_{ij}^2)` before normalization, so
-        :math:`\\beta_i = 1 / (2 \\sigma_i^2)` for the bandwidth :math:`\\sigma_i`.
+        :math:`\\exp(-d_{ij}^2 / (2 \\sigma_i^2))` before normalization.
     converged: np.ndarray
         Returned if ``return_bandwidths=True``. A boolean `n_samples * n_scales`
         array, False where the bandwidth search stopped before matching the
@@ -737,9 +741,9 @@ def joint_probabilities_nn(
         P = sp.diags(np.asarray(1 / P.sum(axis=1)).ravel()) @ P
 
     if return_bandwidths:
-        # The kernel uses the precision tau in exp(-tau * d^2 / 2); beta = tau / 2
-        betas = np.asarray(tau) / 2
-        return P, betas, np.asarray(converged, dtype=bool)
+        # The kernel uses the precision tau = 1 / sigma^2 in exp(-tau * d^2 / 2)
+        sigmas = 1 / np.sqrt(np.asarray(tau))
+        return P, sigmas, np.asarray(converged, dtype=bool)
 
     return P
 
@@ -810,15 +814,14 @@ class FixedSigmaNN(Affinities):
 
     Attributes
     ----------
-    betas_: np.ndarray
-        The Gaussian kernel parameter :math:`\\beta = 1 / (2 \\sigma^2)` for
-        every initial sample, shape ``(N,)``.
+    sigmas_: np.ndarray
+        The bandwidth ``sigma`` for every initial sample, shape ``(N,)``.
 
     """
 
     # Class-level default, so that instances pickled before this attribute
     # existed still load
-    betas_ = None
+    sigmas_ = None
 
     def __init__(
         self,
@@ -900,7 +903,7 @@ class FixedSigmaNN(Affinities):
 
         self.sigma = sigma
         self.P = P
-        self.betas_ = np.full(n_samples, 1 / (2 * sigma ** 2))
+        self.sigmas_ = np.full(n_samples, float(sigma))
         self.n_jobs = n_jobs
         self.verbose = verbose
 
@@ -1048,12 +1051,14 @@ class MultiscaleMixture(Affinities):
 
     Attributes
     ----------
-    betas_: np.ndarray
-        The fitted Gaussian kernel parameters :math:`\\beta_i` of the initial
-        samples, shape ``(N, n_perplexities)``, one column per perplexity. For each
-        perplexity, sample :math:`i` weighs its neighbor :math:`j` by
-        :math:`\\exp(-\\beta_i d_{ij}^2)` before normalization, so
-        :math:`\\beta_i = 1 / (2 \\sigma_i^2)` for the bandwidth :math:`\\sigma_i`.
+    sigmas_: np.ndarray
+        The fitted Gaussian bandwidths :math:`\\sigma_{ih}` of the initial
+        samples, shape ``(N, n_perplexities)``, with column :math:`h` fit to
+        the :math:`h`-th perplexity. For each perplexity, sample :math:`i`
+        weighs each of its nearest neighbors :math:`j` by
+        :math:`\\exp(-d_{ij}^2 / (2 \\sigma_{ih}^2))`, where :math:`d_{ij}` is
+        the distance in the chosen metric. The mixture adds these kernels
+        with weights :math:`1 / \\sigma_{ih}`, then normalizes each row.
 
     bandwidth_converged_: np.ndarray
         Boolean, shape ``(N, n_perplexities)``. False where the bandwidth
@@ -1063,7 +1068,7 @@ class MultiscaleMixture(Affinities):
 
     # Class-level defaults, so that instances pickled before these attributes
     # existed still load
-    betas_ = None
+    sigmas_ = None
     bandwidth_converged_ = None
 
     def __init__(
@@ -1126,7 +1131,7 @@ class MultiscaleMixture(Affinities):
         self.__neighbors, self.__distances = self.knn_index.build()
 
         with utils.Timer("Calculating affinity matrix...", verbose):
-            self.P, self.betas_, self.bandwidth_converged_ = self._calculate_P(
+            self.P, self.sigmas_, self.bandwidth_converged_ = self._calculate_P(
                 self.__neighbors,
                 self.__distances,
                 effective_perplexities,
@@ -1199,7 +1204,7 @@ class MultiscaleMixture(Affinities):
         with utils.Timer(
             "Perplexity changed. Recomputing affinity matrix...", self.verbose
         ):
-            self.P, self.betas_, self.bandwidth_converged_ = self._calculate_P(
+            self.P, self.sigmas_, self.bandwidth_converged_ = self._calculate_P(
                 self.__neighbors[:, :k_neighbors],
                 self.__distances[:, :k_neighbors],
                 self.effective_perplexities_,
@@ -1372,12 +1377,13 @@ class Multiscale(MultiscaleMixture):
 
     Attributes
     ----------
-    betas_: np.ndarray
-        The fitted Gaussian kernel parameters :math:`\\beta_i` of the initial
-        samples, shape ``(N, n_perplexities)``, one column per perplexity. For each
-        perplexity, sample :math:`i` weighs its neighbor :math:`j` by
-        :math:`\\exp(-\\beta_i d_{ij}^2)` before normalization, so
-        :math:`\\beta_i = 1 / (2 \\sigma_i^2)` for the bandwidth :math:`\\sigma_i`.
+    sigmas_: np.ndarray
+        The fitted Gaussian bandwidths :math:`\\sigma_{ih}` of the initial
+        samples, shape ``(N, n_perplexities)``, with column :math:`h` fit to
+        the :math:`h`-th perplexity. For each perplexity, sample :math:`i`
+        weighs each of its nearest neighbors :math:`j` by
+        :math:`\\exp(-d_{ij}^2 / (2 \\sigma_{ih}^2))`, where :math:`d_{ij}` is
+        the distance in the chosen metric.
 
     bandwidth_converged_: np.ndarray
         Boolean, shape ``(N, n_perplexities)``. False where the bandwidth
@@ -1396,7 +1402,7 @@ class Multiscale(MultiscaleMixture):
         n_jobs=1,
     ):
         # Compute normalized probabilities for each perplexity
-        partial_Ps, betas, converged = zip(*[
+        partial_Ps, sigmas, converged = zip(*[
             joint_probabilities_nn(
                 neighbors,
                 distances,
@@ -1419,7 +1425,7 @@ class Multiscale(MultiscaleMixture):
             P = sp.diags(np.asarray(1 / P.sum(axis=1)).ravel()) @ P
 
         # One column per perplexity, as in the mixture
-        return P, np.hstack(betas), np.hstack(converged)
+        return P, np.hstack(sigmas), np.hstack(converged)
 
 
 class Uniform(Affinities):
