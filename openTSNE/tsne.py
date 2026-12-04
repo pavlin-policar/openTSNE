@@ -464,6 +464,18 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         been through, accumulated across consecutive :func:`optimize`
         calls. See :class:`IterationState` for details.
 
+    sigmas_: np.ndarray
+        The Gaussian bandwidth of every new point, fit over its neighbors
+        among the reference samples, as returned by the affinities'
+        ``to_new``. Shape ``(N,)``, or ``(N, n_perplexities)`` for the
+        multiscale affinities. None if the affinities have no Gaussian
+        kernel.
+
+    bandwidth_converged_: np.ndarray
+        Boolean, the same shape as :attr:`sigmas_`. False where the bandwidth
+        search stopped before matching the perplexity. None if the affinities
+        do not search for a bandwidth.
+
     Notes
     -----
     The attribute ``kl_divergence`` (without trailing underscore) is
@@ -502,6 +514,9 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         obj.kl_divergence_ = None
         obj.dof_ = gradient_descent_params.get("dof", 1)
         obj.optimization_iters_ = 0
+        # Set by `TSNEEmbedding.prepare_partial` when the affinities fit them
+        obj.sigmas_ = None
+        obj.bandwidth_converged_ = None
 
         return obj
 
@@ -619,6 +634,8 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             )
             embedding.dof_ = self.dof_
             embedding.optimization_iters_ = self.optimization_iters_
+            embedding.sigmas_ = self.sigmas_
+            embedding.bandwidth_converged_ = self.bandwidth_converged_
 
         # If optimization parameters were passed to this funciton, prefer those
         # over the defaults specified in the TSNE object
@@ -674,6 +691,9 @@ class PartialTSNEEmbedding(_EmbeddingArray):
                     f"{version!r}. This pickle was produced by a newer openTSNE."
                 )
             self.__dict__.update(payload["attributes"])
+            # Pickles written before the bandwidths were stored lack them
+            self.__dict__.setdefault("sigmas_", None)
+            self.__dict__.setdefault("bandwidth_converged_", None)
             super().__setstate__(state[:-1])
             return
 
@@ -815,6 +835,15 @@ class TSNEEmbedding(_EmbeddingArray):
         The total number of optimization iterations this embedding has
         been through, accumulated across consecutive :func:`optimize`
         calls. See :class:`IterationState` for details.
+
+    sigmas_: np.ndarray
+        The Gaussian bandwidths of the affinities, ``affinities.sigmas_``, or
+        None if the affinities have no Gaussian kernel. Read-only; it follows
+        the affinities, e.g. after ``affinities.set_perplexity``.
+
+    bandwidth_converged_: np.ndarray
+        ``affinities.bandwidth_converged_``, or None if the affinities do not
+        search for a bandwidth. Read-only.
 
     Notes
     -----
@@ -1294,9 +1323,14 @@ class TSNEEmbedding(_EmbeddingArray):
         ):
             affinity_params["perplexities"] = affinity_params.pop("perplexity")
 
-        P, neighbors, distances = self.affinities.to_new(
+        # Only affinities with a Gaussian kernel report bandwidths
+        if "return_bandwidths" in affinity_signature.parameters:
+            affinity_params["return_bandwidths"] = True
+        P, neighbors, distances, *bandwidths = self.affinities.to_new(
             X, return_distances=True, **affinity_params
         )
+        # FixedSigmaNN reports bandwidths but does not search for them
+        bandwidths += [None] * (2 - len(bandwidths))
 
         # If initial positions are given in an array, use a copy of that
         if isinstance(initialization, np.ndarray):
@@ -1319,7 +1353,9 @@ class TSNEEmbedding(_EmbeddingArray):
             raise ValueError(f"Unrecognized initialization scheme `{initialization}`.")
 
         gd_params = dict(self.gradient_descent_params, dof=dof)
-        return PartialTSNEEmbedding(embedding, self, P=P, **gd_params)
+        partial_embedding = PartialTSNEEmbedding(embedding, self, P=P, **gd_params)
+        partial_embedding.sigmas_, partial_embedding.bandwidth_converged_ = bandwidths
+        return partial_embedding
 
     def prepare_interpolation_grid(self, padding=0.25, dof=None):
         """Evaluate and save the interpolation grid coefficients.
@@ -1475,6 +1511,14 @@ class TSNEEmbedding(_EmbeddingArray):
             stacklevel=2,
         )
         return self.kl_divergence_
+
+    @property
+    def sigmas_(self):
+        return getattr(self.affinities, "sigmas_", None)
+
+    @property
+    def bandwidth_converged_(self):
+        return getattr(self.affinities, "bandwidth_converged_", None)
 
 
 class TSNE(BaseEstimator):
