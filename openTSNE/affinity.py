@@ -300,7 +300,12 @@ class PerplexityBasedNN(Affinities):
         self.sigmas_, self.bandwidth_converged_ = sigmas[:, 0], converged[:, 0]
 
     def to_new(
-        self, data, perplexity=None, return_distances=False, k_neighbors="auto"
+        self,
+        data,
+        perplexity=None,
+        return_distances=False,
+        k_neighbors="auto",
+        return_bandwidths=False,
     ):
         """Compute the affinities of new samples to the initial samples.
 
@@ -327,6 +332,11 @@ class PerplexityBasedNN(Affinities):
             The number of neighbors to query kNN graph for. If ``auto``
             (default), it is set to three times the perplexity.
 
+        return_bandwidths: bool
+            Also return the fitted bandwidth of every new data point and
+            whether its search converged, as in :attr:`sigmas_` and
+            :attr:`bandwidth_converged_`.
+
         Returns
         -------
         P: array_like
@@ -344,6 +354,16 @@ class PerplexityBasedNN(Affinities):
             :math:`k` nearest neighbors in the existing embedding for every new
             data point.
 
+        sigmas: np.ndarray
+            Returned if ``return_bandwidths=True``. The bandwidth of every new
+            data point, shape ``(N,)``, fit to the perplexity over its
+            neighbors among the initial samples.
+
+        bandwidth_converged: np.ndarray
+            Returned if ``return_bandwidths=True``. Boolean, shape ``(N,)``.
+            False where the bandwidth search stopped before matching the
+            perplexity.
+
         """
 
         perplexity = perplexity if perplexity is not None else self.perplexity
@@ -358,7 +378,7 @@ class PerplexityBasedNN(Affinities):
         neighbors, distances = self.knn_index.query(data, _k_neighbors)
 
         with utils.Timer("Calculating affinity matrix...", self.verbose):
-            P, _, _ = self._calculate_P(
+            P, sigmas, converged = self._calculate_P(
                 neighbors,
                 distances,
                 [effective_perplexity],
@@ -368,10 +388,12 @@ class PerplexityBasedNN(Affinities):
                 n_jobs=self.n_jobs,
             )
 
+        result = (P,)
         if return_distances:
-            return P, neighbors, distances
-
-        return P
+            result += (neighbors, distances)
+        if return_bandwidths:
+            result += (sigmas[:, 0], converged[:, 0])
+        return result if len(result) > 1 else P
 
     def _calculate_P(
         self,
@@ -909,7 +931,9 @@ class FixedSigmaNN(Affinities):
         state.setdefault("sigmas_", None)
         self.__dict__.update(state)
 
-    def to_new(self, data, k=None, sigma=None, return_distances=False):
+    def to_new(
+        self, data, k=None, sigma=None, return_distances=False, return_bandwidths=False
+    ):
         """Compute the affinities of new samples to the initial samples.
 
         This is necessary for embedding new data points into an existing
@@ -930,6 +954,10 @@ class FixedSigmaNN(Affinities):
             If needed, the function can return the indices of the nearest
             neighbors and their corresponding distances.
 
+        return_bandwidths: bool
+            Also return the bandwidth of every new data point, as in
+            :attr:`sigmas_`.
+
         Returns
         -------
         P: array_like
@@ -946,6 +974,11 @@ class FixedSigmaNN(Affinities):
             Returned if ``return_distances=True``. The distances to the
             :math:`k` nearest neighbors in the existing embedding for every new
             data point.
+
+        sigmas: np.ndarray
+            Returned if ``return_bandwidths=True``. The bandwidth used for
+            every new data point, shape ``(N,)``: ``sigma``, or the initial
+            ``sigma`` if none is given.
 
         """
         n_samples = data.shape[0]
@@ -981,10 +1014,12 @@ class FixedSigmaNN(Affinities):
                 shape=(n_samples, n_reference_samples),
             )
 
+        result = (P,)
         if return_distances:
-            return P, neighbors, distances
-
-        return P
+            result += (neighbors, distances)
+        if return_bandwidths:
+            result += (np.full(n_samples, float(sigma)),)
+        return result if len(result) > 1 else P
 
 
 class MultiscaleMixture(Affinities):
@@ -1215,7 +1250,9 @@ class MultiscaleMixture(Affinities):
                 n_jobs=self.n_jobs,
             )
 
-    def to_new(self, data, perplexities=None, return_distances=False):
+    def to_new(
+        self, data, perplexities=None, return_distances=False, return_bandwidths=False
+    ):
         """Compute the affinities of new samples to the initial samples.
 
         This is necessary for embedding new data points into an existing
@@ -1238,6 +1275,11 @@ class MultiscaleMixture(Affinities):
             If needed, the function can return the indices of the nearest
             neighbors and their corresponding distances.
 
+        return_bandwidths: bool
+            Also return the fitted bandwidths of every new data point and
+            whether their searches converged, as in :attr:`sigmas_` and
+            :attr:`bandwidth_converged_`.
+
         Returns
         -------
         P: array_like
@@ -1255,6 +1297,17 @@ class MultiscaleMixture(Affinities):
             :math:`k` nearest neighbors in the existing embedding for every new
             data point.
 
+        sigmas: np.ndarray
+            Returned if ``return_bandwidths=True``. The bandwidths of every
+            new data point, shape ``(N, n_perplexities)``, with column
+            :math:`h` fit to the :math:`h`-th perplexity over its neighbors
+            among the initial samples.
+
+        bandwidth_converged: np.ndarray
+            Returned if ``return_bandwidths=True``. Boolean, shape
+            ``(N, n_perplexities)``. False where the bandwidth search stopped
+            before matching the perplexity.
+
         """
         perplexities = perplexities if perplexities is not None else self.perplexities
         effective_perplexities = self.check_perplexities(perplexities, self.n_samples)
@@ -1265,7 +1318,7 @@ class MultiscaleMixture(Affinities):
         neighbors, distances = self.knn_index.query(data, k_neighbors)
 
         with utils.Timer("Calculating affinity matrix...", self.verbose):
-            P, _, _ = self._calculate_P(
+            P, sigmas, converged = self._calculate_P(
                 neighbors,
                 distances,
                 effective_perplexities,
@@ -1275,10 +1328,12 @@ class MultiscaleMixture(Affinities):
                 n_jobs=self.n_jobs,
             )
 
+        result = (P,)
         if return_distances:
-            return P, neighbors, distances
-
-        return P
+            result += (neighbors, distances)
+        if return_bandwidths:
+            result += (sigmas, converged)
+        return result if len(result) > 1 else P
 
     def check_perplexities(self, perplexities, n_samples):
         """Check and correct/truncate perplexities.

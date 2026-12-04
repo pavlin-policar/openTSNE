@@ -611,11 +611,76 @@ class TestBandwidths(unittest.TestCase):
             aff.bandwidth_converged_, fresh.bandwidth_converged_
         )
 
-    def test_to_new_does_not_change_sigmas(self):
+    @staticmethod
+    def fixed_sigma_new_rows(knn_index, data, sigmas, k):
+        """Row i: the affinities of new point i to the initial samples, from
+        ``FixedSigmaNN.to_new`` with bandwidth ``sigmas[i]``."""
+        fixed = FixedSigmaNN(knn_index=knn_index, sigma=1, k=knn_index.k)
+        return np.vstack([
+            fixed.to_new(data[[i]], k=k, sigma=sigma).toarray()
+            for i, sigma in enumerate(sigmas)
+        ])
+
+    def test_to_new_return_values(self):
+        # The bandwidths are appended to the return value, after the neighbors
+        # and distances when those are requested, and leave P unchanged
         aff = PerplexityBasedNN(self.x, perplexity=10)
-        sigmas = aff.sigmas_.copy()
-        aff.to_new(self.x[:10] + 1)
-        np.testing.assert_array_equal(aff.sigmas_, sigmas)
+        sigmas_before = aff.sigmas_.copy()
+        new = self.x[:7] + 0.1
+        P = aff.to_new(new)
+        P_b, sigmas, converged = aff.to_new(new, return_bandwidths=True)
+        P_d, neighbors, distances, sigmas_d, converged_d = aff.to_new(
+            new, return_distances=True, return_bandwidths=True
+        )
+        for other in (P_b, P_d):
+            np.testing.assert_array_equal(other.toarray(), P.toarray())
+        self.assertEqual(sigmas.shape, (7,))
+        self.assertEqual(converged.dtype, bool)
+        np.testing.assert_array_equal(sigmas_d, sigmas)
+        np.testing.assert_array_equal(converged_d, converged)
+        self.assertEqual(neighbors.shape, distances.shape)
+
+        # The new points' bandwidths are returned, not stored on the affinities
+        np.testing.assert_array_equal(aff.sigmas_, sigmas_before)
+
+    def test_to_new_sigmas_reproduce_new_affinities(self):
+        # As for the initial samples: a fixed-bandwidth Gaussian at each new
+        # point's sigma gives back its affinities. For gamma-smoothed
+        # affinities, sigma is the bandwidth of the smoothed kernel.
+        new = np.random.RandomState(1).normal(0, 1, (12, 4))
+        k = 30
+        for aff in (
+            PerplexityBasedNN(self.x, perplexity=10),
+            GammaSmoothedPerplexityNN(self.x, perplexity=10, gamma=0.5),
+        ):
+            P, sigmas, converged = aff.to_new(
+                new, k_neighbors=k, return_bandwidths=True
+            )
+            self.assertTrue(converged.all())
+            np.testing.assert_allclose(
+                P.toarray(),
+                self.fixed_sigma_new_rows(aff.knn_index, new, sigmas, k),
+                rtol=1e-10, atol=1e-14,
+            )
+
+    def test_multiscale_to_new_sigmas_match_single_scale_fits(self):
+        # Column h holds the new points' bandwidths at perplexities[h], the
+        # same as fitting that perplexity alone on the same neighbors
+        new = np.random.RandomState(1).normal(0, 1, (12, 4))
+        for cls in (MultiscaleMixture, Multiscale):
+            aff = cls(self.x, perplexities=[5, 20])
+            _, neighbors, distances, sigmas, converged = aff.to_new(
+                new, return_distances=True, return_bandwidths=True
+            )
+            self.assertEqual(sigmas.shape, (12, 2))
+            self.assertEqual(converged.shape, (12, 2))
+            for h, perplexity in enumerate([5, 20]):
+                _, single, _ = affinity.joint_probabilities_nn(
+                    neighbors, distances, [perplexity],
+                    symmetrize=False, normalization="point-wise",
+                    n_reference_samples=91, return_bandwidths=True,
+                )
+                np.testing.assert_allclose(sigmas[:, h], single[:, 0], rtol=1e-12)
 
     def test_gamma_smoothed_sigmas_reproduce_smoothed_affinities(self):
         # Smoothing with gamma rescales each bandwidth to sigma / sqrt(gamma);
@@ -662,10 +727,18 @@ class TestBandwidths(unittest.TestCase):
         np.testing.assert_allclose(aff.sigmas_, fresh.sigmas_, rtol=1e-12)
 
     def test_fixed_sigma(self):
+        # The bandwidth is given, not searched for, so every point reports it
+        # and there is no convergence flag
         aff = FixedSigmaNN(self.x, sigma=2)
         np.testing.assert_array_equal(aff.sigmas_, np.full(91, 2.0))
-        # The bandwidth is given, not searched for
         self.assertFalse(hasattr(aff, "bandwidth_converged_"))
+
+        # New points get the affinities' sigma, or the one passed to to_new
+        new = self.x[:7] + 0.1
+        _, sigmas = aff.to_new(new, return_bandwidths=True)
+        np.testing.assert_array_equal(sigmas, np.full(7, 2.0))
+        _, sigmas = aff.to_new(new, sigma=0.5, return_bandwidths=True)
+        np.testing.assert_array_equal(sigmas, np.full(7, 0.5))
 
     def test_non_gaussian_affinities_have_no_sigmas(self):
         for aff in (
