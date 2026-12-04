@@ -8,7 +8,7 @@ from scipy.spatial.distance import squareform, pdist
 from sklearn import datasets
 from sklearn.model_selection import train_test_split
 
-from openTSNE import affinity, nearest_neighbors
+from openTSNE import _tsne, affinity, nearest_neighbors
 from openTSNE.utils import is_package_installed
 from tests.test_tsne import check_mock_called_with_kwargs
 
@@ -338,6 +338,31 @@ class TestMultiscale(unittest.TestCase):
         ms = MultiscaleMixture(self.x, perplexities=perplexity)
         self.assertEqual(ms.perplexities, 30)
         self.assertEqual(ms.effective_perplexities_, [30])
+
+    def test_multiscale_mixture_resets_bounds_across_scales(self):
+        rng = np.random.default_rng(0)
+        x = rng.normal(scale=5.0, size=(120, 4))
+        knn = nearest_neighbors.Sklearn(x, k=75)
+        _, distances = knn.build()
+
+        p_asc = np.asarray(
+            _tsne.compute_gaussian_perplexity(distances, np.array([5.0, 25.0]))
+        )
+        p_desc = np.asarray(
+            _tsne.compute_gaussian_perplexity(distances, np.array([25.0, 5.0]))
+        )
+        np.testing.assert_allclose(p_asc, p_desc, rtol=1e-10, atol=1e-12)
+
+        for perplexity in [5.0, 25.0]:
+            p_single = np.asarray(
+                _tsne.compute_gaussian_perplexity(distances, np.array([perplexity]))
+            )
+            p_repeated = np.asarray(
+                _tsne.compute_gaussian_perplexity(
+                    distances, np.array([perplexity, perplexity])
+                )
+            )
+            np.testing.assert_allclose(p_repeated, p_single, rtol=1e-10, atol=1e-12)
 
 
 class TestUniform(unittest.TestCase):

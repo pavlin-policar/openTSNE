@@ -54,10 +54,9 @@ cpdef double[:, ::1] compute_gaussian_perplexity(
         num_threads = 1
 
     for i in prange(n_samples, nogil=True, schedule="guided", num_threads=num_threads):
-        min_tau, max_tau = -INFINITY, INFINITY
-
         # For every scale find a precision tau that fits the perplexity
         for h in range(n_scales):
+            min_tau, max_tau = -INFINITY, INFINITY
             for iteration in range(max_iter):
                 sum_Pi, sum_PiDj = 0, 0
                 sqrt_tau = sqrt(tau[i, h])
