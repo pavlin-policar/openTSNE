@@ -354,16 +354,23 @@ class TestMultiscale(unittest.TestCase):
         )
         np.testing.assert_allclose(p_asc, p_desc, rtol=1e-10, atol=1e-12)
 
+        # The mixture for [p, q] must be built from the kernels fit for [p] and
+        # [q] individually. Scale h adds sqrt(tau_h) * exp(-tau_h * d^2 / 2),
+        # which is its single-scale row scaled by that kernel's total mass
+        components = []
         for perplexity in [5.0, 25.0]:
-            p_single = np.asarray(
-                _tsne.compute_gaussian_perplexity(distances, np.array([perplexity]))[0]
+            p_single, tau_single, _ = _tsne.compute_gaussian_perplexity(
+                distances, np.array([perplexity])
             )
-            p_repeated = np.asarray(
-                _tsne.compute_gaussian_perplexity(
-                    distances, np.array([perplexity, perplexity])
-                )[0]
+            tau = np.asarray(tau_single)
+            mass = np.sqrt(tau) * np.exp(-tau * distances ** 2 / 2).sum(
+                axis=1, keepdims=True
             )
-            np.testing.assert_allclose(p_repeated, p_single, rtol=1e-10, atol=1e-12)
+            components.append(mass * np.asarray(p_single))
+        expected = components[0] + components[1]
+        expected /= expected.sum(axis=1, keepdims=True)
+        self.assertTrue(np.all(np.isfinite(expected)))
+        np.testing.assert_allclose(p_asc, expected, rtol=1e-10, atol=1e-12)
 
 
 class TestUniform(unittest.TestCase):
