@@ -1371,3 +1371,85 @@ class TestMisc(unittest.TestCase):
             embedding.transform(x2)
 
             prep_grid.assert_not_called()
+
+
+class TestEmbeddingBandwidths(unittest.TestCase):
+    """The Gaussian bandwidths ``sigmas_`` on embeddings and partial embeddings."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.RandomState(5)
+        cls.x = rng.randn(100, 4)
+        cls.x_new = rng.randn(20, 4)
+        cls.init = rng.randn(100, 2) * 1e-4
+
+    def embedding(self, affinities):
+        return TSNEEmbedding(self.init, affinities, negative_gradient_method="bh")
+
+    def test_embedding_reads_sigmas_from_affinities(self):
+        # TSNEEmbedding keeps no copy of the bandwidths; its properties read
+        # them from the affinities, so they follow set_perplexity
+        aff = affinity.PerplexityBasedNN(self.x, perplexity=10, method="exact")
+        embedding = self.embedding(aff)
+        self.assertIs(embedding.sigmas_, aff.sigmas_)
+        self.assertIs(embedding.bandwidth_converged_, aff.bandwidth_converged_)
+
+        aff.set_perplexity(5)
+        self.assertIs(embedding.sigmas_, aff.sigmas_)
+
+        loaded = pickle.loads(pickle.dumps(embedding))
+        np.testing.assert_array_equal(loaded.sigmas_, aff.sigmas_)
+
+    def test_partial_embedding_stores_new_point_sigmas(self):
+        # A partial embedding holds P for the new points but no affinity
+        # object, so it stores the bandwidths that to_new returned with P
+        aff = affinity.PerplexityBasedNN(self.x, perplexity=10, method="exact")
+        partial_embedding = self.embedding(aff).prepare_partial(self.x_new)
+        _, sigmas, converged = aff.to_new(self.x_new, return_bandwidths=True)
+        np.testing.assert_array_equal(partial_embedding.sigmas_, sigmas)
+        np.testing.assert_array_equal(
+            partial_embedding.bandwidth_converged_, converged
+        )
+
+    def test_fixed_sigma_partial_embedding(self):
+        # FixedSigmaNN.to_new returns sigmas but no convergence flags
+        aff = affinity.FixedSigmaNN(self.x, sigma=2, method="exact")
+        partial_embedding = self.embedding(aff).prepare_partial(self.x_new)
+        np.testing.assert_array_equal(partial_embedding.sigmas_, np.full(20, 2.0))
+        self.assertIsNone(partial_embedding.bandwidth_converged_)
+
+    def test_non_gaussian_affinities_give_none(self):
+        # Uniform has no bandwidths, and its to_new has no return_bandwidths
+        aff = affinity.Uniform(self.x, k_neighbors=10, method="exact")
+        embedding = self.embedding(aff)
+        partial_embedding = embedding.prepare_partial(self.x_new)
+        for obj in (embedding, partial_embedding):
+            self.assertIsNone(obj.sigmas_)
+            self.assertIsNone(obj.bandwidth_converged_)
+
+    def test_partial_embedding_sigmas_survive_optimize_copy_and_pickle(self):
+        # Every way of deriving a new partial embedding carries the bandwidths
+        aff = affinity.PerplexityBasedNN(self.x, perplexity=10, method="exact")
+        partial_embedding = self.embedding(aff).prepare_partial(self.x_new)
+        for derived in (
+            partial_embedding.optimize(2, inplace=False),
+            partial_embedding.copy(),
+            copy.deepcopy(partial_embedding),
+            pickle.loads(pickle.dumps(partial_embedding)),
+        ):
+            np.testing.assert_array_equal(derived.sigmas_, partial_embedding.sigmas_)
+            np.testing.assert_array_equal(
+                derived.bandwidth_converged_,
+                partial_embedding.bandwidth_converged_,
+            )
+
+    def test_unpickling_partial_embedding_without_sigmas(self):
+        # Partial embeddings pickled before the bandwidths were stored lack
+        # them; unpickling sets them to None
+        aff = affinity.PerplexityBasedNN(self.x, perplexity=10, method="exact")
+        partial_embedding = self.embedding(aff).prepare_partial(self.x_new)
+        del partial_embedding.sigmas_, partial_embedding.bandwidth_converged_
+        loaded = pickle.loads(pickle.dumps(partial_embedding))
+        self.assertIsNone(loaded.sigmas_)
+        self.assertIsNone(loaded.bandwidth_converged_)
+        np.testing.assert_array_equal(loaded, partial_embedding)
