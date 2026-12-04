@@ -716,10 +716,22 @@ class TestBandwidths(unittest.TestCase):
         )
 
     def test_unpickling_affinities_without_sigmas(self):
-        # Affinities pickled before `sigmas_` existed have no such instance
-        # attribute; they fall back to the class-level default
-        aff = PerplexityBasedNN(self.x, perplexity=10)
-        del aff.sigmas_, aff.bandwidth_converged_
-        loaded = pickle.loads(pickle.dumps(aff))
-        self.assertIsNone(loaded.sigmas_)
-        self.assertIsNone(loaded.bandwidth_converged_)
+        # Affinities pickled before the bandwidths were stored have no such
+        # instance attributes; unpickling sets them to None
+        for aff, names in [
+            (PerplexityBasedNN(self.x, perplexity=10),
+             ["sigmas_", "bandwidth_converged_"]),
+            (GammaSmoothedPerplexityNN(self.x, perplexity=10, gamma=0.5),
+             ["sigmas_", "bandwidth_converged_"]),
+            (MultiscaleMixture(self.x, perplexities=[5, 20]),
+             ["sigmas_", "bandwidth_converged_"]),
+            (Multiscale(self.x, perplexities=[5, 20]),
+             ["sigmas_", "bandwidth_converged_"]),
+            (FixedSigmaNN(self.x, sigma=1), ["sigmas_"]),
+        ]:
+            for name in names:
+                delattr(aff, name)
+            loaded = pickle.loads(pickle.dumps(aff))
+            for name in names:
+                self.assertIsNone(getattr(loaded, name))
+            np.testing.assert_array_equal(loaded.P.toarray(), aff.P.toarray())
