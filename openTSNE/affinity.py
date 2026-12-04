@@ -157,11 +157,6 @@ class PerplexityBasedNN(Affinities):
 
     """
 
-    # Class-level defaults, so that instances pickled before these attributes
-    # existed still load
-    sigmas_ = None
-    bandwidth_converged_ = None
-
     def __init__(
         self,
         data=None,
@@ -240,6 +235,12 @@ class PerplexityBasedNN(Affinities):
         self.n_jobs = n_jobs
         self.verbose = verbose
         self.knn_kwargs = knn_kwargs
+
+    def __setstate__(self, state):
+        # Affinities pickled before the bandwidths were stored lack them
+        state.setdefault("sigmas_", None)
+        state.setdefault("bandwidth_converged_", None)
+        self.__dict__.update(state)
 
     def set_perplexity(self, new_perplexity):
         """Change the perplexity of the affinity matrix.
@@ -819,10 +820,6 @@ class FixedSigmaNN(Affinities):
 
     """
 
-    # Class-level default, so that instances pickled before this attribute
-    # existed still load
-    sigmas_ = None
-
     def __init__(
         self,
         data=None,
@@ -906,6 +903,11 @@ class FixedSigmaNN(Affinities):
         self.sigmas_ = np.full(n_samples, float(sigma))
         self.n_jobs = n_jobs
         self.verbose = verbose
+
+    def __setstate__(self, state):
+        # Affinities pickled before the bandwidths were stored lack them
+        state.setdefault("sigmas_", None)
+        self.__dict__.update(state)
 
     def to_new(self, data, k=None, sigma=None, return_distances=False):
         """Compute the affinities of new samples to the initial samples.
@@ -1066,11 +1068,6 @@ class MultiscaleMixture(Affinities):
 
     """
 
-    # Class-level defaults, so that instances pickled before these attributes
-    # existed still load
-    sigmas_ = None
-    bandwidth_converged_ = None
-
     def __init__(
         self,
         data=None,
@@ -1165,6 +1162,12 @@ class MultiscaleMixture(Affinities):
             n_jobs=n_jobs,
             return_bandwidths=True,
         )
+
+    def __setstate__(self, state):
+        # Affinities pickled before the bandwidths were stored lack them
+        state.setdefault("sigmas_", None)
+        state.setdefault("bandwidth_converged_", None)
+        self.__dict__.update(state)
 
     def set_perplexities(self, new_perplexities):
         """Change the perplexities of the affinity matrix.
