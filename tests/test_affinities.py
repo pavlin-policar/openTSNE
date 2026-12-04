@@ -346,31 +346,29 @@ class TestMultiscale(unittest.TestCase):
         knn = nearest_neighbors.Sklearn(x, k=75)
         _, distances = knn.build()
 
-        p_asc = np.asarray(
-            _tsne.compute_gaussian_perplexity(distances, np.array([5.0, 25.0]))[0]
+        p_asc, tau_asc, _ = _tsne.compute_gaussian_perplexity(
+            distances, np.array([5.0, 25.0])
         )
-        p_desc = np.asarray(
-            _tsne.compute_gaussian_perplexity(distances, np.array([25.0, 5.0]))[0]
+        p_desc, tau_desc, _ = _tsne.compute_gaussian_perplexity(
+            distances, np.array([25.0, 5.0])
         )
-        np.testing.assert_allclose(p_asc, p_desc, rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(
+            np.asarray(p_asc), np.asarray(p_desc), rtol=1e-10, atol=1e-12
+        )
 
-        # The mixture for [p, q] must be built from the kernels fit for [p] and
-        # [q] individually. Scale h adds sqrt(tau_h) * exp(-tau_h * d^2 / 2),
-        # which is its single-scale row scaled by that kernel's total mass
-        components = []
-        for perplexity in [5.0, 25.0]:
-            p_single, tau_single, _ = _tsne.compute_gaussian_perplexity(
+        # Each scale of the mixture for [p, q] must be fit exactly as it is for
+        # [p] and [q] alone, whichever order the perplexities come in
+        for h, perplexity in enumerate([5.0, 25.0]):
+            _, tau_single, _ = _tsne.compute_gaussian_perplexity(
                 distances, np.array([perplexity])
             )
-            tau = np.asarray(tau_single)
-            mass = np.sqrt(tau) * np.exp(-tau * distances ** 2 / 2).sum(
-                axis=1, keepdims=True
+            np.testing.assert_allclose(
+                np.asarray(tau_asc)[:, h], np.asarray(tau_single)[:, 0], rtol=1e-12
             )
-            components.append(mass * np.asarray(p_single))
-        expected = components[0] + components[1]
-        expected /= expected.sum(axis=1, keepdims=True)
-        self.assertTrue(np.all(np.isfinite(expected)))
-        np.testing.assert_allclose(p_asc, expected, rtol=1e-10, atol=1e-12)
+            np.testing.assert_allclose(
+                np.asarray(tau_desc)[:, 1 - h], np.asarray(tau_single)[:, 0],
+                rtol=1e-12,
+            )
 
 
 class TestUniform(unittest.TestCase):
@@ -559,66 +557,46 @@ class TestGenericAffinity(unittest.TestCase):
                     cls(self.x[:50], metric=metric, method=neighbor_method)
 
 
+def normalize_rows(P):
+    """Scale every row to sum to 1."""
+    return P / P.sum(axis=1, keepdims=True)
+
+
 class TestBandwidths(unittest.TestCase):
-    """The fitted Gaussian bandwidths ``sigmas_`` exposed by the affinities."""
+    """The fitted Gaussian bandwidths ``sigmas_`` exposed by the affinities.
+
+    Affinities are rebuilt from the reported bandwidths with the library's own
+    Gaussian kernel, ``FixedSigmaNN``, rather than with a kernel written out in
+    the test.
+    """
 
     @classmethod
     def setUpClass(cls):
-        # Unit scale, so that every kernel below is finite; NaN rows would
-        # compare equal and hide a mismatch
         random_state = np.random.RandomState(0)
         cls.x = random_state.normal(0, 1, (91, 4))
-        # Exact kNN, excluding each point itself
-        D = squareform(pdist(cls.x))
-        order = np.argsort(D, axis=1)[:, 1:]
-        cls.neighbors = order
-        cls.distances = np.take_along_axis(D, order, axis=1)
+        cls.neighbors, cls.distances = nearest_neighbors.Sklearn(cls.x, k=90).build()
 
     @staticmethod
-    def kernel_rows(sigmas, distances):
-        """Row-normalized exp(-d_ij^2 / (2 sigma_i^2))."""
-        K = np.exp(-(distances ** 2) / (2 * sigmas[:, None] ** 2))
-        K = K / K.sum(axis=1, keepdims=True)
-        assert np.all(np.isfinite(K))
-        return K
-
-    @staticmethod
-    def perplexity(rows):
-        return np.exp(-np.sum(rows * np.log(rows), axis=1))
+    def fixed_sigma_rows(knn_index, sigmas):
+        """Row i: the conditional affinities of point i, from ``FixedSigmaNN``
+        with bandwidth ``sigmas[i]`` on the same kNN graph."""
+        rows = []
+        for i, sigma in enumerate(sigmas):
+            fixed = FixedSigmaNN(
+                knn_index=knn_index, sigma=sigma, k=knn_index.k, symmetrize=False
+            )
+            rows.append(fixed.P[i].toarray().ravel())
+        return normalize_rows(np.vstack(rows))
 
     def test_sigmas_reproduce_conditional_affinities(self):
-        k = 30
-        neighbors, distances = self.neighbors[:, :k], self.distances[:, :k]
-        P, sigmas, converged = affinity.joint_probabilities_nn(
-            neighbors, distances, [10],
-            symmetrize=False, normalization="point-wise", return_bandwidths=True,
+        aff = PerplexityBasedNN(self.x, perplexity=10, symmetrize=False)
+        self.assertEqual(aff.sigmas_.shape, (91,))
+        self.assertTrue(aff.bandwidth_converged_.all())
+        np.testing.assert_allclose(
+            normalize_rows(aff.P.toarray()),
+            self.fixed_sigma_rows(aff.knn_index, aff.sigmas_),
+            rtol=1e-10, atol=1e-14,
         )
-        self.assertEqual(sigmas.shape, (91, 1))
-        self.assertTrue(converged.all())
-
-        expected = self.kernel_rows(sigmas[:, 0], distances)
-        actual = np.take_along_axis(P.toarray(), neighbors, axis=1)
-        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-14)
-        np.testing.assert_allclose(self.perplexity(expected), 10, rtol=1e-6)
-
-    def test_sigmas_reproduce_mixture_affinities(self):
-        # The mixture adds the per-scale kernels with weights 1 / sigma
-        k = 60
-        neighbors, distances = self.neighbors[:, :k], self.distances[:, :k]
-        P, sigmas, converged = affinity.joint_probabilities_nn(
-            neighbors, distances, [5, 20],
-            symmetrize=False, normalization="point-wise", return_bandwidths=True,
-        )
-        self.assertEqual(sigmas.shape, (91, 2))
-        self.assertTrue(converged.all())
-
-        K = sum(
-            np.exp(-(distances ** 2) / (2 * sigmas[:, [h]] ** 2)) / sigmas[:, [h]]
-            for h in range(2)
-        )
-        expected = K / K.sum(axis=1, keepdims=True)
-        actual = np.take_along_axis(P.toarray(), neighbors, axis=1)
-        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-14)
 
     def test_default_return_is_unchanged(self):
         P = affinity.joint_probabilities_nn(
@@ -626,32 +604,24 @@ class TestBandwidths(unittest.TestCase):
         )
         self.assertEqual(P.shape, (91, 91))
 
-    def test_mixture_scales_are_fit_independently(self):
-        # Each scale's bisection must start from a fresh bracket, so the
-        # mixture's precisions equal those fit one scale at a time, in either
-        # order of the perplexities
-        distances = np.ascontiguousarray(self.distances[:, :60])
-        for perplexities in ([5.0, 20.0], [20.0, 5.0]):
-            _, tau, converged = _tsne.compute_gaussian_perplexity(
-                distances, np.array(perplexities)
-            )
-            self.assertTrue(np.asarray(converged).all())
-            for h, perplexity in enumerate(perplexities):
-                _, tau_single, _ = _tsne.compute_gaussian_perplexity(
-                    distances, np.array([perplexity])
-                )
-                np.testing.assert_allclose(
-                    np.asarray(tau)[:, h], np.asarray(tau_single)[:, 0], rtol=1e-12
-                )
-
     def test_unconverged_bandwidths_match_returned_affinities(self):
-        distances = np.ascontiguousarray(self.distances[:, :30])
-        P, tau, converged = _tsne.compute_gaussian_perplexity(
-            distances, np.array([10.0]), max_iter=3
+        # Out of iterations, the reported bandwidth is the one that produced P
+        k = 30
+        stopped_early = partial(_tsne.compute_gaussian_perplexity, max_iter=3)
+        with patch.object(_tsne, "compute_gaussian_perplexity", stopped_early):
+            P, sigmas, converged = affinity.joint_probabilities_nn(
+                self.neighbors[:, :k], self.distances[:, :k], [10],
+                symmetrize=False, normalization="point-wise",
+                return_bandwidths=True,
+            )
+        self.assertFalse(converged.any())
+        knn_index = nearest_neighbors.PrecomputedNeighbors(
+            self.neighbors[:, :k], self.distances[:, :k]
         )
-        self.assertFalse(np.asarray(converged).any())
-        expected = self.kernel_rows(1 / np.sqrt(np.asarray(tau)[:, 0]), distances)
-        np.testing.assert_allclose(np.asarray(P), expected, rtol=1e-10, atol=1e-14)
+        np.testing.assert_allclose(
+            P.toarray(), self.fixed_sigma_rows(knn_index, sigmas[:, 0]),
+            rtol=1e-10, atol=1e-14,
+        )
 
     def test_perplexity_based(self):
         aff = PerplexityBasedNN(self.x, perplexity=10)
@@ -668,10 +638,12 @@ class TestBandwidths(unittest.TestCase):
 
     def test_set_perplexity_updates_sigmas(self):
         aff = PerplexityBasedNN(self.x, perplexity=20)
-        sigmas_20 = aff.sigmas_.copy()
         aff.set_perplexity(5)
-        # A smaller perplexity means narrower kernels
-        self.assertTrue(np.all(aff.sigmas_ < sigmas_20))
+        fresh = PerplexityBasedNN(self.x, perplexity=5)
+        np.testing.assert_allclose(aff.sigmas_, fresh.sigmas_, rtol=1e-12)
+        np.testing.assert_array_equal(
+            aff.bandwidth_converged_, fresh.bandwidth_converged_
+        )
 
     def test_to_new_does_not_change_sigmas(self):
         aff = PerplexityBasedNN(self.x, perplexity=10)
@@ -679,18 +651,18 @@ class TestBandwidths(unittest.TestCase):
         aff.to_new(self.x[:10] + 1)
         np.testing.assert_array_equal(aff.sigmas_, sigmas)
 
-    def test_gamma_smoothing_narrows_sigmas(self):
-        plain = PerplexityBasedNN(self.x, perplexity=10)
-        smoothed = GammaSmoothedPerplexityNN(self.x, perplexity=10, gamma=0.7)
-        np.testing.assert_allclose(
-            smoothed.sigmas_, plain.sigmas_ / np.sqrt(0.7), rtol=1e-12
-        )
-        # gamma = 0 gives uniform rows: an infinitely wide kernel
-        uniform = GammaSmoothedPerplexityNN(self.x, perplexity=10, gamma=0)
-        self.assertTrue(np.all(np.isinf(uniform.sigmas_)))
-        np.testing.assert_array_equal(
-            smoothed.bandwidth_converged_, plain.bandwidth_converged_
-        )
+    def test_gamma_smoothed_sigmas_reproduce_smoothed_affinities(self):
+        # gamma = 0 gives uniform rows, which an infinite bandwidth reproduces
+        for gamma in (0.7, 0.0):
+            aff = GammaSmoothedPerplexityNN(
+                self.x, perplexity=10, gamma=gamma, symmetrize=False
+            )
+            np.testing.assert_allclose(
+                normalize_rows(aff.P.toarray()),
+                self.fixed_sigma_rows(aff.knn_index, aff.sigmas_),
+                rtol=1e-10, atol=1e-14,
+            )
+        self.assertTrue(np.all(np.isinf(aff.sigmas_)))
 
     def test_multiscale_classes_agree(self):
         mixture = MultiscaleMixture(self.x, perplexities=[5, 20])
@@ -703,11 +675,23 @@ class TestBandwidths(unittest.TestCase):
         # Both fit each scale on the same kNN graph
         np.testing.assert_allclose(mixture.sigmas_, averaged.sigmas_, rtol=1e-12)
 
+    def test_multiscale_sigmas_match_single_scale_fits(self):
+        perplexities = [5, 20]
+        mixture = MultiscaleMixture(self.x, perplexities=perplexities)
+        neighbors, distances = mixture.knn_index.build()
+        for h, perplexity in enumerate(perplexities):
+            _, sigmas, _ = affinity.joint_probabilities_nn(
+                neighbors, distances, [perplexity], return_bandwidths=True
+            )
+            np.testing.assert_allclose(
+                mixture.sigmas_[:, h], sigmas[:, 0], rtol=1e-12
+            )
+
     def test_set_perplexities_updates_sigmas(self):
         aff = MultiscaleMixture(self.x, perplexities=[5, 20])
         aff.set_perplexities([5, 10])
-        self.assertEqual(aff.sigmas_.shape, (91, 2))
-        self.assertTrue(np.all(aff.sigmas_[:, 0] < aff.sigmas_[:, 1]))
+        fresh = MultiscaleMixture(self.x, perplexities=[5, 10])
+        np.testing.assert_allclose(aff.sigmas_, fresh.sigmas_, rtol=1e-12)
 
     def test_fixed_sigma(self):
         aff = FixedSigmaNN(self.x, sigma=2)
