@@ -1581,20 +1581,63 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
     return sum_Q
 
 
+cdef inline void _kernel_rows_2d(
+    double * row_above,
+    double * row_below,
+    double y_diff,
+    const double * x_tilde,
+    Py_ssize_t n_interpolation_points_1d,
+    KernelKind kind,
+    double dof,
+    double exponent,
+    bint dof_is_one,
+) noexcept nogil:
+    """Fill the two rows of the embedded kernel matrix that belong to node
+    row `i`, rows `n_interpolation_points_1d + i` and
+    `n_interpolation_points_1d - i`, where `y_diff` is that row's vertical
+    offset from node row 0."""
+    cdef Py_ssize_t j
+    cdef double x_diff, sq_dist, tmp
+    for j in range(n_interpolation_points_1d):
+        x_diff = x_tilde[0] - x_tilde[j]
+
+        if kind == KERNEL_DOF_GRAD:
+            sq_dist = y_diff * y_diff + x_diff * x_diff
+            tmp = (1 + sq_dist / dof) ** exponent * dof_grad_g(sq_dist, dof)
+        elif dof_is_one:
+            tmp = 1 + y_diff * y_diff + x_diff * x_diff
+            if kind == KERNEL_CAUCHY_SQUARED:
+                tmp = 1 / (tmp * tmp)
+            else:
+                tmp = 1 / tmp
+        else:
+            tmp = (1 + (y_diff * y_diff + x_diff * x_diff) / dof) ** exponent
+
+        row_above[n_interpolation_points_1d + j] = tmp
+        row_below[n_interpolation_points_1d + j] = tmp
+        row_above[n_interpolation_points_1d - j] = tmp
+        row_below[n_interpolation_points_1d - j] = tmp
+
+
 cdef double[:, ::1] compute_kernel_tilde_2d(
     KernelKind kind,
     Py_ssize_t n_interpolation_points_1d,
     double coord_min,
     double coord_spacing,
     double dof,
+    Py_ssize_t num_threads,
 ):
     """Evaluate the kernel at every pair of interpolation nodes.
 
     `kind` selects the kernel (see `KernelKind`). It is an enum rather than a
-    function pointer because this is a quarter of a million evaluations per
-    call and an indirect call cannot be inlined; with the kernels written out
-    here, the `kind` and `dof` branches are hoisted out of the loop and the
-    whole body collapses to a handful of instructions.
+    function pointer because this is `n_interpolation_points_1d ** 2`
+    evaluations per call -- 9 million on a grid of 1000 boxes a side with 3
+    interpolation points each -- and an indirect call cannot be inlined;
+    with the kernels written out here, the `kind` and `dof` branches are
+    hoisted out of the loop and the whole body collapses to a handful of
+    instructions. Each node row fills its own two rows of the embedded matrix,
+    so the rows split across threads without write conflicts, and every entry
+    is computed the same way for any thread count.
     """
     cdef:
         double[::1] y_tilde = np.empty(n_interpolation_points_1d, dtype=float)
@@ -1603,11 +1646,11 @@ cdef double[:, ::1] compute_kernel_tilde_2d(
         Py_ssize_t embedded_size = 2 * n_interpolation_points_1d
         double[:, ::1] kernel_tilde = _kernel_buffer_2d(embedded_size, kind)
 
-        Py_ssize_t i, j
-        double y_diff, x_diff, sq_dist, tmp, exponent
+        Py_ssize_t i
+        double exponent
         bint dof_is_one = dof == 1
-        double * row_above
-        double * row_below
+        double * kernel_ptr = &kernel_tilde[0, 0]
+        const double * x_tilde_ptr = &x_tilde[0]
 
     x_tilde[0] = coord_min + coord_spacing / 2
     y_tilde[0] = coord_min + coord_spacing / 2
@@ -1622,31 +1665,27 @@ cdef double[:, ::1] compute_kernel_tilde_2d(
 
     # Evaluate the kernel at the interpolation nodes and form the embedded
     # generating kernel matrix for a circulant matrix. Everything outside the
-    # first row and column is written, so a reused buffer needs no clearing
-    for i in range(n_interpolation_points_1d):
-        y_diff = y_tilde[0] - y_tilde[i]
-        row_above = &kernel_tilde[n_interpolation_points_1d + i, 0]
-        row_below = &kernel_tilde[n_interpolation_points_1d - i, 0]
-
-        for j in range(n_interpolation_points_1d):
-            x_diff = x_tilde[0] - x_tilde[j]
-
-            if kind == KERNEL_DOF_GRAD:
-                sq_dist = y_diff * y_diff + x_diff * x_diff
-                tmp = (1 + sq_dist / dof) ** exponent * dof_grad_g(sq_dist, dof)
-            elif dof_is_one:
-                tmp = 1 + y_diff * y_diff + x_diff * x_diff
-                if kind == KERNEL_CAUCHY_SQUARED:
-                    tmp = 1 / (tmp * tmp)
-                else:
-                    tmp = 1 / tmp
-            else:
-                tmp = (1 + (y_diff * y_diff + x_diff * x_diff) / dof) ** exponent
-
-            row_above[n_interpolation_points_1d + j] = tmp
-            row_below[n_interpolation_points_1d + j] = tmp
-            row_above[n_interpolation_points_1d - j] = tmp
-            row_below[n_interpolation_points_1d - j] = tmp
+    # first row and column is written, so a reused buffer needs no clearing.
+    # Like the other loops here, the single-threaded one runs outside OpenMP
+    if num_threads <= 1:
+        for i in range(n_interpolation_points_1d):
+            _kernel_rows_2d(
+                kernel_ptr + (n_interpolation_points_1d + i) * embedded_size,
+                kernel_ptr + (n_interpolation_points_1d - i) * embedded_size,
+                y_tilde[0] - y_tilde[i], x_tilde_ptr, n_interpolation_points_1d,
+                kind, dof, exponent, dof_is_one,
+            )
+    else:
+        for i in prange(
+            n_interpolation_points_1d, nogil=True, schedule="static",
+            num_threads=num_threads,
+        ):
+            _kernel_rows_2d(
+                kernel_ptr + (n_interpolation_points_1d + i) * embedded_size,
+                kernel_ptr + (n_interpolation_points_1d - i) * embedded_size,
+                y_tilde[0] - y_tilde[i], x_tilde_ptr, n_interpolation_points_1d,
+                kind, dof, exponent, dof_is_one,
+            )
 
     return kernel_tilde
 
@@ -1759,19 +1798,19 @@ cpdef tuple estimate_negative_gradient_fft_2d(
 
     # Evaluate the squared cauchy kernel at the interpolation nodes
     cdef double[:, ::1] sq_kernel_tilde = compute_kernel_tilde_2d(
-         KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof,
+         KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
     )
     # The non-square cauchy kernel is only used if dof != 1, so don't do unnecessary work
     cdef double[:, ::1] kernel_tilde
     if dof != 1:
         kernel_tilde = compute_kernel_tilde_2d(
-            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof,
+            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
         )
     # The dof-gradient kernel M = k * g is only needed when learning dof
     cdef double[:, ::1] dof_kernel_tilde
     if compute_dof_grad:
         dof_kernel_tilde = compute_kernel_tilde_2d(
-            KERNEL_DOF_GRAD, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof,
+            KERNEL_DOF_GRAD, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
         )
 
     # STEP 1: Compute the w coefficients
@@ -1962,13 +2001,13 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(
 
     # Evaluate the the squared cauchy kernel at the interpolation nodes
     cdef double[:, ::1] sq_kernel_tilde = compute_kernel_tilde_2d(
-         KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof,
+         KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
     )
     # The non-square cauchy kernel is only used if dof != 1, so don't do unnecessary work
     cdef double[:, ::1] kernel_tilde
     if dof != 1:
         kernel_tilde = compute_kernel_tilde_2d(
-            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof,
+            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
         )
 
     # STEP 1: Compute the w coefficients

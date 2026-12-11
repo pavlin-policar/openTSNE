@@ -553,6 +553,29 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     results.append((gradient, sum_q, dof_grad))
                 self.assert_all_match_first(results)
 
+    def test_2d_kernels(self):
+        """The kernels at the interpolation nodes are split across threads by
+        node row. Every kernel kind is evaluated -- the squared kernel alone
+        at dof 1, the plain one too otherwise, and the dof-gradient one -- on a
+        grid of 5 * 81 nodes a side, which splits into uneven blocks of rows."""
+        from openTSNE import _tsne
+
+        random_state = np.random.RandomState(0)
+        embedding = random_state.uniform(0, 81.9, (1500, 2))
+        for dof in (1, 0.7, 2.3):
+            for compute_dof_grad in (False, True):
+                results = []
+                for num_threads in (1, 4):
+                    gradient = np.zeros_like(embedding)
+                    sum_q, dof_grad = _tsne.estimate_negative_gradient_fft_2d(
+                        embedding, gradient, n_interpolation_points=5,
+                        dof=dof, num_threads=num_threads,
+                        compute_dof_grad=compute_dof_grad,
+                    )
+                    results.append((gradient, sum_q, dof_grad))
+                self.assertEqual(results[0][2] != 0, compute_dof_grad)
+                self.assert_all_match_first(results)
+
     def test_interpolation_grid_1d(self):
         from openTSNE import _tsne
 
