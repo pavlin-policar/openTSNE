@@ -69,6 +69,9 @@ min_num_intervals: int
 ints_in_interval: float
     Our implementation dynamically determines the number of cells such that the accuracy for any given interval remains fixed. This value indicates the size of the interval/cell in any dimension e.g. setting this value to 3 indicates that all the cells should have side length of 3.
 
+max_num_intervals: Optional[int]
+    The largest number of intervals/cells in any dimension, 1000 by default. An embedding wider than this many ``ints_in_interval``-wide cells gets wider cells instead, and the gradient loses accuracy: on embeddings spanning about 2000 units, the error grows from around 2% to over 20%. Setting this to ``None`` removes the limit, so the cells keep their size; the grid's memory and time then grow with the square of the embedding's extent in 2D.
+
 
 References
 ----------

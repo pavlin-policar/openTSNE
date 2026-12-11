@@ -112,6 +112,7 @@ cpdef double kl_divergence_approx_fft(
     Py_ssize_t n_interpolation_points=3,
     Py_ssize_t min_num_intervals=10,
     double ints_in_interval=1,
+    max_num_intervals=1000,
 ):
     """Compute the KL divergence using the interpolation based approximation."""
     cdef:
@@ -127,6 +128,9 @@ cpdef double kl_divergence_approx_fft(
         double kl_divergence = 0
 
 
+    # Positional arguments, with `num_threads=1` and `compute_dof_grad=False`:
+    # Cython resolves a call with keyword arguments by name at runtime, but
+    # these functions are only cimported, so it fails with a NameError
     if n_dims == 1:
         sum_Q, _ = estimate_negative_gradient_fft_1d(
             embedding.ravel(),
@@ -135,6 +139,9 @@ cpdef double kl_divergence_approx_fft(
             min_num_intervals,
             ints_in_interval,
             dof,
+            1,
+            False,
+            max_num_intervals,
         )
     elif n_dims == 2:
         sum_Q, _ = estimate_negative_gradient_fft_2d(
@@ -144,6 +151,9 @@ cpdef double kl_divergence_approx_fft(
             min_num_intervals,
             ints_in_interval,
             dof,
+            1,
+            False,
+            max_num_intervals,
         )
     else:
         return -1

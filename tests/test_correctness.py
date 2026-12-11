@@ -658,3 +658,129 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(gradient, reference, rtol=1e-10, atol=atol)
                     np.testing.assert_allclose(sum_q, results[0][1], rtol=1e-10)
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
+
+
+class TestFFTGradientMaxNumIntervals(unittest.TestCase):
+    """The FFT gradient uses grid cells ``ints_in_interval`` wide, but at most
+    ``max_num_intervals`` of them per dimension. Past that the cells widen and
+    the interpolation, and with it the gradient, loses accuracy."""
+
+    @staticmethod
+    def clustered_embedding(random_state, n_dims, span, n_samples=2000):
+        # Tight clusters with the two outermost fixed at the ends, so the
+        # embedding spans `span` in every dimension
+        centers = random_state.uniform(-span / 2, span / 2, (8, n_dims))
+        centers[0], centers[1] = -span / 2, span / 2
+        clusters = [random_state.normal(c, 3, (n_samples // 8, n_dims)) for c in centers]
+        return np.ascontiguousarray(np.concatenate(clusters))
+
+    @staticmethod
+    def fft_gradient(embedding, **kwargs):
+        from openTSNE import _tsne
+
+        if embedding.shape[1] == 1:
+            f = _tsne.estimate_negative_gradient_fft_1d
+            embedding = embedding.ravel()
+        else:
+            f = _tsne.estimate_negative_gradient_fft_2d
+        gradient = np.zeros_like(embedding)
+        sum_q, _ = f(embedding, gradient, **kwargs)
+        return gradient.reshape(-1, 1) if gradient.ndim == 1 else gradient, sum_q
+
+    @staticmethod
+    def exact_gradient(embedding):
+        # The negative gradient term at dof=1, sum_j q_ij^2 (y_j - y_i) / Z, in
+        # the sign convention of the gradient functions
+        diff = embedding[None, :, :] - embedding[:, None, :]
+        q = 1 / (1 + np.sum(diff ** 2, axis=-1))
+        np.fill_diagonal(q, 0)
+        sum_q = np.sum(q)
+        return np.einsum("ij,ijd->id", q ** 2, diff) / sum_q, sum_q
+
+    def test_no_limit_matches_default_on_small_grids(self):
+        random_state = np.random.RandomState(0)
+        for n_dims in (1, 2):
+            embedding = self.clustered_embedding(random_state, n_dims, span=300)
+            expected = self.fft_gradient(embedding)
+            for max_num_intervals in (None, 1000, 5000):
+                gradient, sum_q = self.fft_gradient(
+                    embedding, max_num_intervals=max_num_intervals
+                )
+                np.testing.assert_array_equal(gradient, expected[0])
+                self.assertEqual(sum_q, expected[1])
+
+    def test_no_limit_is_accurate_on_wide_embeddings(self):
+        # Wider than the default limit of 1000 cells at `ints_in_interval=1`.
+        # Without a limit the error stays at the ~2% it is on narrow
+        # embeddings; with it, the cells widen and the error grows
+        random_state = np.random.RandomState(0)
+        for n_dims, span in ((1, 3000), (2, 1600)):
+            embedding = self.clustered_embedding(random_state, n_dims, span)
+            exact, _ = self.exact_gradient(embedding)
+
+            def rel_error(**kwargs):
+                gradient, _ = self.fft_gradient(embedding, **kwargs)
+                return np.linalg.norm(gradient - exact) / np.linalg.norm(exact)
+
+            limited, unlimited = rel_error(), rel_error(max_num_intervals=None)
+            self.assertLess(unlimited, 0.03, (n_dims, span))
+            self.assertGreater(limited, 2 * unlimited, (n_dims, span))
+
+    def test_limit_below_needed_number_of_intervals(self):
+        # An embedding 300 wide needs 300 cells at `ints_in_interval=1`; limited
+        # to 40, the grid is the same as the one `ints_in_interval=span/40.5`
+        # gives without a limit
+        random_state = np.random.RandomState(0)
+        for n_dims in (1, 2):
+            embedding = self.clustered_embedding(random_state, n_dims, span=300)
+            span = np.max(embedding) - np.min(embedding)
+            limited = self.fft_gradient(embedding, max_num_intervals=40)
+            expected = self.fft_gradient(embedding, ints_in_interval=span / 40.5)
+            np.testing.assert_allclose(limited[0], expected[0], rtol=1e-12, atol=1e-15)
+            np.testing.assert_allclose(limited[1], expected[1], rtol=1e-12)
+            # Coarser cells than the 300 needed change the result
+            default, _ = self.fft_gradient(embedding)
+            self.assertFalse(np.allclose(limited[0], default))
+
+    def test_invalid_limit_raises(self):
+        embedding = self.clustered_embedding(np.random.RandomState(0), 2, span=50)
+        for n_dims in (1, 2):
+            for max_num_intervals in (0, -1):
+                with self.assertRaises(ValueError):
+                    self.fft_gradient(
+                        embedding[:, :n_dims].copy(), max_num_intervals=max_num_intervals
+                    )
+        with self.assertRaises(ValueError):
+            openTSNE.TSNE(
+                negative_gradient_method="fft", max_num_intervals=0, n_iter=10,
+                early_exaggeration_iter=10, random_state=0,
+            ).fit(np.random.RandomState(0).normal(size=(100, 4)))
+
+    def test_2d_grid_too_large_for_int_raises(self):
+        # 20,000 cells per dimension with 3 interpolation points each make a
+        # grid of 60,000^2 points, more than a C int counts
+        embedding = np.array([[-10_000.0, -10_000.0], [10_000.0, 10_000.0]])
+        with self.assertRaises(ValueError):
+            self.fft_gradient(embedding, max_num_intervals=None)
+        # The default limit keeps the same embedding on a small enough grid
+        self.fft_gradient(embedding)
+
+    def test_kl_divergence_approx_fft_takes_limit(self):
+        import scipy.sparse as sp
+        from openTSNE.kl_divergence import kl_divergence_approx_fft
+
+        random_state = np.random.RandomState(0)
+        embedding = self.clustered_embedding(random_state, 2, span=300, n_samples=200)
+        P = sp.random(200, 200, density=0.05, random_state=random_state, format="csr")
+        P = (P / P.sum()).tocsr()
+
+        def kl(max_num_intervals):
+            return kl_divergence_approx_fft(
+                P.indices, P.indptr, P.data, embedding,
+                max_num_intervals=max_num_intervals,
+            )
+
+        self.assertEqual(kl(None), kl(1000))
+        self.assertNotEqual(kl(40), kl(1000))
+        with self.assertRaises(ValueError):
+            kl(0)

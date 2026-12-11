@@ -19,6 +19,32 @@ from ._matrix_mul.matrix_mul cimport matrix_multiply_fft_1d, matrix_multiply_fft
 cdef double EPSILON = np.finfo(np.float64).eps
 
 
+cdef int next_smooth_size(int n):
+    """The smallest integer >= ``n`` of the form 2^a 3^b 5^c 7^d, a size FFTW
+    transforms efficiently."""
+    cdef int m, f
+    while True:
+        m = n
+        for f in (2, 3, 5, 7):
+            while m % f == 0:
+                m //= f
+        if m == 1:
+            return n
+        n += 1
+
+
+cdef Py_ssize_t _box_limit(object max_num_intervals) except -1:
+    """The limit on boxes per dimension, or 0 for none (``None``)."""
+    if max_num_intervals is None:
+        return 0
+    if max_num_intervals < 1:
+        raise ValueError(
+            "`max_num_intervals` must be a positive integer or None; got "
+            f"{max_num_intervals!r}."
+        )
+    return max_num_intervals
+
+
 cdef extern from "math.h":
     double sqrt(double x) nogil
     double log(double x) nogil
@@ -1193,6 +1219,7 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     double dof=1,
     Py_ssize_t num_threads=1,
     bint compute_dof_grad=False,
+    max_num_intervals=1000,
 ):
     """Estimate the negative t-SNE gradient using the FFT interpolation scheme.
 
@@ -1239,7 +1266,12 @@ cpdef tuple estimate_negative_gradient_fft_1d(
             i += 1
         n_boxes = recommended_boxes[i]
     else:
-        n_boxes = 1000
+        # Above the table, the next box count that FFTW handles well.
+        n_boxes = next_smooth_size(n_boxes)
+    # At most `max_num_intervals` boxes per dimension; None sets no limit.
+    cdef Py_ssize_t box_limit = _box_limit(max_num_intervals)
+    if 0 < box_limit < n_boxes:
+        n_boxes = box_limit
 
     cdef double box_width = (y_max - y_min) / n_boxes
 
@@ -1660,6 +1692,7 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     double dof=1,
     Py_ssize_t num_threads=1,
     bint compute_dof_grad=False,
+    max_num_intervals=1000,
 ):
     """Estimate the negative t-SNE gradient using the FFT interpolation scheme.
 
@@ -1714,7 +1747,19 @@ cpdef tuple estimate_negative_gradient_fft_2d(
             i += 1
         n_boxes_1d = recommended_boxes[i]
     else:
-        n_boxes_1d = 1000 
+        # Above the table, the next box count that FFTW handles well.
+        n_boxes_1d = next_smooth_size(n_boxes_1d)
+    # At most `max_num_intervals` boxes per dimension; None sets no limit.
+    cdef Py_ssize_t box_limit = _box_limit(max_num_intervals)
+    if 0 < box_limit < n_boxes_1d:
+        n_boxes_1d = box_limit
+    # The grid holds (n_boxes_1d * n_interpolation_points)^2 points, counted in a C int.
+    if n_boxes_1d * n_interpolation_points > 46340:
+        raise ValueError(
+            f"The embedding spans {n_boxes_1d} grid cells per dimension; with "
+            f"{n_interpolation_points} interpolation points each the 2-D grid is too "
+            f"large. Set `max_num_intervals` or increase `ints_in_interval`."
+        )
 
     cdef int n_total_boxes = n_boxes_1d ** 2
     cdef double box_width = (coord_max - coord_min) / n_boxes_1d
