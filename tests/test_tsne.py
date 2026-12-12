@@ -99,6 +99,7 @@ class TestTSNEParameterFlow(unittest.TestCase):
         "n_interpolation_points": [3, 5],
         "min_num_intervals": [10, 20, 30],
         "ints_in_interval": [1, 2, 5],
+        "max_num_intervals": [None, 500, 1000],
         "max_grad_norm": [None, 0.5, 1],
         "max_step_norm": [None, 1, 5],
         "n_jobs": [1, 2, 4],

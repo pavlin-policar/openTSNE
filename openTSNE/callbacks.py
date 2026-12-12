@@ -57,6 +57,7 @@ class VerifyExaggerationError(Callback):
                 n_interpolation_points=params["n_interpolation_points"],
                 min_num_intervals=params["min_num_intervals"],
                 ints_in_interval=params["ints_in_interval"],
+                max_num_intervals=params.get("max_num_intervals", 1000),
                 dof=state.dof,
             )
         elif method in {"bh", "BH", "barnes-hut"}:

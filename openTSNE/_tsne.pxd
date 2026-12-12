@@ -57,6 +57,7 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     double dof=*,
     Py_ssize_t num_threads=*,
     bint compute_dof_grad=*,
+    object max_num_intervals=*,
 )
 
 cpdef tuple prepare_negative_gradient_fft_interpolation_grid_1d(
@@ -87,6 +88,7 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     double dof=*,
     Py_ssize_t num_threads=*,
     bint compute_dof_grad=*,
+    object max_num_intervals=*,
 )
 
 cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(

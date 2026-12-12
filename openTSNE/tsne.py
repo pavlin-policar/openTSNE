@@ -766,6 +766,14 @@ class TSNEEmbedding(_EmbeddingArray):
         ``ints_in_interval`` parameter. Higher values provide more accurate
         gradient estimations.
 
+    max_num_intervals: Optional[int]
+        Only used when ``negative_gradient_method="fft"`` or its other aliases.
+        The largest number of grid cells per dimension. Once the embedding
+        spans more than this many ``ints_in_interval``-wide cells, the cells
+        widen and the gradient estimate loses accuracy. ``None`` removes the
+        limit, at a memory and time cost that grows with the square of the
+        embedding's extent in 2-D.
+
     knn_kwargs: Optional[None, dict]
         Optional keyword arguments that will be passed to the ``knn_index``.
 
@@ -833,6 +841,7 @@ class TSNEEmbedding(_EmbeddingArray):
         n_interpolation_points=3,
         min_num_intervals=50,
         ints_in_interval=1,
+        max_num_intervals=1000,
         negative_gradient_method="auto",
         random_state=None,
         optimizer=None,
@@ -860,6 +869,7 @@ class TSNEEmbedding(_EmbeddingArray):
                 "n_interpolation_points": n_interpolation_points,
                 "min_num_intervals": min_num_intervals,
                 "ints_in_interval": ints_in_interval,
+                "max_num_intervals": max_num_intervals,
                 "dof": dof,
             }
         )
@@ -1560,6 +1570,14 @@ class TSNE(BaseEstimator):
         ``ints_in_interval`` parameter. Higher values provide more accurate
         gradient estimations.
 
+    max_num_intervals: Optional[int]
+        Only used when ``negative_gradient_method="fft"`` or its other aliases.
+        The largest number of grid cells per dimension. Once the embedding
+        spans more than this many ``ints_in_interval``-wide cells, the cells
+        widen and the gradient estimate loses accuracy. ``None`` removes the
+        limit, at a memory and time cost that grows with the square of the
+        embedding's extent in 2-D.
+
     ints_in_interval: float
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
         Indicates how large a grid cell should be e.g. a value of 3 indicates a
@@ -1658,6 +1676,7 @@ class TSNE(BaseEstimator):
         n_interpolation_points=3,
         min_num_intervals=50,
         ints_in_interval=1,
+        max_num_intervals=1000,
         initialization="pca",
         metric="euclidean",
         metric_params=None,
@@ -1693,6 +1712,7 @@ class TSNE(BaseEstimator):
         self.n_interpolation_points = n_interpolation_points
         self.min_num_intervals = min_num_intervals
         self.ints_in_interval = ints_in_interval
+        self.max_num_intervals = max_num_intervals
 
         # Check if the number of components match the initialization dimension
         if isinstance(initialization, np.ndarray):
@@ -1958,6 +1978,7 @@ class TSNE(BaseEstimator):
             "n_interpolation_points": self.n_interpolation_points,
             "min_num_intervals": self.min_num_intervals,
             "ints_in_interval": self.ints_in_interval,
+            "max_num_intervals": self.max_num_intervals,
             "max_grad_norm": self.max_grad_norm,
             "max_step_norm": self.max_step_norm,
             "n_jobs": self.n_jobs,
@@ -2198,6 +2219,7 @@ class gradient_descent:
         n_interpolation_points=3,
         min_num_intervals=50,
         ints_in_interval=1,
+        max_num_intervals=1000,
         reference_embedding=None,
         n_jobs=1,
         use_callbacks=False,
@@ -2297,6 +2319,14 @@ class gradient_descent:
             aliases. The minimum number of grid cells to use, regardless of the
             ``ints_in_interval`` parameter. Higher values provide more accurate
             gradient estimations.
+
+        max_num_intervals: Optional[int]
+            Only used when ``negative_gradient_method="fft"`` or its other aliases.
+            The largest number of grid cells per dimension. Once the embedding
+            spans more than this many ``ints_in_interval``-wide cells, the cells
+            widen and the gradient estimate loses accuracy. ``None`` removes the
+            limit, at a memory and time cost that grows with the square of the
+            embedding's extent in 2-D.
 
         ints_in_interval: float
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -2414,6 +2444,7 @@ class gradient_descent:
             "n_interpolation_points": n_interpolation_points,
             "min_num_intervals": min_num_intervals,
             "ints_in_interval": ints_in_interval,
+            "max_num_intervals": max_num_intervals,
         }
 
         # Lie about the P values for bigger attraction forces
