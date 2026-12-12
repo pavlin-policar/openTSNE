@@ -226,7 +226,7 @@ cdef void _positive_gradient_1d(
                 sum_P_i = sum_P_i + p_ij
                 if dof != 1:
                     # Now we need to do the exp by dof
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
                 else:
                     kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
@@ -294,7 +294,7 @@ cdef void _positive_gradient_2d(
                 sum_P_i = sum_P_i + p_ij
                 if dof != 1:
                     # Now we need to do the exp by dof
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
                 else:
                     kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
@@ -367,7 +367,7 @@ cdef void _positive_gradient_3d(
                 sum_P_i = sum_P_i + p_ij
                 if dof != 1:
                     # Now we need to do the exp by dof
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
                 else:
                     kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
@@ -446,7 +446,7 @@ cdef int _positive_gradient_nd(
                     sum_P_i = sum_P_i + p_ij
                     if dof != 1:
                         # Now we need to do the exp by dof
-                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
                     else:
                         kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
