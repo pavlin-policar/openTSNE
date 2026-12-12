@@ -1,4 +1,5 @@
 """Tests for the learnable degrees-of-freedom feature."""
+import copy
 import logging
 import unittest
 import warnings
@@ -1349,3 +1350,66 @@ class TestPartialDof(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDofGradientDeterminism(unittest.TestCase):
+    """Learning dof follows the positive dof gradient summed over every
+    neighbour pair. The sum is collected per point and added up in point
+    order, so it is the same on every call and for every thread count; a
+    reduction across threads would round differently from run to run, and the
+    learned dof, and with it the whole embedding, would drift apart."""
+
+    @staticmethod
+    def random_affinities(random_state, n_samples, n_neighbors):
+        indices = np.concatenate([
+            random_state.choice(n_samples, n_neighbors, replace=False)
+            for _ in range(n_samples)
+        ]).astype(np.int32)
+        indptr = np.arange(0, n_samples * n_neighbors + 1, n_neighbors, dtype=np.int32)
+        P_data = random_state.uniform(0, 1, n_samples * n_neighbors)
+        P_data /= P_data.sum()
+        return indices, indptr, P_data
+
+    def test_positive_terms_do_not_depend_on_threads(self):
+        from openTSNE import _tsne
+
+        random_state = np.random.RandomState(0)
+        n_samples = 20000
+        indices, indptr, P_data = self.random_affinities(random_state, n_samples, 30)
+        for n_dims in (1, 2, 3, 4):
+            embedding = random_state.normal(0, 10, (n_samples, n_dims))
+            with self.subTest(n_dims=n_dims):
+                results = set()
+                for num_threads in (1, 2, 3, 8, 8, 8, 8, 8):
+                    gradient = np.zeros_like(embedding)
+                    results.add(_tsne.estimate_positive_gradient_nn(
+                        indices, indptr, P_data, embedding, embedding, gradient,
+                        dof=0.7, num_threads=num_threads,
+                        should_eval_error=True, compute_dof_grad=True,
+                    ))
+                self.assertEqual(len(results), 1, results)
+
+    def test_learned_dof_runs_are_reproducible(self):
+        from openTSNE import initialization
+
+        # The affinities and the initialization are computed once: this is
+        # about the optimization, while the neighbour search and PCA run in
+        # third-party linear algebra that need not be bitwise reproducible on
+        # every platform. Each run gets its own copy of the affinities, since
+        # exaggeration scales P in place and back, which can change its last
+        # bits
+        x, _ = datasets.make_blobs(2000, n_features=10, centers=5, random_state=0)
+        affinities = affinity.PerplexityBasedNN(
+            x, perplexity=30, method="exact", random_state=0
+        )
+        init = initialization.pca(x, random_state=0)
+        for name, TSNE_ in (("bh", TSNE_BH), ("fft", TSNE_FFT)):
+            with self.subTest(method=name):
+                runs = [
+                    TSNE_(
+                        dof="auto", n_jobs=4, early_exaggeration_iter=25, n_iter=100,
+                    ).fit(affinities=copy.deepcopy(affinities), initialization=init.copy())
+                    for _ in range(2)
+                ]
+                np.testing.assert_array_equal(runs[0], runs[1])
+                self.assertEqual(runs[0].dof_, runs[1].dof_)

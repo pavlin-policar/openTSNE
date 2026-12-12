@@ -117,6 +117,11 @@ cpdef double[:, ::1] compute_gaussian_perplexity(
 # per neighbour. Each function is therefore compiled twice, once per mode:
 # `if _positive_gradient_mode is _WithTerms` is resolved by Cython, so the
 # `_Plain` variant contains none of that code, not even a branch around it.
+# The `_WithTerms` variant writes each point's sum_P, KL and dof-gradient terms
+# to its own row of `row_terms` rather than reducing them across threads: the
+# guided schedule hands rows to threads in a different order on every call, so
+# a reduction would round differently from run to run, and the dof is learned
+# from that sum.
 cdef struct _Plain:
     char unused
 
@@ -140,14 +145,12 @@ cdef void _positive_gradient_1d(
     Py_ssize_t num_threads,
     bint should_eval_error,
     bint compute_dof_grad,
-    double * sum_P_out,
-    double * kl_divergence_out,
-    double * alpha_grad_pos_out,
+    double * row_terms,
 ) noexcept nogil:
     cdef:
         Py_ssize_t i, j, k
         double y_i0, diff_0, d_ij, p_ij, q_ij, pq_ij, grad_0, log_s, frac
-        double sum_P = 0, kl_divergence = 0, alpha_grad_pos = 0
+        double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
         double * grad = &gradient[0, 0]
@@ -155,6 +158,10 @@ cdef void _positive_gradient_1d(
     for i in prange(gradient.shape[0], schedule="guided", num_threads=num_threads):
         y_i0 = emb[i]
         grad_0 = 0
+        if _positive_gradient_mode is _WithTerms:
+            sum_P_i = 0
+            kl_divergence_i = 0
+            alpha_grad_pos_i = 0
 
         for k in range(indptr[i], indptr[i + 1]):
             j = indices[k]
@@ -175,22 +182,21 @@ cdef void _positive_gradient_1d(
                 if compute_dof_grad:
                     log_s = log(1.0 + d_ij / dof)
                     frac = d_ij / (dof + d_ij)
-                    alpha_grad_pos += p_ij * (log_s - frac)
+                    alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
 
                 if should_eval_error:
-                    sum_P += p_ij
+                    sum_P_i = sum_P_i + p_ij
                     if dof != 1:
                         # Now we need to do the exp by dof
-                        kl_divergence += p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
                     else:
-                        kl_divergence += p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
         grad[i] += grad_0
-
-    if _positive_gradient_mode is _WithTerms:
-        sum_P_out[0] = sum_P
-        kl_divergence_out[0] = kl_divergence
-        alpha_grad_pos_out[0] = alpha_grad_pos
+        if _positive_gradient_mode is _WithTerms:
+            row_terms[3 * i] = sum_P_i
+            row_terms[3 * i + 1] = kl_divergence_i
+            row_terms[3 * i + 2] = alpha_grad_pos_i
 
 
 cdef void _positive_gradient_2d(
@@ -205,15 +211,13 @@ cdef void _positive_gradient_2d(
     Py_ssize_t num_threads,
     bint should_eval_error,
     bint compute_dof_grad,
-    double * sum_P_out,
-    double * kl_divergence_out,
-    double * alpha_grad_pos_out,
+    double * row_terms,
 ) noexcept nogil:
     cdef:
         Py_ssize_t i, j, k
         double y_i0, y_i1, diff_0, diff_1, d_ij, p_ij, q_ij, pq_ij
         double grad_0, grad_1, log_s, frac
-        double sum_P = 0, kl_divergence = 0, alpha_grad_pos = 0
+        double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
         double * grad = &gradient[0, 0]
@@ -223,6 +227,10 @@ cdef void _positive_gradient_2d(
         y_i1 = emb[2 * i + 1]
         grad_0 = 0
         grad_1 = 0
+        if _positive_gradient_mode is _WithTerms:
+            sum_P_i = 0
+            kl_divergence_i = 0
+            alpha_grad_pos_i = 0
 
         for k in range(indptr[i], indptr[i + 1]):
             j = indices[k]
@@ -245,23 +253,22 @@ cdef void _positive_gradient_2d(
                 if compute_dof_grad:
                     log_s = log(1.0 + d_ij / dof)
                     frac = d_ij / (dof + d_ij)
-                    alpha_grad_pos += p_ij * (log_s - frac)
+                    alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
 
                 if should_eval_error:
-                    sum_P += p_ij
+                    sum_P_i = sum_P_i + p_ij
                     if dof != 1:
                         # Now we need to do the exp by dof
-                        kl_divergence += p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
                     else:
-                        kl_divergence += p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
         grad[2 * i] += grad_0
         grad[2 * i + 1] += grad_1
-
-    if _positive_gradient_mode is _WithTerms:
-        sum_P_out[0] = sum_P
-        kl_divergence_out[0] = kl_divergence
-        alpha_grad_pos_out[0] = alpha_grad_pos
+        if _positive_gradient_mode is _WithTerms:
+            row_terms[3 * i] = sum_P_i
+            row_terms[3 * i + 1] = kl_divergence_i
+            row_terms[3 * i + 2] = alpha_grad_pos_i
 
 
 cdef void _positive_gradient_3d(
@@ -276,15 +283,13 @@ cdef void _positive_gradient_3d(
     Py_ssize_t num_threads,
     bint should_eval_error,
     bint compute_dof_grad,
-    double * sum_P_out,
-    double * kl_divergence_out,
-    double * alpha_grad_pos_out,
+    double * row_terms,
 ) noexcept nogil:
     cdef:
         Py_ssize_t i, j, k
         double y_i0, y_i1, y_i2, diff_0, diff_1, diff_2, d_ij, p_ij, q_ij, pq_ij
         double grad_0, grad_1, grad_2, log_s, frac
-        double sum_P = 0, kl_divergence = 0, alpha_grad_pos = 0
+        double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
         double * grad = &gradient[0, 0]
@@ -296,6 +301,10 @@ cdef void _positive_gradient_3d(
         grad_0 = 0
         grad_1 = 0
         grad_2 = 0
+        if _positive_gradient_mode is _WithTerms:
+            sum_P_i = 0
+            kl_divergence_i = 0
+            alpha_grad_pos_i = 0
 
         for k in range(indptr[i], indptr[i + 1]):
             j = indices[k]
@@ -320,24 +329,23 @@ cdef void _positive_gradient_3d(
                 if compute_dof_grad:
                     log_s = log(1.0 + d_ij / dof)
                     frac = d_ij / (dof + d_ij)
-                    alpha_grad_pos += p_ij * (log_s - frac)
+                    alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
 
                 if should_eval_error:
-                    sum_P += p_ij
+                    sum_P_i = sum_P_i + p_ij
                     if dof != 1:
                         # Now we need to do the exp by dof
-                        kl_divergence += p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
                     else:
-                        kl_divergence += p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
 
         grad[3 * i] += grad_0
         grad[3 * i + 1] += grad_1
         grad[3 * i + 2] += grad_2
-
-    if _positive_gradient_mode is _WithTerms:
-        sum_P_out[0] = sum_P
-        kl_divergence_out[0] = kl_divergence
-        alpha_grad_pos_out[0] = alpha_grad_pos
+        if _positive_gradient_mode is _WithTerms:
+            row_terms[3 * i] = sum_P_i
+            row_terms[3 * i + 1] = kl_divergence_i
+            row_terms[3 * i + 2] = alpha_grad_pos_i
 
 
 cdef int _positive_gradient_nd(
@@ -352,16 +360,14 @@ cdef int _positive_gradient_nd(
     Py_ssize_t num_threads,
     bint should_eval_error,
     bint compute_dof_grad,
-    double * sum_P_out,
-    double * kl_divergence_out,
-    double * alpha_grad_pos_out,
+    double * row_terms,
 ) except -1 nogil:
     cdef:
         Py_ssize_t n_dims = gradient.shape[1]
         Py_ssize_t i, j, k, d
         double * diff
         double d_ij, p_ij, q_ij, pq_ij, log_s, frac
-        double sum_P = 0, kl_divergence = 0, alpha_grad_pos = 0
+        double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
         double * grad = &gradient[0, 0]
@@ -375,6 +381,10 @@ cdef int _positive_gradient_nd(
                 raise MemoryError()
 
         for i in prange(gradient.shape[0], schedule="guided"):
+            if _positive_gradient_mode is _WithTerms:
+                sum_P_i = 0
+                kl_divergence_i = 0
+                alpha_grad_pos_i = 0
             # Iterate over all the neighbors `j` and sum up their contribution
             for k in range(indptr[i], indptr[i + 1]):
                 j = indices[k]
@@ -401,22 +411,23 @@ cdef int _positive_gradient_nd(
                     if compute_dof_grad:
                         log_s = log(1.0 + d_ij / dof)
                         frac = d_ij / (dof + d_ij)
-                        alpha_grad_pos += p_ij * (log_s - frac)
+                        alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
 
                     if should_eval_error:
-                        sum_P += p_ij
+                        sum_P_i = sum_P_i + p_ij
                         if dof != 1:
                             # Now we need to do the exp by dof
-                            kl_divergence += p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
+                            kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij ** dof + EPSILON)) + EPSILON)
                         else:
-                            kl_divergence += p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                            kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+
+            if _positive_gradient_mode is _WithTerms:
+                row_terms[3 * i] = sum_P_i
+                row_terms[3 * i + 1] = kl_divergence_i
+                row_terms[3 * i + 2] = alpha_grad_pos_i
 
         free(diff)
 
-    if _positive_gradient_mode is _WithTerms:
-        sum_P_out[0] = sum_P
-        kl_divergence_out[0] = kl_divergence
-        alpha_grad_pos_out[0] = alpha_grad_pos
     return 0
 
 
@@ -432,9 +443,7 @@ cdef int _positive_gradient(
     Py_ssize_t num_threads,
     bint should_eval_error,
     bint compute_dof_grad,
-    double * sum_P_out,
-    double * kl_divergence_out,
-    double * alpha_grad_pos_out,
+    double * row_terms,
 ) except -1 nogil:
     cdef Py_ssize_t n_dims = gradient.shape[1]
 
@@ -442,25 +451,25 @@ cdef int _positive_gradient(
         _positive_gradient_1d(
             mode, indices, indptr, P_data, embedding, reference_embedding,
             gradient, dof, num_threads, should_eval_error, compute_dof_grad,
-            sum_P_out, kl_divergence_out, alpha_grad_pos_out,
+            row_terms,
         )
     elif n_dims == 2:
         _positive_gradient_2d(
             mode, indices, indptr, P_data, embedding, reference_embedding,
             gradient, dof, num_threads, should_eval_error, compute_dof_grad,
-            sum_P_out, kl_divergence_out, alpha_grad_pos_out,
+            row_terms,
         )
     elif n_dims == 3:
         _positive_gradient_3d(
             mode, indices, indptr, P_data, embedding, reference_embedding,
             gradient, dof, num_threads, should_eval_error, compute_dof_grad,
-            sum_P_out, kl_divergence_out, alpha_grad_pos_out,
+            row_terms,
         )
     else:
         _positive_gradient_nd(
             mode, indices, indptr, P_data, embedding, reference_embedding,
             gradient, dof, num_threads, should_eval_error, compute_dof_grad,
-            sum_P_out, kl_divergence_out, alpha_grad_pos_out,
+            row_terms,
         )
     return 0
 
@@ -478,8 +487,9 @@ cpdef tuple estimate_positive_gradient_nn(
     bint compute_dof_grad=False,
 ):
     cdef:
-        Py_ssize_t n_samples = gradient.shape[0]
+        Py_ssize_t i, n_samples = gradient.shape[0]
         double kl_divergence = 0, sum_P = 0, alpha_grad_pos = 0
+        double[:, ::1] row_terms
         _Plain plain = _Plain(unused=0)
         _WithTerms with_terms = _WithTerms(unused=0)
 
@@ -493,21 +503,29 @@ cpdef tuple estimate_positive_gradient_nn(
     if dof <= 0:
         dof = 1e-8
 
-    with nogil:
-        if should_eval_error or compute_dof_grad:
-            _positive_gradient(
-                with_terms, indices, indptr, P_data, embedding,
-                reference_embedding, gradient, dof, num_threads,
-                should_eval_error, compute_dof_grad,
-                &sum_P, &kl_divergence, &alpha_grad_pos,
-            )
-        else:
+    if not (should_eval_error or compute_dof_grad):
+        with nogil:
             _positive_gradient(
                 plain, indices, indptr, P_data, embedding,
                 reference_embedding, gradient, dof, num_threads,
-                should_eval_error, compute_dof_grad,
-                &sum_P, &kl_divergence, &alpha_grad_pos,
+                should_eval_error, compute_dof_grad, NULL,
             )
+        return sum_P, kl_divergence, alpha_grad_pos
+
+    # Each point's sum_P, KL and dof-gradient terms, added up below in point
+    # order, so the totals do not depend on how the rows were split across
+    # threads
+    row_terms = np.zeros((n_samples, 3), dtype=float)
+    with nogil:
+        _positive_gradient(
+            with_terms, indices, indptr, P_data, embedding,
+            reference_embedding, gradient, dof, num_threads,
+            should_eval_error, compute_dof_grad, &row_terms[0, 0],
+        )
+        for i in range(n_samples):
+            sum_P += row_terms[i, 0]
+            kl_divergence += row_terms[i, 1]
+            alpha_grad_pos += row_terms[i, 2]
 
     return sum_P, kl_divergence, alpha_grad_pos
 
