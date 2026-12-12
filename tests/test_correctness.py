@@ -784,3 +784,27 @@ class TestFFTGradientMaxNumIntervals(unittest.TestCase):
         self.assertNotEqual(kl(40), kl(1000))
         with self.assertRaises(ValueError):
             kl(0)
+
+
+class TestFFTBoxCounts(unittest.TestCase):
+    """The FFT gradient rounds its number of boxes per dimension up to the
+    next 2^a 3^b 5^c 7^d, the lengths both FFT backends transform fastest."""
+
+    @staticmethod
+    def is_7_smooth(n):
+        for f in (2, 3, 5, 7):
+            while n % f == 0:
+                n //= f
+        return n == 1
+
+    def test_next_smooth_size(self):
+        from openTSNE._tsne import next_smooth_size
+
+        for n in range(1, 5000):
+            m = next_smooth_size(n)
+            self.assertTrue(self.is_7_smooth(m), (n, m))
+            self.assertGreaterEqual(m, n)
+            self.assertFalse(any(self.is_7_smooth(k) for k in range(n, m)), (n, m))
+        # Factors of 11 and 13 are skipped
+        self.assertEqual(next_smooth_size(22), 24)
+        self.assertEqual(next_smooth_size(1365), 1372)

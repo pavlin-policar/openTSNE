@@ -19,9 +19,15 @@ from ._matrix_mul.matrix_mul cimport matrix_multiply_fft_1d, matrix_multiply_fft
 cdef double EPSILON = np.finfo(np.float64).eps
 
 
-cdef int next_smooth_size(int n):
-    """The smallest integer >= ``n`` of the form 2^a 3^b 5^c 7^d, a size FFTW
-    transforms efficiently."""
+cpdef int next_smooth_size(int n):
+    """The smallest integer >= ``n`` of the form 2^a 3^b 5^c 7^d.
+
+    The FFT handles these lengths with its fast small-radix passes, while
+    larger prime factors make it up to twice as slow. Factors of 11 and 13
+    are left out: FFTW, planned with ``FFTW_ESTIMATE``, often transforms such
+    grids more slowly than the next larger 2^a 3^b 5^c 7^d grid, and scipy's
+    FFT is no faster on them.
+    """
     cdef int m, f
     while True:
         m = n
@@ -1244,30 +1250,8 @@ cpdef tuple estimate_negative_gradient_fft_1d(
             y_max = embedding[i]
 
     cdef int n_boxes = <int>fmax(min_num_intervals, (y_max - y_min) / ints_in_interval)
-    # FFTW works faster on numbers that can be written as  2^a 3^b 5^c 7^d
-    # 11^e 13^f, where e+f is either 0 or 1, and the other exponents are arbitrary
-    cdef list recommended_boxes = [
-        20, 21, 22, 24, 25, 26, 27, 28, 30, 32, 33, 35, 36, 39, 40, 42, 44, 45, 48, 49, 50,
-        52, 54, 55, 56, 60, 63, 64, 65, 66, 70, 72, 75, 77, 78, 80, 81, 84, 88, 90, 91, 96,
-        98, 99, 100, 104, 105, 108, 110, 112, 117, 120, 125, 126, 128, 130, 132, 135, 140,
-        144, 147, 150, 154, 156, 160, 162, 165, 168, 175, 176, 180, 182, 189, 192, 195, 196,
-        198, 200, 208, 210, 216, 220, 224, 225, 231, 234, 240, 243, 245, 250, 252, 256, 260,
-        264, 270, 273, 275, 280, 288, 294, 297, 300, 308, 312, 315, 320, 324, 325, 330, 336,
-        343, 350, 351, 352, 360, 364, 375, 378, 384, 385, 390, 392, 396, 400, 405, 416, 420,
-        432, 440, 441, 448, 450, 455, 462, 468, 480, 486, 490, 495, 500, 504, 512, 520, 525,
-        528, 539, 540, 546, 550, 560, 567, 576, 585, 588, 594, 600, 616, 624, 625, 630, 637,
-        640, 648, 650, 660, 672, 675, 686, 693, 700, 702, 704, 720, 728, 729, 735, 750, 756,
-        768, 770, 780, 784, 792, 800, 810, 819, 825, 832, 840, 864, 875, 880, 882, 891, 896,
-        900, 910, 924, 936, 945, 960, 972, 975, 980, 990, 1000 
-    ]
-    if n_boxes < recommended_boxes[205]:
-        i = 0
-        while n_boxes > recommended_boxes[i]:
-            i += 1
-        n_boxes = recommended_boxes[i]
-    else:
-        # Above the table, the next box count that FFTW handles well.
-        n_boxes = next_smooth_size(n_boxes)
+    # At least 20 boxes, rounded up to a count the FFT handles well
+    n_boxes = next_smooth_size(max(n_boxes, 20))
     # At most `max_num_intervals` boxes per dimension; None sets no limit.
     cdef Py_ssize_t box_limit = _box_limit(max_num_intervals)
     if 0 < box_limit < n_boxes:
@@ -1725,30 +1709,8 @@ cpdef tuple estimate_negative_gradient_fft_2d(
             coord_max = embedding[i, 1]
 
     cdef int n_boxes_1d = <int>fmax(min_num_intervals, (coord_max - coord_min) / ints_in_interval)
-    # FFTW works faster on numbers that can be written as  2^a 3^b 5^c 7^d
-    # 11^e 13^f, where e+f is either 0 or 1, and the other exponents are arbitrary
-    cdef list recommended_boxes = [
-        20, 21, 22, 24, 25, 26, 27, 28, 30, 32, 33, 35, 36, 39, 40, 42, 44, 45, 48, 49, 50,
-        52, 54, 55, 56, 60, 63, 64, 65, 66, 70, 72, 75, 77, 78, 80, 81, 84, 88, 90, 91, 96,
-        98, 99, 100, 104, 105, 108, 110, 112, 117, 120, 125, 126, 128, 130, 132, 135, 140,
-        144, 147, 150, 154, 156, 160, 162, 165, 168, 175, 176, 180, 182, 189, 192, 195, 196,
-        198, 200, 208, 210, 216, 220, 224, 225, 231, 234, 240, 243, 245, 250, 252, 256, 260,
-        264, 270, 273, 275, 280, 288, 294, 297, 300, 308, 312, 315, 320, 324, 325, 330, 336,
-        343, 350, 351, 352, 360, 364, 375, 378, 384, 385, 390, 392, 396, 400, 405, 416, 420,
-        432, 440, 441, 448, 450, 455, 462, 468, 480, 486, 490, 495, 500, 504, 512, 520, 525,
-        528, 539, 540, 546, 550, 560, 567, 576, 585, 588, 594, 600, 616, 624, 625, 630, 637,
-        640, 648, 650, 660, 672, 675, 686, 693, 700, 702, 704, 720, 728, 729, 735, 750, 756,
-        768, 770, 780, 784, 792, 800, 810, 819, 825, 832, 840, 864, 875, 880, 882, 891, 896,
-        900, 910, 924, 936, 945, 960, 972, 975, 980, 990, 1000 
-    ]
-    if n_boxes_1d < recommended_boxes[205]:
-        i = 0
-        while n_boxes_1d > recommended_boxes[i]:
-            i += 1
-        n_boxes_1d = recommended_boxes[i]
-    else:
-        # Above the table, the next box count that FFTW handles well.
-        n_boxes_1d = next_smooth_size(n_boxes_1d)
+    # At least 20 boxes, rounded up to a count the FFT handles well
+    n_boxes_1d = next_smooth_size(max(n_boxes_1d, 20))
     # At most `max_num_intervals` boxes per dimension; None sets no limit.
     cdef Py_ssize_t box_limit = _box_limit(max_num_intervals)
     if 0 < box_limit < n_boxes_1d:
