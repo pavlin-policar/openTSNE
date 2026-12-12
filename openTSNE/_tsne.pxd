@@ -16,7 +16,7 @@ ctypedef fused sparse_index_type:
     cnp.int64_t
 
 
-cpdef double[:, ::1] compute_gaussian_perplexity(
+cpdef tuple compute_gaussian_perplexity(
     double[:, :] distances,
     double[:] desired_perplexities,
     double perplexity_tol=*,
