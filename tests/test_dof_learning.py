@@ -1,4 +1,5 @@
 """Tests for the learnable degrees-of-freedom feature."""
+import copy
 import logging
 import unittest
 import warnings
@@ -1389,13 +1390,25 @@ class TestDofGradientDeterminism(unittest.TestCase):
                 self.assertEqual(len(results), 1, results)
 
     def test_learned_dof_runs_are_reproducible(self):
+        from openTSNE import initialization
+
+        # The affinities and the initialization are computed once: this is
+        # about the optimization, while the neighbour search and PCA run in
+        # third-party linear algebra that need not be bitwise reproducible on
+        # every platform. Each run gets its own copy of the affinities, since
+        # exaggeration scales P in place and back, which can change its last
+        # bits
         x, _ = datasets.make_blobs(2000, n_features=10, centers=5, random_state=0)
+        affinities = affinity.PerplexityBasedNN(
+            x, perplexity=30, method="exact", random_state=0
+        )
+        init = initialization.pca(x, random_state=0)
         for name, TSNE_ in (("bh", TSNE_BH), ("fft", TSNE_FFT)):
             with self.subTest(method=name):
                 runs = [
                     TSNE_(
                         dof="auto", n_jobs=4, early_exaggeration_iter=25, n_iter=100,
-                    ).fit(x)
+                    ).fit(affinities=copy.deepcopy(affinities), initialization=init.copy())
                     for _ in range(2)
                 ]
                 np.testing.assert_array_equal(runs[0], runs[1])
