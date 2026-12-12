@@ -1223,7 +1223,7 @@ cdef double[::1] compute_kernel_tilde_1d(
 
         if kind == KERNEL_DOF_GRAD:
             sq_dist = y_diff * y_diff
-            tmp = (1 + sq_dist / dof) ** exponent * dof_grad_g(sq_dist, dof)
+            tmp = pow(1 + sq_dist / dof, exponent) * dof_grad_g(sq_dist, dof)
         elif dof_is_one:
             tmp = 1 + y_diff * y_diff
             if kind == KERNEL_CAUCHY_SQUARED:
@@ -1642,7 +1642,7 @@ cdef inline void _kernel_rows_2d(
 
         if kind == KERNEL_DOF_GRAD:
             sq_dist = y_diff * y_diff + x_diff * x_diff
-            tmp = (1 + sq_dist / dof) ** exponent * dof_grad_g(sq_dist, dof)
+            tmp = pow(1 + sq_dist / dof, exponent) * dof_grad_g(sq_dist, dof)
         elif dof_is_one:
             tmp = 1 + y_diff * y_diff + x_diff * x_diff
             if kind == KERNEL_CAUCHY_SQUARED:
