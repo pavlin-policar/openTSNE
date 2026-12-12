@@ -1754,7 +1754,7 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     if 0 < box_limit < n_boxes_1d:
         n_boxes_1d = box_limit
     # The grid holds (n_boxes_1d * n_interpolation_points)^2 points, counted in a C int.
-    # 46340 = floor(sqrt(2^31 - 1)), the most points per side whose square fits in it.
+    # 46,340² = 2,147,395,600 ≤ 2,147,483,647 (INT_MAX)
     if n_boxes_1d * n_interpolation_points > 46340:
         raise ValueError(
             f"The embedding spans {n_boxes_1d} grid cells per dimension; with "
