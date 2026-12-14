@@ -513,6 +513,45 @@ class TestPrecomputedAffinity(unittest.TestCase):
         )
 
 
+class TestKNNIndexSelection(unittest.TestCase):
+    """Which nearest neighbor index `auto` and `approx` choose."""
+
+    def setUp(self):
+        self.x = np.random.RandomState(0).normal(size=(1000, 5))
+
+    def selected(self, data, method="auto", metric="euclidean"):
+        return type(affinity.get_knn_index(data, method, k=15, metric=metric))
+
+    def test_auto_uses_exact_search_for_small_data(self):
+        self.assertIs(self.selected(self.x[:999]), nearest_neighbors.Sklearn)
+
+    def test_rinnd_for_dense_data(self):
+        for method in ["auto", "approx", "rinnd"]:
+            for metric in ["euclidean", "cosine", "manhattan", "dot", "correlation"]:
+                with self.subTest(method=method, metric=metric):
+                    self.assertIs(
+                        self.selected(self.x, method, metric), nearest_neighbors.RINND
+                    )
+
+    @unittest.skipUnless(is_package_installed("pynndescent"), "pynndescent not installed")
+    def test_pynndescent_where_rinnd_does_not_apply(self):
+        import scipy.sparse as sp
+
+        def metric(x, y):
+            return np.sum(np.abs(x - y))
+
+        for data, metric in [
+            (sp.csr_matrix(self.x), "euclidean"),  # sparse data
+            (self.x, metric),  # callable metric
+            (self.x, "minkowski"),  # a metric rinnd lacks
+        ]:
+            with self.subTest(metric=metric, sparse=sp.issparse(data)):
+                for method in ["auto", "approx"]:
+                    self.assertIs(
+                        self.selected(data, method, metric), nearest_neighbors.NNDescent
+                    )
+
+
 class TestGenericAffinity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -546,6 +585,6 @@ class TestGenericAffinity(unittest.TestCase):
             return np.sum(x + y ** 2)
 
         for method_name, cls in AFFINITY_CLASSES:
-            for neighbor_method in ["annoy", "hnsw"]:
+            for neighbor_method in ["rinnd", "annoy", "hnsw"]:
                 with self.assertRaisesRegex(ValueError, "does not support callable metrics"):
                     cls(self.x[:50], metric=metric, method=neighbor_method)

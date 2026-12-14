@@ -39,6 +39,44 @@ def _exclude_self(indices, distances):
     return indices[keep].reshape(n_samples, k), distances[keep].reshape(n_samples, k)
 
 
+def _replace_failed_neighbors(indices, distances, failed, random_state, verbose, library):
+    """Let the points an approximate index found too few neighbors for group
+    together.
+
+    NN-descent indices mark missing neighbors with ``-1``. The rows selected by
+    the boolean mask ``failed`` get random neighbors drawn from the failed
+    points themselves, at distance one, so that these points form a cluster in
+    the embedding. ``indices`` and ``distances`` are modified in place.
+
+    """
+    n_failed = np.sum(failed)
+    if n_failed == 0:
+        return
+
+    message = (
+        f"`{library}` failed to find neighbors for some of the points. As a "
+        f"workaround, openTSNE considers all such points similar to each other, "
+        f"so they will likely form a cluster in the embedding."
+    )
+    if verbose:
+        opt = np.get_printoptions()
+        np.set_printoptions(threshold=np.inf)
+        warnings.warn(
+            f"{message} The indices of the failed points are:\n{np.where(failed)[0]}"
+        )
+        np.set_printoptions(**opt)
+    else:
+        warnings.warn(
+            f"{message} Run with verbose=True, to see indices of the failed points."
+        )
+
+    distances[failed] = 1
+    rs = check_random_state(random_state)
+    fake_indices = rs.choice(n_failed, size=n_failed * indices.shape[1], replace=True)
+    fake_indices = np.where(failed)[0][fake_indices]
+    indices[failed] = np.reshape(fake_indices, (n_failed, indices.shape[1]))
+
+
 class KNNIndex:
     VALID_METRICS = []
     supports_callable = False
@@ -564,32 +602,9 @@ class NNDescent(KNNIndex):
         if k > n_neighbors_build:
             indices, distances = self.index.query(data, k=k + 1)
 
-        # As a workaround, we let the failed points group together
-        if np.sum(mask) > 0:
-            if self.verbose:
-                opt = np.get_printoptions()
-                np.set_printoptions(threshold=np.inf)
-                warnings.warn(
-                    f"`pynndescent` failed to find neighbors for some of the points. "
-                    f"As a workaround, openTSNE considers all such points similar to "
-                    f"each other, so they will likely form a cluster in the embedding."
-                    f"The indices of the failed points are:\n{np.where(mask)[0]}"
-                )
-                np.set_printoptions(**opt)
-            else:
-                warnings.warn(
-                    f"`pynndescent` failed to find neighbors for some of the points. "
-                    f"As a workaround, openTSNE considers all such points similar to "
-                    f"each other, so they will likely form a cluster in the embedding. "
-                    f"Run with verbose=True, to see indices of the failed points."
-                )
-            distances[mask] = 1
-            rs = check_random_state(self.random_state)
-            fake_indices = rs.choice(
-                np.sum(mask), size=np.sum(mask) * indices.shape[1], replace=True
-            )
-            fake_indices = np.where(mask)[0][fake_indices]
-            indices[mask] = np.reshape(fake_indices, (np.sum(mask), indices.shape[1]))
+        _replace_failed_neighbors(
+            indices, distances, mask, self.random_state, self.verbose, "pynndescent"
+        )
 
         timer.__exit__()
 
@@ -609,6 +624,184 @@ class NNDescent(KNNIndex):
         timer.__exit__()
 
         return indices, distances.astype(np.float64)
+
+
+class RINND(KNNIndex):
+    """Approximate nearest neighbor search using nearest neighbor descent, as
+    implemented in rinnd, a Rust implementation of the method in pynndescent.
+
+    rinnd works on dense float32 data, so the data and queries are converted
+    to float32 and sparse input is not supported. Distances are returned on
+    the scale of the metric, as by pynndescent; ``dot`` gives one minus the
+    inner product.
+
+    The graph is built as by :class:`NNDescent`, with the same ``n_trees``,
+    ``n_iters`` and ``max_candidates``: for ``k <= 15`` NN descent finds the
+    ``k`` neighbors directly; for larger ``k`` it builds a 15-neighbor graph
+    (counting each point itself), which is then searched for ``k`` neighbors of
+    every point. Entries of
+    ``knn_kwargs`` are passed to ``rinnd.RINND``, except ``epsilon``, the
+    search expansion factor of these searches and of :meth:`query` (default
+    0.1; larger values are slower and more accurate).
+
+    The graph depends on the number of threads, so results are reproducible
+    with a fixed ``random_state`` only for a fixed ``n_jobs``. rinnd indices
+    cannot be pickled: a pickled ``RINND`` keeps the data and rebuilds the
+    index the first time it is queried.
+
+    """
+    # The rinnd metrics whose distances agree with scipy (or with pynndescent,
+    # for the metrics scipy does not have); rinnd's ``true_angular`` and
+    # ``tsss`` are on a different scale and are not offered.
+    VALID_METRICS = [
+        "euclidean",
+        "l2",
+        "sqeuclidean",
+        "manhattan",
+        "taxicab",
+        "l1",
+        "chebyshev",
+        "linfinity",
+        "linfty",
+        "linf",
+        "canberra",
+        "braycurtis",
+        "cosine",
+        "dot",
+        "correlation",
+        "hellinger",
+        "jensen-shannon",
+        "jensen_shannon",
+        "symmetric-kl",
+        "symmetric_kl",
+        "symmetric_kullback_liebler",
+        "hamming",
+        "jaccard",
+        "dice",
+        "matching",
+        "kulsinski",
+        "rogerstanimoto",
+        "russellrao",
+        "sokalsneath",
+        "sokalmichener",
+        "yule",
+    ]
+
+    def __init__(self, data, *args, **kwargs):
+        import scipy.sparse as sp
+
+        if sp.issparse(data):
+            raise TypeError(
+                "`RINND` does not support sparse data. Please use the "
+                "`pynndescent` or `exact` nearest neighbor method instead."
+            )
+        super().__init__(data, *args, **kwargs)
+
+    def build(self):
+        k = self.k
+
+        timer = utils.Timer(
+            f"Finding {k} nearest neighbors using NN descent approximate search "
+            f"(rinnd) using {self.metric} distance...",
+            verbose=self.verbose,
+        )
+        timer.__enter__()
+
+        n_samples = self.data.shape[0]
+        # rinnd excludes each point from its own neighbors; openTSNE's NNDescent
+        # builds a 15-neighbor graph including the point itself before querying
+        n_neighbors_build = k if k <= 15 else 14
+        params = {
+            "n_trees": 5 + int(round(n_samples ** 0.5 / 20)),
+            "n_iters": max(5, int(round(np.log2(n_samples)))),
+            "max_candidates": 60,
+        }
+        params.update(self._index_kwargs())
+        self._build_params = dict(
+            params,
+            metric=self.metric,
+            n_neighbors=n_neighbors_build,
+            random_state=check_random_state(self.random_state).randint(
+                np.iinfo(np.int32).max
+            ),
+            n_jobs=self._num_threads(),
+            verbose=self.verbose > 1,
+        )
+        data = self._float32_data()
+        self.index = self._make_index(data)
+
+        if k > n_neighbors_build:
+            indices, distances = self._search(data, k + 1)
+        else:
+            indices, distances = self.index.neighbor_graph
+            # Put each point back in front of its neighbors, as in the query
+            # results, so that `_exclude_self` removes it
+            indices = np.hstack(
+                [np.arange(n_samples, dtype=indices.dtype)[:, None], indices]
+            )
+            distances = np.hstack(
+                [np.zeros((n_samples, 1), dtype=distances.dtype), distances]
+            )
+
+        # -1 in indices means that rinnd found too few neighbors
+        failed = np.any(indices == -1, axis=1)
+        _replace_failed_neighbors(
+            indices, distances, failed, self.random_state, self.verbose, "rinnd"
+        )
+
+        timer.__exit__()
+
+        return _exclude_self(indices, distances.astype(np.float64))
+
+    def query(self, query, k):
+        timer = utils.Timer(
+            f"Finding {k} nearest neighbors in existing embedding using NN descent "
+            f"approximate search (rinnd)...",
+            self.verbose,
+        )
+        timer.__enter__()
+
+        if self.index is None:
+            if getattr(self, "_build_params", None) is None:
+                raise RuntimeError("The index must be built before it can be queried.")
+            # Indices are not pickled; rebuild it as it was built
+            self.index = self._make_index(self._float32_data())
+        indices, distances = self._search(np.asarray(query, dtype=np.float32), k)
+
+        timer.__exit__()
+
+        return indices, distances.astype(np.float64)
+
+    def _index_kwargs(self):
+        kwargs = dict(self.knn_kwargs or {})
+        kwargs.pop("epsilon", None)
+        return kwargs
+
+    def _make_index(self, data):
+        from rinnd import RINND as RINNDIndex
+
+        return RINNDIndex(data, **self._build_params)
+
+    def _search(self, query, k):
+        epsilon = (self.knn_kwargs or {}).get("epsilon", 0.1)
+        return self.index.query(query, k=k, epsilon=epsilon)
+
+    def _float32_data(self):
+        return np.asarray(self.data, dtype=np.float32)
+
+    def _num_threads(self):
+        """Resolve `n_jobs` following the scikit-learn convention, ``-1``
+        meaning all processors, ``-2`` all but one, etc.; rinnd itself takes
+        only ``-1`` or a positive number of threads."""
+        from joblib import effective_n_jobs
+
+        return effective_n_jobs(self.n_jobs)
+
+    def __getstate__(self):
+        d = dict(self.__dict__)
+        # rinnd indices cannot be pickled; `query` rebuilds the index
+        d["index"] = None
+        return d
 
 
 class HNSW(KNNIndex):

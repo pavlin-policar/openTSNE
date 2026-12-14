@@ -371,6 +371,216 @@ class TestSklearn(KNNIndexTestMixin, unittest.TestCase):
             check_mock_called_with_kwargs(mock, params)
 
 
+class TestRINND(KNNIndexTestMixin, unittest.TestCase):
+    knn_index = nearest_neighbors.RINND
+
+    BINARY_METRICS = {
+        "hamming", "jaccard", "dice", "matching", "kulsinski", "rogerstanimoto",
+        "russellrao", "sokalsneath", "sokalmichener", "yule",
+    }
+    PROBABILITY_METRICS = {
+        "hellinger", "jensen-shannon", "jensen_shannon", "symmetric-kl",
+        "symmetric_kl", "symmetric_kullback_liebler",
+    }
+    SCIPY_NAMES = {
+        "l2": "euclidean", "manhattan": "cityblock", "taxicab": "cityblock",
+        "l1": "cityblock", "linfinity": "chebyshev", "linfty": "chebyshev",
+        "linf": "chebyshev", "matching": "hamming",
+    }
+
+    def _reference_distance(self, metric):
+        """A function computing the distances between a point and a set of
+        points, from scipy, or from pynndescent for the metrics scipy lacks."""
+        name = self.SCIPY_NAMES.get(metric, metric)
+        try:
+            cdist(np.ones((1, 2)), np.ones((1, 2)), name)
+            return lambda x, ys: cdist(x[None, :], ys, name)[0]
+        except ValueError:
+            pass
+        if not is_package_installed("pynndescent"):
+            return None
+        from pynndescent.distances import named_distances
+
+        dist = named_distances[metric]
+        return lambda x, ys: np.array([dist(x, y) for y in ys])
+
+    def test_returns_distances_of_each_metric(self):
+        rs = check_random_state(0)
+        data = {
+            "binary": (rs.uniform(size=(150, 10)) > 0.6).astype(np.float32),
+            "probability": rs.dirichlet(np.ones(10), 150).astype(np.float32),
+            "positive": np.abs(rs.normal(size=(150, 10))).astype(np.float32) + 0.1,
+        }
+        for metric in nearest_neighbors.RINND.VALID_METRICS:
+            if metric == "dot":
+                continue  # One minus the inner product; tested separately
+            with self.subTest(metric=metric):
+                reference = self._reference_distance(metric)
+                if reference is None:
+                    self.skipTest(f"no reference implementation of `{metric}`")
+                x = data[
+                    "binary" if metric in self.BINARY_METRICS
+                    else "probability" if metric in self.PROBABILITY_METRICS
+                    else "positive"
+                ]
+                knn_index = nearest_neighbors.RINND(x, 5, metric, random_state=0)
+                indices, distances = knn_index.build()
+
+                true_distances = np.vstack(
+                    [reference(xi, x[idx]) for xi, idx in zip(x, indices)]
+                )
+                np.testing.assert_allclose(distances, true_distances, rtol=1e-3, atol=1e-5)
+
+    def test_returns_one_minus_inner_product_for_dot(self):
+        # Normalized data, for which one minus the inner product is a distance
+        x_train = self.x1 / np.linalg.norm(self.x1, axis=1, keepdims=True)
+        x_test = self.x2 / np.linalg.norm(self.x2, axis=1, keepdims=True)
+
+        knn_index = nearest_neighbors.RINND(x_train, 15, "dot", random_state=0)
+        indices, distances = knn_index.build()
+        query_indices, query_distances = knn_index.query(x_test, 15)
+
+        for x, idx, dist in [
+            (x_train, indices, distances),
+            (x_test, query_indices, query_distances),
+        ]:
+            true_distances = np.vstack([1 - x_train[i] @ xi for xi, i in zip(x, idx)])
+            np.testing.assert_allclose(dist, true_distances, rtol=1e-4, atol=1e-5)
+
+    def test_finds_most_exact_neighbors(self):
+        # Both graph paths: NN descent alone (k <= 15) and a search of the
+        # 15-neighbor graph (k > 15)
+        x = check_random_state(0).normal(size=(2000, 10))
+        for k in [10, 30]:
+            with self.subTest(k=k):
+                indices, _ = nearest_neighbors.RINND(x, k, random_state=0).build()
+                true_indices, _ = nearest_neighbors.Sklearn(x, k).build()
+                recall = np.mean([
+                    len(np.intersect1d(a, b)) / k
+                    for a, b in zip(indices, true_indices)
+                ])
+                self.assertGreater(recall, 0.95)
+
+    def test_builds_k_neighbors_directly_up_to_15(self):
+        import rinnd
+
+        with patch("rinnd.RINND", wraps=rinnd.RINND) as mock:
+            nearest_neighbors.RINND(self.x1, 10, random_state=0).build()
+        # rinnd does not count a point among its own neighbors
+        check_mock_called_with_kwargs(mock, dict(n_neighbors=10))
+
+    def test_searches_15_neighbor_graph_above_15(self):
+        import rinnd
+
+        with patch("rinnd.RINND", wraps=rinnd.RINND) as mock:
+            knn_index = nearest_neighbors.RINND(self.x1, 30, random_state=0)
+            indices, distances = knn_index.build()
+        check_mock_called_with_kwargs(mock, dict(n_neighbors=14))
+        self.assertEqual(indices.shape, (self.x1.shape[0], 30))
+
+    def test_accepts_float64_and_integer_data(self):
+        for x in [self.x1.astype(np.float64), np.round(self.x1).astype(np.int64)]:
+            with self.subTest(dtype=x.dtype):
+                knn_index = nearest_neighbors.RINND(x, 5, random_state=0)
+                indices, distances = knn_index.build()
+                self.assertEqual(indices.shape, (x.shape[0], 5))
+                indices, distances = knn_index.query(x[:10], 5)
+                self.assertEqual(indices.shape, (10, 5))
+
+    def test_rejects_sparse_data(self):
+        with self.assertRaisesRegex(TypeError, "does not support sparse"):
+            nearest_neighbors.RINND(sp.csr_matrix(self.x1), 5)
+
+    def test_query_before_build_raises(self):
+        knn_index = nearest_neighbors.RINND(self.x1, 5)
+        with self.assertRaisesRegex(RuntimeError, "must be built"):
+            knn_index.query(self.x2, 5)
+
+    def test_pickle_without_built_index(self):
+        knn_index = nearest_neighbors.RINND(self.x1, 15, random_state=0)
+        loaded = pickle.loads(pickle.dumps(knn_index))
+
+        indices, distances = loaded.build()
+        expected_indices, expected_distances = knn_index.build()
+        np.testing.assert_array_equal(indices, expected_indices)
+        np.testing.assert_array_equal(distances, expected_distances)
+
+    def test_pickle_with_built_index(self):
+        knn_index = nearest_neighbors.RINND(self.x1, 15, random_state=0)
+        knn_index.build()
+        expected_indices, expected_distances = knn_index.query(self.x2, 15)
+
+        # The index itself is not pickled, but rebuilt on the first query
+        loaded = pickle.loads(pickle.dumps(knn_index))
+        self.assertIsNone(loaded.index)
+        indices, distances = loaded.query(self.x2, 15)
+        np.testing.assert_array_equal(indices, expected_indices)
+        np.testing.assert_array_equal(distances, expected_distances)
+
+    @unittest.skipIf(not is_package_installed("pandas"), "`pandas` is not installed")
+    def test_pickle_with_built_index_on_dataframe(self):
+        import pandas as pd
+
+        knn_index = nearest_neighbors.RINND(pd.DataFrame(self.x1), 15, random_state=0)
+        knn_index.build()
+        expected_indices, _ = knn_index.query(self.x2, 15)
+
+        loaded = pickle.loads(pickle.dumps(knn_index))
+        indices, _ = loaded.query(self.x2, 15)
+        np.testing.assert_array_equal(indices, expected_indices)
+
+    def test_random_state_being_passed_through(self):
+        import rinnd
+
+        seeds = []
+        for _ in range(2):
+            with patch("rinnd.RINND", wraps=rinnd.RINND) as mock:
+                nearest_neighbors.RINND(self.x1, 5, random_state=1).build()
+            seeds.append(mock.call_args.kwargs["random_state"])
+        self.assertIsInstance(seeds[0], int)
+        self.assertEqual(seeds[0], seeds[1])
+
+    def test_negative_n_jobs_follows_sklearn_convention(self):
+        import rinnd
+        from joblib import effective_n_jobs
+
+        with patch("rinnd.RINND", wraps=rinnd.RINND) as mock:
+            nearest_neighbors.RINND(self.x1, 5, n_jobs=-2).build()
+        check_mock_called_with_kwargs(mock, dict(n_jobs=effective_n_jobs(-2)))
+
+    def test_random_cluster_when_too_few_points(self):
+        # With fewer points than neighbors, rinnd pads the graph with -1
+        x = self.x1[:8]
+        with self.assertWarnsRegex(UserWarning, "`rinnd` failed to find neighbors"):
+            indices, distances = nearest_neighbors.RINND(x, 10, random_state=0).build()
+
+        self.assertTrue(np.all((indices >= 0) & (indices < 8)))
+        self.assertTrue(np.all(distances > 0))
+
+    def test_knn_kwargs(self):
+        import rinnd
+
+        params = dict(n_trees=15, n_iters=3, max_candidates=30, leaf_size=10)
+        with patch("rinnd.RINND", wraps=rinnd.RINND) as mock:
+            knn_index = nearest_neighbors.RINND(
+                self.x1, 5, knn_kwargs=dict(params, epsilon=0.3)
+            )
+            knn_index.build()
+        check_mock_called_with_kwargs(mock, params)
+        # `epsilon` is a search parameter, not one of the index
+        self.assertNotIn("epsilon", mock.call_args.kwargs)
+
+    def test_epsilon_from_knn_kwargs(self):
+        knn_index = nearest_neighbors.RINND(
+            self.x1, 30, random_state=0, knn_kwargs=dict(epsilon=0.3)
+        )
+        knn_index.build()
+        # rinnd's index methods cannot be patched, so wrap the whole index
+        knn_index.index = MagicMock(wraps=knn_index.index)
+        knn_index.query(self.x2, 5)
+        check_mock_called_with_kwargs(knn_index.index.query, dict(epsilon=0.3))
+
+
 @unittest.skipIf(not is_package_installed("hnswlib"), "`hnswlib`is not installed")
 class TestHNSW(KNNIndexTestMixin, unittest.TestCase):
     knn_index = nearest_neighbors.HNSW

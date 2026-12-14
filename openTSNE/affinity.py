@@ -95,12 +95,12 @@ class PerplexityBasedNN(Affinities):
         nearest neighbors, for which t-SNE will attempt to preserve distances.
 
     method: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx``
-        uses Annoy if the input data matrix is not a sparse object and if Annoy
-        supports the given metric. Otherwise, it uses Pynndescent. ``auto`` uses
-        exact nearest neighbors for N<1000 and the same heuristic as ``approx``
-        for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise, it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic
+        as ``approx`` for N>=1000.
         ``hnsw`` uses hnswlib, which must be installed separately
         (``pip install hnswlib``) and supports the ``euclidean``, ``l2``,
         ``cosine``, ``dot``, and ``ip`` metrics.
@@ -407,12 +407,12 @@ class GammaSmoothedPerplexityNN(PerplexityBasedNN):
         nearest neighbors, for which t-SNE will attempt to preserve distances.
 
     method: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx``
-        uses Annoy if the input data matrix is not a sparse object and if Annoy
-        supports the given metric. Otherwise, it uses Pynndescent. ``auto`` uses
-        exact nearest neighbors for N<1000 and the same heuristic as ``approx``
-        for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise, it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic
+        as ``approx`` for N>=1000.
 
     metric: Union[str, Callable]
         The metric to be used to compute affinities between points in the
@@ -551,18 +551,18 @@ def get_knn_index(
     if metric == "precomputed":
         return nearest_neighbors.PrecomputedDistanceMatrix(data, k=k)
 
-    preferred_approx_method = nearest_neighbors.Annoy
-    if is_package_installed("pynndescent") and (sp.issparse(data) or metric not in [
-        "cosine",
-        "euclidean",
-        "manhattan",
-        "hamming",
-        "dot",
-        "l1",
-        "l2",
-        "taxicab",
-    ]):
+    if (
+        not sp.issparse(data)
+        and not callable(metric)
+        and metric in nearest_neighbors.RINND.VALID_METRICS
+    ):
+        preferred_approx_method = nearest_neighbors.RINND
+    elif is_package_installed("pynndescent"):
         preferred_approx_method = nearest_neighbors.NNDescent
+    else:
+        # Without pynndescent, nothing here supports this data or metric;
+        # Annoy raises the error, as before rinnd
+        preferred_approx_method = nearest_neighbors.Annoy
 
     if data.shape[0] < 1000:
         preferred_method = nearest_neighbors.Sklearn
@@ -573,6 +573,7 @@ def get_knn_index(
         "exact": nearest_neighbors.Sklearn,
         "auto": preferred_method,
         "approx": preferred_approx_method,
+        "rinnd": nearest_neighbors.RINND,
         "annoy": nearest_neighbors.Annoy,
         "pynndescent": nearest_neighbors.NNDescent,
         "hnsw": nearest_neighbors.HNSW
@@ -708,12 +709,12 @@ class FixedSigmaNN(Affinities):
         The number of nearest neighbors to consider for each kernel.
 
     method: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx``
-        uses Annoy if the input data matrix is not a sparse object and if Annoy
-        supports the given metric. Otherwise, it uses Pynndescent. ``auto`` uses
-        exact nearest neighbors for N<1000 and the same heuristic as ``approx``
-        for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise, it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic
+        as ``approx`` for N>=1000.
         ``hnsw`` uses hnswlib, which must be installed separately
         (``pip install hnswlib``) and supports the ``euclidean``, ``l2``,
         ``cosine``, ``dot``, and ``ip`` metrics.
@@ -935,12 +936,12 @@ class MultiscaleMixture(Affinities):
         preserve distances.
 
     method: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx``
-        uses Annoy if the input data matrix is not a sparse object and if Annoy
-        supports the given metric. Otherwise, it uses Pynndescent. ``auto`` uses
-        exact nearest neighbors for N<1000 and the same heuristic as ``approx``
-        for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise, it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic
+        as ``approx`` for N>=1000.
         ``hnsw`` uses hnswlib, which must be installed separately
         (``pip install hnswlib``) and supports the ``euclidean``, ``l2``,
         ``cosine``, ``dot``, and ``ip`` metrics.
@@ -1243,12 +1244,12 @@ class Multiscale(MultiscaleMixture):
         preserve distances.
 
     method: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx``
-        uses Annoy if the input data matrix is not a sparse object and if Annoy
-        supports the given metric. Otherwise, it uses Pynndescent. ``auto`` uses
-        exact nearest neighbors for N<1000 and the same heuristic as ``approx``
-        for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise, it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic
+        as ``approx`` for N>=1000.
         ``hnsw`` uses hnswlib, which must be installed separately
         (``pip install hnswlib``) and supports the ``euclidean``, ``l2``,
         ``cosine``, ``dot``, and ``ip`` metrics.
@@ -1332,12 +1333,12 @@ class Uniform(Affinities):
     k_neighbors: int
 
     method: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx``
-        uses Annoy if the input data matrix is not a sparse object and if Annoy
-        supports the given metric. Otherwise, it uses Pynndescent. ``auto`` uses
-        exact nearest neighbors for N<1000 and the same heuristic as ``approx``
-        for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise, it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic
+        as ``approx`` for N>=1000.
         ``hnsw`` uses hnswlib, which must be installed separately
         (``pip install hnswlib``) and supports the ``euclidean``, ``l2``,
         ``cosine``, ``dot``, and ``ip`` metrics.

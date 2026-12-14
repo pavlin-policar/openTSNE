@@ -458,12 +458,13 @@ setup(
     python_requires=">=3.11",
     install_requires=[
         "numpy>=1.16.6",
+        "rinnd>=0.5.2,<0.6",
         "scikit-learn>=0.20",
         "scipy>=1.4",
     ],
     extras_require={
         "hnsw": "hnswlib>=0.5.0",
-        "pynndescent": "pynndescent>=0.5.0,<0.8",
+        "pynndescent": "pynndescent>=0.5.0,<0.9",
     },
     ext_modules=extensions,
     cmdclass={"build_ext": CythonBuildExt, "convert_notebooks": ConvertNotebooksToDocs},

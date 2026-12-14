@@ -1628,11 +1628,12 @@ class TSNE(BaseEstimator):
         all but one, etc.
 
     neighbors: str
-        Specifies the nearest neighbor method to use. Can be ``exact``, ``annoy``,
-        ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default). ``approx`` uses Annoy
-        if the input data matrix is not a sparse object and if Annoy supports
-        the given metric. Otherwise it uses Pynndescent. ``auto`` uses exact
-        nearest neighbors for N<1000 and the same heuristic as ``approx`` for N>=1000.
+        Specifies the nearest neighbor method to use. Can be ``exact``, ``rinnd``,
+        ``annoy``, ``pynndescent``, ``hnsw``, ``approx``, or ``auto`` (default).
+        ``approx`` uses rinnd if the input data matrix is not a sparse object and
+        if rinnd supports the given metric. Otherwise it uses Pynndescent.
+        ``auto`` uses exact nearest neighbors for N<1000 and the same heuristic as
+        ``approx`` for N>=1000.
         ``hnsw`` uses hnswlib, which must be installed separately
         (``pip install hnswlib``) and supports the ``euclidean``, ``l2``,
         ``cosine``, ``dot``, and ``ip`` metrics.
