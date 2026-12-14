@@ -457,6 +457,7 @@ setup(
     packages=setuptools.find_packages(include=["openTSNE", "openTSNE.*"]),
     python_requires=">=3.11",
     install_requires=[
+        "joblib>=1.0",
         "numpy>=1.16.6",
         "scikit-learn>=0.20",
         "scipy>=1.4",

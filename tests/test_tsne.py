@@ -287,6 +287,29 @@ class TestTSNEParameterFlow(unittest.TestCase):
             tsne.fit(self.x)
             check_mock_called_with_kwargs(mock, params)
 
+    def test_negative_n_jobs_is_resolved_with_joblib_in_every_stage(self):
+        import joblib
+        import sklearn
+        from openTSNE import _tsne
+
+        n_threads = max(joblib.cpu_count() - 1, 1)
+        with patch(
+            "sklearn.neighbors.NearestNeighbors",
+            wraps=sklearn.neighbors.NearestNeighbors,
+        ) as knn, patch(
+            "openTSNE._tsne.compute_gaussian_perplexity",
+            wraps=_tsne.compute_gaussian_perplexity,
+        ) as perplexity, patch(
+            "openTSNE._tsne.estimate_positive_gradient_nn",
+            wraps=_tsne.estimate_positive_gradient_nn,
+        ) as positive_gradient:
+            TSNE(n_jobs=-2, early_exaggeration_iter=2, n_iter=2).fit(self.x)
+            check_mock_called_with_kwargs(knn, dict(n_jobs=n_threads))
+            check_mock_called_with_kwargs(perplexity, dict(num_threads=n_threads))
+            check_mock_called_with_kwargs(
+                positive_gradient, dict(num_threads=n_threads)
+            )
+
 
 class TestTSNEInplaceOptimization(unittest.TestCase):
     @classmethod

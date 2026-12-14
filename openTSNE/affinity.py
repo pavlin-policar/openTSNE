@@ -5,6 +5,7 @@ from functools import reduce
 
 import numpy as np
 import scipy.sparse as sp
+from joblib import effective_n_jobs
 
 from openTSNE import _tsne
 from openTSNE import nearest_neighbors
@@ -639,7 +640,8 @@ def joint_probabilities_nn(
         The number of samples in the existing (reference) embedding. Needed to
         properly construct the sparse P matrix.
     n_jobs: int
-        Number of threads.
+        The number of threads to use. This follows the scikit-learn convention,
+        ``-1`` meaning all processors, ``-2`` meaning all but one, etc.
 
     Returns
     -------
@@ -662,7 +664,7 @@ def joint_probabilities_nn(
     conditional_P = _tsne.compute_gaussian_perplexity(
         np.array(distances, dtype=float),
         np.array(perplexities, dtype=float),
-        num_threads=n_jobs,
+        num_threads=effective_n_jobs(n_jobs),
     )
     conditional_P = np.asarray(conditional_P)
 
