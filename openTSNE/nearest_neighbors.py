@@ -2,6 +2,7 @@ import logging
 import warnings
 
 import numpy as np
+from joblib import effective_n_jobs
 from scipy.spatial.distance import cdist
 from sklearn import neighbors
 from sklearn.utils import check_random_state
@@ -65,6 +66,14 @@ class KNNIndex:
         self.knn_kwargs = knn_kwargs
 
         self.index = None
+
+    def _n_jobs(self):
+        """Resolve `n_jobs` to a number of threads with
+        :func:`joblib.effective_n_jobs`, following the scikit-learn convention,
+        ``-1`` meaning all processors, ``-2`` all but one, etc. The libraries
+        behind the indices differ in which values they accept, so they are
+        only ever given the resolved count."""
+        return effective_n_jobs(self.n_jobs)
 
     def build(self):
         """Build the nearest neighbor index on the training data.
@@ -185,7 +194,7 @@ class Sklearn(KNNIndex):
         self.index = neighbors.NearestNeighbors(
             metric=effective_metric,
             metric_params=self.metric_params,
-            n_jobs=self.n_jobs,
+            n_jobs=self._n_jobs(),
             **knn_kwargs_,
         )
         self.index.fit(effective_data)
@@ -297,7 +306,8 @@ class Annoy(KNNIndex):
         if self.knn_kwargs is not None:
             knn_kwargs_.update(self.knn_kwargs)
 
-        self.index.build(n_jobs=self.n_jobs, **knn_kwargs_)
+        n_jobs = self._n_jobs()
+        self.index.build(n_jobs=n_jobs, **knn_kwargs_)
 
         # Return the nearest neighbors in the training set, which include the
         # query points themselves
@@ -309,13 +319,13 @@ class Annoy(KNNIndex):
                 i, k + 1, include_distances=True
             )
 
-        if self.n_jobs == 1:
+        if n_jobs == 1:
             for i in range(N):
                 getnns(i)
         else:
             from joblib import Parallel, delayed
 
-            Parallel(n_jobs=self.n_jobs, require="sharedmem")(
+            Parallel(n_jobs=n_jobs, require="sharedmem")(
                 delayed(getnns)(i) for i in range(N)
             )
 
@@ -334,19 +344,20 @@ class Annoy(KNNIndex):
         N = query.shape[0]
         distances = np.zeros((N, k))
         indices = np.zeros((N, k)).astype(int)
+        n_jobs = self._n_jobs()
 
         def getnns(i):
             indices[i], distances[i] = self.index.get_nns_by_vector(
                 query[i], k, include_distances=True
             )
 
-        if self.n_jobs == 1:
+        if n_jobs == 1:
             for i in range(N):
                 getnns(i)
         else:
             from joblib import Parallel, delayed
 
-            Parallel(n_jobs=self.n_jobs, require="sharedmem")(
+            Parallel(n_jobs=n_jobs, require="sharedmem")(
                 delayed(getnns)(i) for i in range(N)
             )
 
@@ -552,7 +563,7 @@ class NNDescent(KNNIndex):
             metric=self.metric,
             metric_kwds=self.metric_params,
             random_state=self.random_state,
-            n_jobs=self.n_jobs,
+            n_jobs=self._n_jobs(),
             verbose=self.verbose > 1,
             **knn_kwargs_,
         )
@@ -686,7 +697,7 @@ class HNSW(KNNIndex):
             **knn_kwargs_,
         )
 
-        num_threads = self._num_threads()
+        num_threads = self._n_jobs()
         if self.random_state is not None and num_threads > 1:
             warnings.warn(
                 "Building an HNSW index with multiple threads is not "
@@ -720,7 +731,7 @@ class HNSW(KNNIndex):
 
         # Query for kNN
         indices, distances = self.index.knn_query(
-            query, k=k, num_threads=self._num_threads()
+            query, k=k, num_threads=self._n_jobs()
         )
 
         # Stop timer
@@ -728,14 +739,6 @@ class HNSW(KNNIndex):
 
         # return indices and distances
         return self._convert_output(indices, distances)
-
-    def _num_threads(self):
-        """Resolve `n_jobs` following the scikit-learn convention, ``-1``
-        meaning all processors, ``-2`` all but one, etc. hnswlib itself treats
-        every non-positive value as all processors."""
-        from joblib import effective_n_jobs
-
-        return effective_n_jobs(self.n_jobs)
 
     def _set_ef(self, k):
         """Set the size of the candidate list searched for each query point.

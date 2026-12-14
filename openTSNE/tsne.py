@@ -1,7 +1,6 @@
 import copy
 import inspect
 import logging
-import multiprocessing
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from time import time
 from types import SimpleNamespace
 
 import numpy as np
+from joblib import effective_n_jobs
 from sklearn.base import BaseEstimator
 
 from openTSNE import _tsne, utils
@@ -231,25 +231,6 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
         )
     # `gradient_descent` uses the more informative name `objective_function`
     optim_params["objective_function"] = negative_gradient_method
-
-    # Handle number of jobs
-    n_jobs = optim_params.get("n_jobs", 1)
-    if n_jobs < 0:
-        n_cores = multiprocessing.cpu_count()
-        # Add negative number of n_jobs to the number of cores, but increment by
-        # one because -1 indicates using all cores, -2 all except one, and so on
-        n_jobs = n_cores + n_jobs + 1
-
-    # If the number of jobs, after this correction is still <= 0, then the user
-    # probably thought they had more cores, so we'll default to 1
-    if n_jobs <= 0:
-        log.warning(
-            "`n_jobs` receieved value %d but only %d cores are available. "
-            "Defaulting to single job." % (optim_params["n_jobs"], n_cores)
-        )
-        n_jobs = 1
-
-    optim_params["n_jobs"] = n_jobs
 
     # Determine learning rate if requested
     learning_rate = optim_params.get("learning_rate", "auto")
@@ -2013,6 +1994,8 @@ def kl_divergence_bh(
     compute_dof_grad=False,
     **_,
 ):
+    n_jobs = effective_n_jobs(n_jobs)
+
     if embedding.ndim != 1 and embedding.shape[1] > 3:
         warnings.warn(
             "BH t-SNE for >3 dimensions can lead to segfaults and is generally "
@@ -2093,6 +2076,8 @@ def kl_divergence_fft(
     compute_dof_grad=False,
     **_,
 ):
+    n_jobs = effective_n_jobs(n_jobs)
+
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
 
     if reference_embedding is not None and compute_dof_grad:
@@ -2390,6 +2375,10 @@ class gradient_descent:
                 "`reference_embedding` must be an instance of `np.ndarray`. Got "
                 "`%s` instead" % type(reference_embedding)
             )
+
+        # Resolve `n_jobs` once, so the objective function receives the
+        # actual number of threads
+        n_jobs = effective_n_jobs(n_jobs)
 
         if exaggeration is None:
             exaggeration = 1
