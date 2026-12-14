@@ -67,14 +67,6 @@ class KNNIndex:
 
         self.index = None
 
-    def _n_jobs(self):
-        """Resolve `n_jobs` to a number of threads with
-        :func:`joblib.effective_n_jobs`, following the scikit-learn convention,
-        ``-1`` meaning all processors, ``-2`` all but one, etc. The libraries
-        behind the indices differ in which values they accept, so they are
-        only ever given the resolved count."""
-        return effective_n_jobs(self.n_jobs)
-
     def build(self):
         """Build the nearest neighbor index on the training data.
 
@@ -194,7 +186,7 @@ class Sklearn(KNNIndex):
         self.index = neighbors.NearestNeighbors(
             metric=effective_metric,
             metric_params=self.metric_params,
-            n_jobs=self._n_jobs(),
+            n_jobs=effective_n_jobs(self.n_jobs),
             **knn_kwargs_,
         )
         self.index.fit(effective_data)
@@ -306,7 +298,7 @@ class Annoy(KNNIndex):
         if self.knn_kwargs is not None:
             knn_kwargs_.update(self.knn_kwargs)
 
-        n_jobs = self._n_jobs()
+        n_jobs = effective_n_jobs(self.n_jobs)
         self.index.build(n_jobs=n_jobs, **knn_kwargs_)
 
         # Return the nearest neighbors in the training set, which include the
@@ -344,7 +336,7 @@ class Annoy(KNNIndex):
         N = query.shape[0]
         distances = np.zeros((N, k))
         indices = np.zeros((N, k)).astype(int)
-        n_jobs = self._n_jobs()
+        n_jobs = effective_n_jobs(self.n_jobs)
 
         def getnns(i):
             indices[i], distances[i] = self.index.get_nns_by_vector(
@@ -563,7 +555,7 @@ class NNDescent(KNNIndex):
             metric=self.metric,
             metric_kwds=self.metric_params,
             random_state=self.random_state,
-            n_jobs=self._n_jobs(),
+            n_jobs=effective_n_jobs(self.n_jobs),
             verbose=self.verbose > 1,
             **knn_kwargs_,
         )
@@ -697,7 +689,7 @@ class HNSW(KNNIndex):
             **knn_kwargs_,
         )
 
-        num_threads = self._n_jobs()
+        num_threads = effective_n_jobs(self.n_jobs)
         if self.random_state is not None and num_threads > 1:
             warnings.warn(
                 "Building an HNSW index with multiple threads is not "
@@ -731,7 +723,7 @@ class HNSW(KNNIndex):
 
         # Query for kNN
         indices, distances = self.index.knn_query(
-            query, k=k, num_threads=self._n_jobs()
+            query, k=k, num_threads=effective_n_jobs(self.n_jobs)
         )
 
         # Stop timer
