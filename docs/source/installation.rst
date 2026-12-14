@@ -23,6 +23,8 @@ openTSNE is also available through ``pip`` and can be installed with
 
 `PyPi package <https://pypi.org/project/openTSNE/>`_
 
+openTSNE finds nearest neighbors with `rinnd <https://pypi.org/project/rinnd/>`_, which ``pip`` installs alongside it. rinnd provides prebuilt packages for Linux, Windows and Apple Silicon Macs; on other platforms, such as Intel Macs, installing it requires a `Rust toolchain <https://rustup.rs>`_.
+
 
 Installing from source
 ----------------------

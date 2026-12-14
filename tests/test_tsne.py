@@ -18,7 +18,7 @@ import openTSNE
 from openTSNE import affinity
 from openTSNE import initialization
 from openTSNE.affinity import PerplexityBasedNN
-from openTSNE.nearest_neighbors import NNDescent
+from openTSNE.nearest_neighbors import NNDescent, RINND
 from openTSNE.tsne import (
     kl_divergence_bh, kl_divergence_fft, TSNEEmbedding, PartialTSNEEmbedding,
     GradientResult,
@@ -663,8 +663,10 @@ class TestRandomState(unittest.TestCase):
         check_mock_called_with_kwargs(neighbors, {"random_state": random_state})
 
     @patch("openTSNE.initialization.pca", wraps=openTSNE.initialization.pca)
-    @patch("openTSNE.nearest_neighbors.Annoy", wraps=openTSNE.nearest_neighbors.Annoy)
-    def test_random_state_parameter_is_propagated_pca_init_approx(self, init, neighbors):
+    @patch("openTSNE.nearest_neighbors.RINND", wraps=openTSNE.nearest_neighbors.RINND)
+    def test_random_state_parameter_is_propagated_pca_init_approx(self, neighbors, init):
+        # Index selection reads the supported metrics off the (mocked) class
+        neighbors.VALID_METRICS = RINND.VALID_METRICS
         random_state = 1
 
         tsne = openTSNE.TSNE(
