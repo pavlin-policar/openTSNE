@@ -560,8 +560,8 @@ def get_knn_index(
     elif is_package_installed("pynndescent"):
         preferred_approx_method = nearest_neighbors.NNDescent
     else:
-        # Annoy supports neither sparse data nor callable metrics, nor any
-        # metric rinnd lacks, so it raises an informative error
+        # Without pynndescent, nothing here supports this data or metric;
+        # Annoy raises the error, as before rinnd
         preferred_approx_method = nearest_neighbors.Annoy
 
     if data.shape[0] < 1000:
