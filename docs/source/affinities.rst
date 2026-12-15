@@ -18,7 +18,7 @@ In standard t-SNE, the Gaussian bandwidth of every point is chosen so that each 
 
 With :math:`\gamma = 1`, this gives the standard t-SNE affinities. Values between 0 and 1 smooth each row, moving probability mass from the nearest neighbors to farther ones, and values above 1 make each row even sharper. For any :math:`\gamma > 0`, the neighbors and their order stay the same, and the number of neighbors stays the same, so the runtime is mostly the same.
 
-Raising the probabilities to the power :math:`\gamma` is the same as dividing the Gaussian bandwidth of each point by :math:`\sqrt{\gamma}`. This is not the same as using a larger perplexity. With a larger perplexity, all points get the same new perplexity. With smoothing, each point gets its own effective perplexity. The value of this point-dependent perplexity depends on how sharp the row was [1]_. The same :math:`\gamma` is used when embedding new points.
+Raising the probabilities to the power :math:`\gamma` is the same as dividing the Gaussian bandwidth of each point by :math:`\sqrt{\gamma}`. This is not the same as using a larger perplexity. With a larger perplexity, all points get the same new perplexity. With smoothing, each point gets its own effective perplexity. The value of this point-dependent perplexity depends on how sharp the row was [1]_. The same :math:`\gamma` is used when embedding new points. After fitting, ``sigmas_`` holds these smoothed bandwidths :math:`\sigma_i / \sqrt{\gamma}`, where :math:`\sigma_i` matches the perplexity.
 
 To use it, pass the affinities to :meth:`openTSNE.TSNE.fit`:
 
