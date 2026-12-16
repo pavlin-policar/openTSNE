@@ -667,6 +667,18 @@ def get_knn_index(
     return knn_index
 
 
+def _knn_matrix(values, neighbors, shape):
+    """A sparse matrix with ``values[i, j]`` at ``(i, neighbors[i, j])``.
+
+    Neighbors with index ``-1``, which the nearest neighbor search did not
+    find, are left out.
+
+    """
+    found = neighbors >= 0
+    indptr = np.concatenate([[0], np.cumsum(np.sum(found, axis=1))])
+    return sp.csr_matrix((values[found], neighbors[found], indptr), shape=shape)
+
+
 def joint_probabilities_nn(
     neighbors,
     distances,
@@ -685,7 +697,8 @@ def joint_probabilities_nn(
     ----------
     neighbors: np.ndarray
         A `n_samples * k_neighbors` matrix containing the indices to each
-        points' nearest neighbors in descending order.
+        points' nearest neighbors in descending order. Neighbors with index
+        ``-1``, which the nearest neighbor search did not find, are left out.
     distances: np.ndarray
         A `n_samples * k_neighbors` matrix containing the distances to the
         neighbors at indices defined in the neighbors parameter.
@@ -733,27 +746,22 @@ def joint_probabilities_nn(
         "point-wise",
     ), f"Unrecognized normalization scheme `{normalization}`."
 
-    n_samples, k_neighbors = distances.shape
+    n_samples = distances.shape[0]
 
     if n_reference_samples is None:
         n_reference_samples = n_samples
 
     # Compute asymmetric pairwise input similarities
+    # The kernel leaves out neighbors with a negative distance
+    distances = np.where(neighbors >= 0, distances, -1).astype(float)
     conditional_P, tau, converged = _tsne.compute_gaussian_perplexity(
-        np.array(distances, dtype=float),
+        distances,
         np.array(perplexities, dtype=float),
         num_threads=n_jobs,
     )
     conditional_P = np.asarray(conditional_P)
 
-    P = sp.csr_matrix(
-        (
-            conditional_P.ravel(),
-            neighbors.ravel(),
-            range(0, n_samples * k_neighbors + 1, k_neighbors),
-        ),
-        shape=(n_samples, n_reference_samples),
-    )
+    P = _knn_matrix(conditional_P, neighbors, shape=(n_samples, n_reference_samples))
 
     # Symmetrize the probability matrix
     if symmetrize:
@@ -901,18 +909,13 @@ class FixedSigmaNN(Affinities):
 
         with utils.Timer("Calculating affinity matrix...", verbose):
             # Compute asymmetric pairwise input similarities
-            conditional_P = np.exp(-(distances ** 2) / (2 * sigma ** 2))
+            found = neighbors >= 0
+            conditional_P = np.zeros(distances.shape)
+            conditional_P[found] = np.exp(-(distances[found] ** 2) / (2 * sigma ** 2))
             conditional_P /= np.sum(conditional_P, axis=1)[:, np.newaxis]
 
             n_samples = self.knn_index.n_samples
-            P = sp.csr_matrix(
-                (
-                    conditional_P.ravel(),
-                    neighbors.ravel(),
-                    range(0, n_samples * k + 1, k),
-                ),
-                shape=(n_samples, n_samples),
-            )
+            P = _knn_matrix(conditional_P, neighbors, shape=(n_samples, n_samples))
 
             # Symmetrize the probability matrix
             if symmetrize:
@@ -1001,18 +1004,15 @@ class FixedSigmaNN(Affinities):
 
         with utils.Timer("Calculating affinity matrix...", self.verbose):
             # Compute asymmetric pairwise input similarities
-            conditional_P = np.exp(-(distances ** 2) / (2 * sigma ** 2))
+            found = neighbors >= 0
+            conditional_P = np.zeros(distances.shape)
+            conditional_P[found] = np.exp(-(distances[found] ** 2) / (2 * sigma ** 2))
 
             # Convert weights to probabilities
             conditional_P /= np.sum(conditional_P, axis=1)[:, np.newaxis]
 
-            P = sp.csr_matrix(
-                (
-                    conditional_P.ravel(),
-                    neighbors.ravel(),
-                    range(0, n_samples * k + 1, k),
-                ),
-                shape=(n_samples, n_reference_samples),
+            P = _knn_matrix(
+                conditional_P, neighbors, shape=(n_samples, n_reference_samples)
             )
 
         result = (P,)
@@ -1603,15 +1603,9 @@ class Uniform(Affinities):
 
         neighbors, distances = self.knn_index.build()
 
-        k_neighbors = self.knn_index.k
         n_samples = self.knn_index.n_samples
-        P = sp.csr_matrix(
-            (
-                np.ones_like(distances).ravel(),
-                neighbors.ravel(),
-                range(0, n_samples * k_neighbors + 1, k_neighbors),
-            ),
-            shape=(n_samples, n_samples),
+        P = _knn_matrix(
+            np.ones_like(distances), neighbors, shape=(n_samples, n_samples)
         )
 
         # Symmetrize the probability matrix
@@ -1683,17 +1677,10 @@ class Uniform(Affinities):
         # Find nearest neighbors and the distances to the new points
         neighbors, distances = self.knn_index.query(data, k_neighbors)
 
-        values = np.ones_like(distances)
-        values /= np.sum(values, axis=1)[:, np.newaxis]
+        found = neighbors >= 0
+        values = found / np.sum(found, axis=1)[:, np.newaxis]
 
-        P = sp.csr_matrix(
-            (
-                values.ravel(),
-                neighbors.ravel(),
-                range(0, n_samples * k_neighbors + 1, k_neighbors),
-            ),
-            shape=(n_samples, n_reference_samples),
-        )
+        P = _knn_matrix(values, neighbors, shape=(n_samples, n_reference_samples))
 
         if return_distances:
             return P, neighbors, distances

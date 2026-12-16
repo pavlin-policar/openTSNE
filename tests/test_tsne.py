@@ -1456,3 +1456,31 @@ class TestEmbeddingBandwidths(unittest.TestCase):
         self.assertIsNone(loaded.sigmas_)
         self.assertIsNone(loaded.bandwidth_converged_)
         np.testing.assert_array_equal(loaded, partial_embedding)
+
+
+class TestTransformInitializationWithMissingNeighbors(unittest.TestCase):
+    """Neighbors with index -1, which the nearest neighbor search did not find,
+    are ignored when placing new points."""
+
+    def setUp(self):
+        rs = np.random.RandomState(0)
+        self.embedding = rs.normal(size=(30, 2))
+        self.neighbors = rs.randint(0, 30, size=(5, 6))
+        self.distances = rs.uniform(1, 2, size=(5, 6))
+        self.neighbors[:2, 4:] = -1
+        self.distances[:2, 4:] = np.inf
+
+    def test_median(self):
+        result = initialization.median(self.embedding, self.neighbors)
+        expected = [np.median(self.embedding[n[n >= 0]], axis=0) for n in self.neighbors]
+        np.testing.assert_allclose(result, expected)
+
+    def test_weighted_mean(self):
+        result = initialization.weighted_mean(
+            np.zeros((5, 3)), self.embedding, self.neighbors, self.distances
+        )
+        expected = [
+            np.average(self.embedding[n[n >= 0]], axis=0, weights=d[n >= 0])
+            for n, d in zip(self.neighbors, self.distances)
+        ]
+        np.testing.assert_allclose(result, expected)
