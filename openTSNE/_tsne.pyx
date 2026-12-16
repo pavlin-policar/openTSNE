@@ -214,7 +214,7 @@ cdef void _positive_gradient_1d(
 ) noexcept nogil:
     cdef:
         Py_ssize_t i, j, k
-        double y_i0, diff_0, d_ij, p_ij, q_ij, pq_ij, grad_0, log_s, frac
+        double y_i0, diff_0, d_ij, p_ij, q_ij, pq_ij, grad_0
         double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
@@ -244,9 +244,9 @@ cdef void _positive_gradient_1d(
             grad_0 = grad_0 + pq_ij * diff_0
 
             if _positive_gradient_mode is _DofGrad or _positive_gradient_mode is _Both:
-                log_s = log(1.0 + d_ij / dof)
-                frac = d_ij / (dof + d_ij)
-                alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
+                # dof_grad_g: log(1 + x) - x / (1 + x), x = d_ij / dof, without the
+                # cancellation of the closed form at small x (as in the FFT path)
+                alpha_grad_pos_i = alpha_grad_pos_i + p_ij * dof_grad_g(d_ij, dof)
 
             if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                 sum_P_i = sum_P_i + p_ij
@@ -278,7 +278,7 @@ cdef void _positive_gradient_2d(
     cdef:
         Py_ssize_t i, j, k
         double y_i0, y_i1, diff_0, diff_1, d_ij, p_ij, q_ij, pq_ij
-        double grad_0, grad_1, log_s, frac
+        double grad_0, grad_1
         double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
@@ -312,9 +312,9 @@ cdef void _positive_gradient_2d(
             grad_1 = grad_1 + pq_ij * diff_1
 
             if _positive_gradient_mode is _DofGrad or _positive_gradient_mode is _Both:
-                log_s = log(1.0 + d_ij / dof)
-                frac = d_ij / (dof + d_ij)
-                alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
+                # dof_grad_g: log(1 + x) - x / (1 + x), x = d_ij / dof, without the
+                # cancellation of the closed form at small x (as in the FFT path)
+                alpha_grad_pos_i = alpha_grad_pos_i + p_ij * dof_grad_g(d_ij, dof)
 
             if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                 sum_P_i = sum_P_i + p_ij
@@ -347,7 +347,7 @@ cdef void _positive_gradient_3d(
     cdef:
         Py_ssize_t i, j, k
         double y_i0, y_i1, y_i2, diff_0, diff_1, diff_2, d_ij, p_ij, q_ij, pq_ij
-        double grad_0, grad_1, grad_2, log_s, frac
+        double grad_0, grad_1, grad_2
         double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
@@ -385,9 +385,9 @@ cdef void _positive_gradient_3d(
             grad_2 = grad_2 + pq_ij * diff_2
 
             if _positive_gradient_mode is _DofGrad or _positive_gradient_mode is _Both:
-                log_s = log(1.0 + d_ij / dof)
-                frac = d_ij / (dof + d_ij)
-                alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
+                # dof_grad_g: log(1 + x) - x / (1 + x), x = d_ij / dof, without the
+                # cancellation of the closed form at small x (as in the FFT path)
+                alpha_grad_pos_i = alpha_grad_pos_i + p_ij * dof_grad_g(d_ij, dof)
 
             if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                 sum_P_i = sum_P_i + p_ij
@@ -422,7 +422,7 @@ cdef int _positive_gradient_nd(
         Py_ssize_t n_dims = gradient.shape[1]
         Py_ssize_t i, j, k, d
         double * diff
-        double d_ij, p_ij, q_ij, pq_ij, log_s, frac
+        double d_ij, p_ij, q_ij, pq_ij
         double sum_P_i, kl_divergence_i, alpha_grad_pos_i
         double * emb = &embedding[0, 0]
         double * ref = &reference_embedding[0, 0]
@@ -464,9 +464,9 @@ cdef int _positive_gradient_nd(
                     grad[i * n_dims + d] += pq_ij * diff[d]
 
                 if _positive_gradient_mode is _DofGrad or _positive_gradient_mode is _Both:
-                    log_s = log(1.0 + d_ij / dof)
-                    frac = d_ij / (dof + d_ij)
-                    alpha_grad_pos_i = alpha_grad_pos_i + p_ij * (log_s - frac)
+                    # dof_grad_g: log(1 + x) - x / (1 + x), x = d_ij / dof, without the
+                    # cancellation of the closed form at small x (as in the FFT path)
+                    alpha_grad_pos_i = alpha_grad_pos_i + p_ij * dof_grad_g(d_ij, dof)
 
                 if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                     sum_P_i = sum_P_i + p_ij
@@ -681,9 +681,8 @@ cdef void _estimate_negative_gradient_single(
 
     cdef:
         double distance = EPSILON
-        double q_ij, qij_term, tmp
+        double q_ij, qij_term, tmp, b
         double grad_coeff
-        double log_s, frac
         Py_ssize_t d
 
     # Compute the squared euclidean distance in the embedding space from the
@@ -699,7 +698,8 @@ cdef void _estimate_negative_gradient_single(
     # Check if the node can be used as a summary (Barnes-Hut criterion)
     if node.is_leaf or node.length / sqrt(distance) < theta:
         if dof != 1:
-            q_ij = 1 / pow(1.0 + distance / dof, dof)
+            b = 1.0 + distance / dof
+            q_ij = pow(b, -dof)
         else:
             q_ij = 1 / (1 + distance)
 
@@ -709,7 +709,8 @@ cdef void _estimate_negative_gradient_single(
 
         # Compute the gradient contribution
         if dof != 1:
-            grad_coeff = qij_term * 1 / (1 + distance / dof)
+            # q_ij ** (1 / dof) == 1 / b exactly, no second pow needed
+            grad_coeff = qij_term / b
         else:
             grad_coeff = qij_term * q_ij
 
@@ -717,11 +718,9 @@ cdef void _estimate_negative_gradient_single(
             gradient[d] -= grad_coeff * (point[d] - node.center_of_mass[d])
 
         # Compute the negative alpha gradient contribution (only when needed
-        # for dof learning — this adds a log + divide per visited node).
+        # for dof learning — this adds a log + two divides per visited node).
         if compute_dof_grad:
-            log_s = log(1.0 + distance / dof)
-            frac = distance / (dof + distance)
-            alpha_grad_neg[0] += qij_term * (log_s - frac)
+            alpha_grad_neg[0] += qij_term * dof_grad_g(distance, dof)
 
         return
 
