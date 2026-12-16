@@ -709,7 +709,7 @@ cdef void _estimate_negative_gradient_single(
 
         # Compute the gradient contribution
         if dof != 1:
-            grad_coeff = qij_term * pow(q_ij, 1.0 / dof)
+            grad_coeff = qij_term * 1 / (1 + distance / dof)
         else:
             grad_coeff = qij_term * q_ij
 
