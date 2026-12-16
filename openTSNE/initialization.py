@@ -237,6 +237,8 @@ def weighted_mean(X, embedding, neighbors, distances, verbose=False):
     X: np.ndarray
     embedding: TSNEEmbedding
     neighbors: np.ndarray
+        Neighbors with index ``-1``, which the nearest neighbor search did not
+        find, are ignored.
     distances: np.ndarray
     verbose: bool
 
@@ -251,8 +253,9 @@ def weighted_mean(X, embedding, neighbors, distances, verbose=False):
     with utils.Timer("Calculating weighted-mean initialization...", verbose):
         partial_embedding = np.zeros((n_samples, n_components), order="C")
         for i in range(n_samples):
+            found = neighbors[i] >= 0
             partial_embedding[i] = np.average(
-                embedding[neighbors[i]], axis=0, weights=distances[i]
+                embedding[neighbors[i, found]], axis=0, weights=distances[i, found]
             )
 
     return partial_embedding
@@ -266,6 +269,8 @@ def median(embedding, neighbors, verbose=False):
     ----------
     embedding: TSNEEmbedding
     neighbors: np.ndarray
+        Neighbors with index ``-1``, which the nearest neighbor search did not
+        find, are ignored.
     verbose: bool
 
     Returns
@@ -274,5 +279,7 @@ def median(embedding, neighbors, verbose=False):
 
     """
     with utils.Timer("Calculating meadian initialization...", verbose):
-        embedding = np.median(embedding[neighbors], axis=1)
+        positions = np.array(embedding[neighbors], dtype=float)
+        positions[neighbors < 0] = np.nan
+        embedding = np.nanmedian(positions, axis=1)
     return np.ascontiguousarray(embedding)
