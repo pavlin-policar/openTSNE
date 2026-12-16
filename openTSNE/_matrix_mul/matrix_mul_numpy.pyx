@@ -6,6 +6,7 @@
 # cython: language_level=3
 cimport numpy as cnp
 cnp.import_array()
+from cython.parallel cimport prange
 import threading
 
 import numpy as np
@@ -17,7 +18,13 @@ cimport openTSNE._matrix_mul.matrix_mul
 # has spread out -- at 45k points a converged embedding needs a 1134 x 1134
 # grid, and the nine transforms per call are essentially the whole cost. scipy
 # exposes pocketfft's own thread pool through `workers`, which parallelizes
-# them without needing OpenMP.
+# them. The work between the transforms -- zero-padding the input, the spectrum
+# product and the copies -- runs in OpenMP loops: done in NumPy it is
+# single-threaded, and on 8 threads it took about 40% of the product's time.
+# The first single-threaded pass over an array the transform threads have just
+# written is several times slower than later passes over it, so the spectrum
+# product alone grew from 0.9 to 6 ms per call at a 900 x 900 grid when
+# scipy ran it with 8 workers.
 #
 # The buffers are large (tens of megabytes at that grid size) and the grid size
 # changes only when the embedding's extent crosses a box boundary, so they are
@@ -28,18 +35,20 @@ cimport openTSNE._matrix_mul.matrix_mul
 cdef object _local = threading.local()
 
 
-cdef _get_buffer(key, shape, dtype=float):
-    """A zeroed buffer of the given shape, reused across calls in this thread."""
-    cdef object buffers = getattr(_local, "buffers", None)
-    cdef object buf
-    if buffers is None:
-        buffers = _local.buffers = {}
-    buf = buffers.get(key)
-    if buf is None or buf.shape != shape or buf.dtype != np.dtype(dtype):
-        buf = np.zeros(shape, dtype=dtype)
-        buffers.clear()
-        buffers[key] = buf
-    return buf
+cdef tuple _get_buffers_2d(Py_ssize_t n):
+    """Zeroed buffers for an ``n x n`` circulant grid, reused across calls in
+    this thread: the zero-padded top half of the coefficients' rows,
+    ``(n // 2, n)``, and the coefficients' spectrum, ``(n, n // 2 + 1)``."""
+    cdef tuple buffers = getattr(_local, "buffers_2d", None)
+    if buffers is None or buffers[0] != n:
+        # Free the previous size's buffers before allocating the new ones
+        _local.buffers_2d = None
+        buffers = _local.buffers_2d = (
+            n,
+            np.zeros((n // 2, n), dtype=float),
+            np.zeros((n, n // 2 + 1), dtype=complex),
+        )
+    return buffers
 
 
 cdef void matrix_multiply_fft_1d(
@@ -128,18 +137,22 @@ cdef void matrix_multiply_fft_2d(
     cdef:
         Py_ssize_t n_terms = w_coefficients.shape[1]
         Py_ssize_t n_fft_coeffs = kernel_tilde.shape[0]
-        Py_ssize_t n_interpolation_points_1d = n_fft_coeffs // 2
-        Py_ssize_t d
+        Py_ssize_t half = n_fft_coeffs // 2
+        Py_ssize_t n_cols = n_fft_coeffs // 2 + 1
+        Py_ssize_t d, i, j
+        double[:, ::1] rows_in
+        double complex[:, ::1] spectrum, rows_spec, product, fft_kernel
+        double[:, ::1] rows_out
+        object rows_in_arr, spectrum_arr, columns
 
     if num_threads < 1:
         num_threads = 1
 
-    w = np.asarray(w_coefficients)
-    o = np.asarray(out)
+    rows_in_arr, spectrum_arr = _get_buffers_2d(n_fft_coeffs)[1:]
+    rows_in = rows_in_arr
+    spectrum = spectrum_arr
 
-    fft_kernel_tilde = scipy.fft.rfft2(
-        np.asarray(kernel_tilde), workers=num_threads
-    )
+    fft_kernel = scipy.fft.rfft2(np.asarray(kernel_tilde), workers=num_threads)
 
     # A two-dimensional transform is a pass along the rows followed by a pass
     # along the columns, and taking the two passes separately lets both of them
@@ -150,34 +163,32 @@ cdef void matrix_multiply_fft_2d(
     #   - only the bottom right quadrant of the result is ever read, so the
     #     inverse row pass is needed for half the rows.
     #
-    # Together that removes about a quarter of the transform work. The column
-    # spectrum is kept between calls, and since only its top half is ever
-    # written, the zeroed bottom half stays zeroed.
-    spectrum = _get_buffer(
-        ("2d", n_fft_coeffs),
-        (n_fft_coeffs, n_fft_coeffs // 2 + 1),
-        dtype=complex,
-    )
-
+    # Together that removes about a quarter of the transform work. The padded
+    # rows and the column spectrum are kept between calls; only their left and
+    # top halves are ever written, so the rest stays zero. Padding the rows here,
+    # rather than asking `rfft` for a longer transform, keeps scipy from making a
+    # single-threaded padded copy.
     for d in range(n_terms):
-        spectrum[:n_interpolation_points_1d] = scipy.fft.rfft(
-            w[:, d].reshape(n_interpolation_points_1d, n_interpolation_points_1d),
-            n=n_fft_coeffs,
-            axis=1,
-            workers=num_threads,
-        )
+        for i in prange(half, nogil=True, num_threads=num_threads):
+            for j in range(half):
+                rows_in[i, j] = w_coefficients[i * half + j, d]
 
-        fft_w_coefficients = scipy.fft.fft(spectrum, axis=0, workers=num_threads)
-        fft_w_coefficients *= fft_kernel_tilde
+        rows_spec = scipy.fft.rfft(rows_in_arr, axis=1, workers=num_threads)
+        for i in prange(half, nogil=True, num_threads=num_threads):
+            for j in range(n_cols):
+                spectrum[i, j] = rows_spec[i, j]
+
+        product = scipy.fft.fft(spectrum_arr, axis=0, workers=num_threads)
+        for i in prange(n_fft_coeffs, nogil=True, num_threads=num_threads):
+            for j in range(n_cols):
+                product[i, j] = product[i, j] * fft_kernel[i, j]
 
         columns = scipy.fft.ifft(
-            fft_w_coefficients, axis=0, overwrite_x=True, workers=num_threads
+            np.asarray(product), axis=0, overwrite_x=True, workers=num_threads
         )
-        fft_out_buffer = scipy.fft.irfft(
-            columns[n_interpolation_points_1d:],
-            n=n_fft_coeffs,
-            axis=1,
-            workers=num_threads,
+        rows_out = scipy.fft.irfft(
+            columns[half:], n=n_fft_coeffs, axis=1, workers=num_threads
         )
-
-        o[:, d] = fft_out_buffer[:, n_interpolation_points_1d:].ravel()
+        for i in prange(half, nogil=True, num_threads=num_threads):
+            for j in range(half):
+                out[i * half + j, d] = rows_out[i, half + j]
