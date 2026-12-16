@@ -19,6 +19,31 @@ from openTSNE.utils import is_package_installed
 from .test_tsne import check_mock_called_with_kwargs
 
 
+def check_neighbor_lists(test, data, query, indices, distances, exclude_self):
+    """Check that each row lists the neighbors found, each once and at its
+    true distance, followed by the missing ones as index -1 at distance inf."""
+    found = indices >= 0
+    test.assertTrue(np.all(indices < data.shape[0]))
+    test.assertTrue(np.all(np.diff(found.astype(int), axis=1) <= 0))
+    test.assertTrue(np.all(np.isinf(distances[~found])))
+    for i, (idx, dist) in enumerate(zip(indices, distances)):
+        idx, dist = idx[idx >= 0], dist[idx >= 0]
+        test.assertEqual(len(np.unique(idx)), len(idx))
+        if exclude_self:
+            test.assertNotIn(i, idx)
+        np.testing.assert_allclose(
+            dist, cdist(query[i:i + 1], data[idx])[0], rtol=1e-4, atol=1e-3
+        )
+
+
+def two_blobs():
+    """400 points and, far away, 40 points. The small blob forms a component
+    of the NN-descent search graph on its own, so a search from its points
+    cannot find 60 neighbors."""
+    rs = np.random.RandomState(0)
+    return np.vstack([rs.normal(0, 1, (400, 10)), rs.normal(100, 1, (40, 10))])
+
+
 class KNNIndexTestMixin:
     knn_index = NotImplemented
 
@@ -581,6 +606,22 @@ class TestRINND(KNNIndexTestMixin, unittest.TestCase):
         check_mock_called_with_kwargs(knn_index.index.query, dict(epsilon=0.3))
 
 
+@unittest.skipIf(not is_package_installed("rinnd"), "`rinnd` is not installed")
+class TestRINNDMissingNeighbors(unittest.TestCase):
+    """Neighbors rinnd cannot find. Kept apart from `TestRINND` so that the
+    random data `KNNIndexTestMixin` draws for every test stays the same for
+    the other test classes."""
+
+    def test_small_disconnected_cluster(self):
+        x = two_blobs()
+        knn_index = nearest_neighbors.RINND(x, 60, random_state=42, n_jobs=1)
+        indices, distances = knn_index.build()
+        check_neighbor_lists(self, x, x, indices, distances, exclude_self=True)
+
+        indices, distances = knn_index.query(x[400:], 60)
+        check_neighbor_lists(self, x, x[400:], indices, distances, exclude_self=False)
+
+
 @unittest.skipIf(not is_package_installed("hnswlib"), "`hnswlib`is not installed")
 class TestHNSW(KNNIndexTestMixin, unittest.TestCase):
     knn_index = nearest_neighbors.HNSW
@@ -982,3 +1023,65 @@ class TestNNDescent(KNNIndexTestMixin, unittest.TestCase):
             )
             knn_index.build()
             check_mock_called_with_kwargs(mock, params)
+
+
+@unittest.skipIf(not is_package_installed("pynndescent"), "`pynndescent`is not installed")
+class TestNNDescentMissingNeighbors(unittest.TestCase):
+    """Neighbors pynndescent cannot find. Kept apart from `TestNNDescent` so
+    that the random data `KNNIndexTestMixin` draws for every test stays the
+    same for the other test classes."""
+
+    @staticmethod
+    def _exact(query, data, k):
+        d = cdist(query, data)
+        indices = np.argsort(d, axis=1, kind="stable")[:, :k]
+        return indices, np.take_along_axis(d, indices, axis=1)
+
+    def test_missing_neighbors_are_marked(self):
+        exact = self._exact
+
+        def corrupt(indices, distances):
+            indices, distances = indices.copy(), distances.copy()
+            # Slots pynndescent cannot fill come back as copies of one valid
+            # index at distance inf, after it reorders its vertices
+            indices[:5, -10:] = indices[0, 3]
+            indices[5:10, -10:] = -1
+            distances[:10, -10:] = np.inf
+            # A neighbor listed twice
+            indices[10, 15] = indices[10, 5]
+            return indices, distances
+
+        class MockIndex:
+            def __init__(self, data, n_neighbors, **_):
+                self.data = data
+                self.neighbor_graph = exact(data, data, n_neighbors)
+
+            def query(self, query, k):
+                return corrupt(*exact(query, self.data, k))
+
+        x = check_random_state(0).normal(size=(100, 5))
+        expected_indices, expected_distances = exact(x, x, 31)
+        expected_indices[:10, -10:] = -1
+        expected_distances[:10, -10:] = np.inf
+        expected_indices[10] = np.r_[np.delete(expected_indices[10], 15), -1]
+        expected_distances[10] = np.r_[np.delete(expected_distances[10], 15), np.inf]
+
+        with patch("pynndescent.NNDescent", wraps=MockIndex):
+            knn_index = nearest_neighbors.NNDescent(x, 30)
+            indices, distances = knn_index.build()
+            query_indices, query_distances = knn_index.query(x, 31)
+
+        np.testing.assert_array_equal(query_indices, expected_indices)
+        np.testing.assert_allclose(query_distances, expected_distances, rtol=1e-6)
+        # Build drops each point itself, its nearest neighbor
+        np.testing.assert_array_equal(indices, expected_indices[:, 1:])
+        np.testing.assert_allclose(distances, expected_distances[:, 1:], rtol=1e-6)
+
+    def test_small_disconnected_cluster(self):
+        x = two_blobs()
+        knn_index = nearest_neighbors.NNDescent(x, 60, "euclidean", random_state=42)
+        indices, distances = knn_index.build()
+        check_neighbor_lists(self, x, x, indices, distances, exclude_self=True)
+
+        indices, distances = knn_index.query(x[400:], 60)
+        check_neighbor_lists(self, x, x[400:], indices, distances, exclude_self=False)
