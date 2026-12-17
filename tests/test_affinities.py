@@ -5,6 +5,7 @@ from functools import partial
 from unittest.mock import patch
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.spatial.distance import squareform, pdist
 from sklearn import datasets
 from sklearn.model_selection import train_test_split
@@ -804,3 +805,148 @@ class TestBandwidths(unittest.TestCase):
             for name in names:
                 self.assertIsNone(getattr(loaded, name))
             np.testing.assert_array_equal(loaded.P.toarray(), aff.P.toarray())
+
+
+class TestMissingNeighbors(unittest.TestCase):
+    """Neighbors the nearest neighbor search did not find have index -1 and
+    distance inf; the affinities leave them out."""
+
+    class Neighbors(nearest_neighbors.PrecomputedNeighbors):
+        def query(self, query, k):
+            return self.indices[:len(query), :k], self.distances[:len(query), :k]
+
+    def setUp(self):
+        x = np.random.RandomState(0).normal(size=(50, 4))
+        d = squareform(pdist(x))
+        np.fill_diagonal(d, np.inf)
+        self.neighbors = np.argsort(d, axis=1)[:, :15]
+        self.distances = np.take_along_axis(d, self.neighbors, axis=1)
+        # The search found only 10 neighbors for the first ten points
+        self.neighbors[:10, 10:] = -1
+        self.distances[:10, 10:] = np.inf
+        self.found = self.neighbors >= 0
+
+    def knn_index(self):
+        return self.Neighbors(self.neighbors, self.distances)
+
+    def check_P(self, P):
+        """P has entries only between each point and the neighbors found."""
+        self.assertTrue(np.all(np.isfinite(P.data)))
+        rows, cols = np.nonzero(self.found)
+        found = sp.csr_matrix(
+            (np.ones(len(rows)), (rows, self.neighbors[rows, cols])), shape=P.shape
+        )
+        allowed = (found + found.T) > 0
+        outside = (P != 0) > allowed
+        self.assertEqual(outside.nnz, 0)
+
+    def check_P_new(self, P, k):
+        """Row i of P has an entry for each neighbor found among the first k."""
+        self.assertTrue(np.all(np.isfinite(P.data)))
+        for i in range(P.shape[0]):
+            np.testing.assert_array_equal(
+                np.sort(P[i].indices), np.sort(self.neighbors[i, :k][self.found[i, :k]])
+            )
+        np.testing.assert_allclose(P.sum(axis=1), 1)
+
+    def test_joint_probabilities_nn(self):
+        def P_of(neighbors, distances, perplexities, **kwargs):
+            return affinity.joint_probabilities_nn(
+                neighbors, distances, perplexities, symmetrize=False,
+                normalization="point-wise", return_bandwidths=True, **kwargs
+            )
+
+        for perplexities in ([3], [2, 4]):
+            with self.subTest(perplexities=perplexities):
+                P, sigmas, converged = P_of(self.neighbors, self.distances, perplexities)
+                np.testing.assert_array_equal(np.diff(P.indptr), self.found.sum(axis=1))
+                np.testing.assert_allclose(P.sum(axis=1), 1)
+                self.assertTrue(np.all(converged))
+
+                # A point with missing neighbors gets the affinities and
+                # bandwidths of a point with only the neighbors found
+                P0, sigmas0, _ = P_of(
+                    self.neighbors[:1, :10], self.distances[:1, :10], perplexities,
+                    n_reference_samples=50,
+                )
+                np.testing.assert_allclose(P[0].toarray(), P0.toarray())
+                np.testing.assert_allclose(sigmas[0], sigmas0[0])
+
+                # Missing neighbors need not be at the end of the row
+                order = np.random.RandomState(1).permutation(15)
+                P_perm, sigmas_perm, _ = P_of(
+                    self.neighbors[:, order], self.distances[:, order], perplexities
+                )
+                np.testing.assert_allclose(P_perm.toarray(), P.toarray())
+                np.testing.assert_allclose(sigmas_perm, sigmas)
+
+    def test_kernel_ignores_negative_distances(self):
+        # The kernel leaves out neighbors with a negative distance
+        distances = np.where(self.found, self.distances, -1)
+        distances[10:20, -3:] = -np.inf
+        # A point with no neighbors found
+        distances[20] = -1
+
+        P, tau, converged = map(np.asarray, _tsne.compute_gaussian_perplexity(
+            distances, np.array([2.0, 4.0])
+        ))
+        for i in (0, 10, 30):
+            found = distances[i] >= 0
+            P_i, tau_i, _ = map(np.asarray, _tsne.compute_gaussian_perplexity(
+                distances[i:i + 1, found], np.array([2.0, 4.0])
+            ))
+            np.testing.assert_allclose(P[i, found], P_i[0])
+            np.testing.assert_array_equal(P[i, ~found], 0)
+            np.testing.assert_allclose(tau[i], tau_i[0])
+        np.testing.assert_array_equal(P[20], 0)
+        self.assertTrue(np.all(np.isnan(tau[20])))
+        self.assertFalse(np.any(converged[20]))
+        self.assertTrue(np.all(np.isfinite(np.delete(P, 20, axis=0))))
+
+    def test_affinities(self):
+        cases = {
+            "perplexity": lambda: affinity.PerplexityBasedNN(
+                perplexity=3, knn_index=self.knn_index()
+            ),
+            "gamma": lambda: affinity.GammaSmoothedPerplexityNN(
+                perplexity=3, gamma=0.5, knn_index=self.knn_index()
+            ),
+            "multiscale": lambda: affinity.MultiscaleMixture(
+                perplexities=[2, 4], knn_index=self.knn_index()
+            ),
+            "fixed sigma": lambda: affinity.FixedSigmaNN(
+                sigma=1, k=15, knn_index=self.knn_index()
+            ),
+            "uniform": lambda: affinity.Uniform(knn_index=self.knn_index()),
+        }
+        for name, make in cases.items():
+            with self.subTest(affinity=name):
+                aff = make()
+                self.check_P(aff.P)
+                np.testing.assert_allclose(aff.P.sum(), 1)
+
+    def test_to_new(self):
+        new = np.zeros((20, 4))
+        cases = {
+            "perplexity": lambda a: a.to_new(new, perplexity=3, k_neighbors=15),
+            "multiscale": lambda a: a.to_new(new, perplexities=[2, 4]),
+            "fixed sigma": lambda a: a.to_new(new, k=15),
+            "uniform": lambda a: a.to_new(new, k_neighbors=15),
+        }
+        makers = {
+            "perplexity": lambda: affinity.PerplexityBasedNN(
+                perplexity=3, knn_index=self.knn_index()
+            ),
+            "multiscale": lambda: affinity.MultiscaleMixture(
+                perplexities=[2, 4], knn_index=self.knn_index()
+            ),
+            "fixed sigma": lambda: affinity.FixedSigmaNN(
+                sigma=1, k=15, knn_index=self.knn_index()
+            ),
+            "uniform": lambda: affinity.Uniform(knn_index=self.knn_index()),
+        }
+        for name, to_new in cases.items():
+            with self.subTest(affinity=name):
+                P = to_new(makers[name]()).tocsr()
+                k = 12 if name == "multiscale" else 15
+                self.check_P_new(P, k)
