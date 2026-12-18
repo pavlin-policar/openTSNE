@@ -51,10 +51,7 @@ def clip_point_to_disc(points, radius, inplace=False):
         points = points.copy()
 
     r = np.linalg.norm(points, axis=1)
-    phi = np.arctan2(points[:, 0], points[:, 1])
     mask = r > radius
-    np.clip(r, 0, radius, out=r)
-    points[:, 0] = r * np.sin(phi)
-    points[:, 1] = r * np.cos(phi)
+    points[mask, :2] = points[mask, :2] * (radius / r[mask])[:, None]
 
     return points, mask
