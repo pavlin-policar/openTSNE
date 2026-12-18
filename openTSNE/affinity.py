@@ -749,7 +749,7 @@ def joint_probabilities_nn(
     P = sp.csr_matrix(
         (
             conditional_P.ravel(),
-            neighbors.ravel(),
+            neighbors.flatten(),
             range(0, n_samples * k_neighbors + 1, k_neighbors),
         ),
         shape=(n_samples, n_reference_samples),
@@ -908,7 +908,7 @@ class FixedSigmaNN(Affinities):
             P = sp.csr_matrix(
                 (
                     conditional_P.ravel(),
-                    neighbors.ravel(),
+                    neighbors.flatten(),
                     range(0, n_samples * k + 1, k),
                 ),
                 shape=(n_samples, n_samples),
@@ -1009,7 +1009,7 @@ class FixedSigmaNN(Affinities):
             P = sp.csr_matrix(
                 (
                     conditional_P.ravel(),
-                    neighbors.ravel(),
+                    neighbors.flatten(),
                     range(0, n_samples * k + 1, k),
                 ),
                 shape=(n_samples, n_reference_samples),
@@ -1608,7 +1608,7 @@ class Uniform(Affinities):
         P = sp.csr_matrix(
             (
                 np.ones_like(distances).ravel(),
-                neighbors.ravel(),
+                neighbors.flatten(),
                 range(0, n_samples * k_neighbors + 1, k_neighbors),
             ),
             shape=(n_samples, n_samples),
@@ -1689,7 +1689,7 @@ class Uniform(Affinities):
         P = sp.csr_matrix(
             (
                 values.ravel(),
-                neighbors.ravel(),
+                neighbors.flatten(),
                 range(0, n_samples * k_neighbors + 1, k_neighbors),
             ),
             shape=(n_samples, n_reference_samples),
