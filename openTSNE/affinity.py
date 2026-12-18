@@ -905,6 +905,7 @@ class FixedSigmaNN(Affinities):
             conditional_P /= np.sum(conditional_P, axis=1)[:, np.newaxis]
 
             n_samples = self.knn_index.n_samples
+            k = self.knn_index.k
             P = sp.csr_matrix(
                 (
                     conditional_P.ravel(),
