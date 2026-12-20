@@ -50,8 +50,21 @@ def clip_point_to_disc(points, radius, inplace=False):
     if not inplace:
         points = points.copy()
 
-    r = np.linalg.norm(points, axis=1)
+    # hypot avoids overflow when squaring large coordinates.
+    r = np.hypot(points[:, 0], points[:, 1])
     mask = r > radius
-    points[mask, :2] = points[mask, :2] * (radius / r[mask])[:, None]
+    # Keep the original angular projection for points outside the disc,
+    # including infinite coordinates (which cannot be scaled by their norm).
+    phi = np.arctan2(points[mask, 0], points[mask, 1])
+    points[mask, 0] = radius * np.sin(phi)
+    points[mask, 1] = radius * np.cos(phi)
+
+    # Roundoff can put a projected point just outside the radius. Move only
+    # those points towards zero until a second call would leave them alone.
+    if radius >= 0 and np.issubdtype(points.dtype, np.floating):
+        outside = np.flatnonzero(mask)
+        while outside.size:
+            outside = outside[np.hypot(points[outside, 0], points[outside, 1]) > radius]
+            points[outside] = np.nextafter(points[outside], 0)
 
     return points, mask
