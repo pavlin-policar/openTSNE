@@ -1,6 +1,5 @@
 import base64
 import pickle
-import platform
 import tempfile
 import unittest
 import warnings
@@ -186,7 +185,6 @@ class TestKNNIndexCoverage(unittest.TestCase):
 class TestAnnoy(KNNIndexTestMixin, unittest.TestCase):
     knn_index = nearest_neighbors.Annoy
 
-    @unittest.skipIf(platform.system() == "Windows", "Files locked on Windows")
     def test_pickle_without_built_index(self):
         knn_index = nearest_neighbors.Annoy(self.iris, k=30)
         self.assertIsNone(knn_index.index)
@@ -200,7 +198,6 @@ class TestAnnoy(KNNIndexTestMixin, unittest.TestCase):
 
         self.assertIsNone(loaded_obj.index)
 
-    @unittest.skipIf(platform.system() == "Windows", "Files locked on Windows")
     def test_pickle_without_built_index_cleans_up_fname(self):
         knn_index = nearest_neighbors.Annoy(self.iris, k=30)
         with tempfile.TemporaryDirectory() as dirname:
@@ -212,7 +209,6 @@ class TestAnnoy(KNNIndexTestMixin, unittest.TestCase):
 
         self.assertIsNone(loaded_obj.index)
 
-    @unittest.skipIf(platform.system() == "Windows", "Files locked on Windows")
     def test_pickle_with_built_index(self):
         knn_index = nearest_neighbors.Annoy(self.iris, k=30)
         knn_index.build()
@@ -230,6 +226,63 @@ class TestAnnoy(KNNIndexTestMixin, unittest.TestCase):
 
         np.testing.assert_array_equal(load_idx, orig_idx)
         np.testing.assert_array_almost_equal(load_dist, orig_dist)
+
+    def test_pickle_round_trips_repeatedly(self):
+        # An unpickled index must itself be picklable, giving the same index
+        knn_index = nearest_neighbors.Annoy(self.iris, k=30)
+        knn_index.build()
+
+        once = pickle.loads(pickle.dumps(knn_index))
+        twice = pickle.loads(pickle.dumps(once))
+
+        self.assertEqual(once.index.serialize(), knn_index.index.serialize())
+        self.assertEqual(twice.index.serialize(), knn_index.index.serialize())
+        np.testing.assert_array_equal(
+            twice.query(self.iris, 15)[0], knn_index.query(self.iris, 15)[0]
+        )
+
+    def test_serialize_matches_index_file(self):
+        # Pickles store the bytes `AnnoyIndex.save` writes, so pickles made by
+        # versions that went through a file still load, and vice versa
+        knn_index = nearest_neighbors.Annoy(self.iris, k=30)
+        knn_index.build()
+        serialized = knn_index.index.serialize()
+
+        with tempfile.TemporaryDirectory() as dirname:
+            fname = path.join(dirname, "index.ann")
+            knn_index.index.save(fname)
+            with open(fname, "rb") as f:
+                saved = f.read()
+            # `save` leaves the index memory-mapped onto the file, which keeps
+            # Windows from deleting it, so let go of the file before cleanup
+            knn_index.index.unload()
+
+        self.assertEqual(serialized, saved)
+
+    def test_loads_pickles_from_file_based_versions(self):
+        knn_index = nearest_neighbors.Annoy(self.iris, k=30)
+        knn_index.build()
+        state = dict(knn_index.__dict__)
+        state["b64_index"] = base64.b64encode(knn_index.index.serialize())
+        del state["index"]
+
+        loaded_obj = nearest_neighbors.Annoy.__new__(nearest_neighbors.Annoy)
+        loaded_obj.__setstate__(state)
+
+        np.testing.assert_array_equal(
+            loaded_obj.query(self.iris, 15)[0], knn_index.query(self.iris, 15)[0]
+        )
+
+    def test_deserialize_rejects_bad_bytes(self):
+        from openTSNE.dependencies.annoy import AnnoyIndex
+
+        index = AnnoyIndex(4, "euclidean")
+        with self.assertRaises(IOError):
+            index.deserialize(b"")
+        with self.assertRaises(IOError):
+            index.deserialize(b"\x00" * 7)
+        with self.assertRaises(IOError):
+            AnnoyIndex(4, "euclidean").serialize()
 
     def test_returns_cosine_distances(self):
         knn_index = nearest_neighbors.Annoy(self.x1, 15, "cosine")

@@ -125,6 +125,8 @@ public:
   };
   void set_seed(int q) { _index.set_seed(q); };
   bool on_disk_build(const char* filename, char** error) { return _index.on_disk_build(filename, error); };
+  bool serialize(const char** data, size_t* size, char** error) const { return _index.serialize(data, size, error); };
+  bool deserialize(const char* data, size_t size, char** error) { return _index.deserialize(data, size, error); };
 };
 
 // annoy python object
@@ -226,6 +228,43 @@ py_an_save(py_annoy *self, PyObject *args, PyObject *kwargs) {
     return NULL;
 
   if (!self->ptr->save(filename, prefault, &error)) {
+    PyErr_SetString(PyExc_IOError, error);
+    free(error);
+    return NULL;
+  }
+  Py_RETURN_TRUE;
+}
+
+
+static PyObject *
+py_an_serialize(py_annoy *self) {
+  const char *data;
+  size_t size;
+  char *error;
+  if (!self->ptr)
+    return NULL;
+
+  if (!self->ptr->serialize(&data, &size, &error)) {
+    PyErr_SetString(PyExc_IOError, error);
+    free(error);
+    return NULL;
+  }
+  return PyBytes_FromStringAndSize(data, (Py_ssize_t)size);
+}
+
+
+static PyObject *
+py_an_deserialize(py_annoy *self, PyObject *args) {
+  Py_buffer buffer;
+  char *error;
+  if (!self->ptr)
+    return NULL;
+  if (!PyArg_ParseTuple(args, "y*", &buffer))
+    return NULL;
+
+  bool ok = self->ptr->deserialize((const char*)buffer.buf, (size_t)buffer.len, &error);
+  PyBuffer_Release(&buffer);
+  if (!ok) {
     PyErr_SetString(PyExc_IOError, error);
     free(error);
     return NULL;
@@ -528,6 +567,8 @@ py_an_set_seed(py_annoy *self, PyObject *args) {
 static PyMethodDef AnnoyMethods[] = {
   {"load",	(PyCFunction)py_an_load, METH_VARARGS | METH_KEYWORDS, "Loads (mmaps) an index from disk."},
   {"save",	(PyCFunction)py_an_save, METH_VARARGS | METH_KEYWORDS, "Saves the index to disk."},
+  {"serialize",	(PyCFunction)py_an_serialize, METH_NOARGS, "Returns the index as bytes, in the format save() writes, without using a file."},
+  {"deserialize",	(PyCFunction)py_an_deserialize, METH_VARARGS, "Loads an index from bytes made by serialize() or read from a file written by save(). The index is copied into memory; no file is opened."},
   {"get_nns_by_item",(PyCFunction)py_an_get_nns_by_item, METH_VARARGS | METH_KEYWORDS, "Returns the `n` closest items to item `i`.\n\n:param search_k: the query will inspect up to `search_k` nodes.\n`search_k` gives you a run-time tradeoff between better accuracy and speed.\n`search_k` defaults to `n_trees * n` if not provided.\n\n:param include_distances: If `True`, this function will return a\n2 element tuple of lists. The first list contains the `n` closest items.\nThe second list contains the corresponding distances."},
   {"get_nns_by_vector",(PyCFunction)py_an_get_nns_by_vector, METH_VARARGS | METH_KEYWORDS, "Returns the `n` closest items to vector `vector`.\n\n:param search_k: the query will inspect up to `search_k` nodes.\n`search_k` gives you a run-time tradeoff between better accuracy and speed.\n`search_k` defaults to `n_trees * n` if not provided.\n\n:param include_distances: If `True`, this function will return a\n2 element tuple of lists. The first list contains the `n` closest items.\nThe second list contains the corresponding distances."},
   {"get_item_vector",(PyCFunction)py_an_get_item_vector, METH_VARARGS, "Returns the vector for item `i` that was previously added."},

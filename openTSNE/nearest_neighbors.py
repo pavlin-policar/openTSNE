@@ -406,28 +406,21 @@ class Annoy(KNNIndex):
         return distances
 
     def __getstate__(self):
-        import tempfile
         import base64
-        from os import path
 
         d = dict(self.__dict__)
-        # If the index is not None, we want to save the encoded index
+        # If the index is not None, we want to save the encoded index. We
+        # serialize it in memory rather than through `AnnoyIndex.save`, which
+        # leaves the index memory-mapped onto the file it wrote. A temporary
+        # file that is still mapped can't be deleted on Windows or NFS (#210).
         if self.index is not None:
-            with tempfile.TemporaryDirectory() as dirname:
-                self.index.save(path.join(dirname, "tmp.ann"))
-
-                with open(path.join(dirname, "tmp.ann"), "rb") as f:
-                    b64_index = base64.b64encode(f.read())
-
-            d["b64_index"] = b64_index
+            d["b64_index"] = base64.b64encode(self.index.serialize())
             del d["index"]
 
         return d
 
     def __setstate__(self, state):
-        import tempfile
         import base64
-        from os import path
 
         from openTSNE.dependencies.annoy import AnnoyIndex
 
@@ -447,11 +440,11 @@ class Annoy(KNNIndex):
             if annoy_metric in annoy_aliases:
                 annoy_metric = annoy_aliases[annoy_metric]
 
+            # `b64_index` holds the bytes of an Annoy index file, which is what
+            # `deserialize` reads. Unlike `AnnoyIndex.load`, it copies them
+            # into memory instead of mapping a file that we'd have to delete.
             self.index = AnnoyIndex(state["data"].shape[1], annoy_metric)
-            with tempfile.TemporaryDirectory() as dirname:
-                with open(path.join(dirname, "tmp.ann"), "wb") as f:
-                    f.write(base64.b64decode(b64_index))
-                self.index.load(path.join(dirname, "tmp.ann"))
+            self.index.deserialize(base64.b64decode(b64_index))
 
         self.__dict__.update(state)
 
