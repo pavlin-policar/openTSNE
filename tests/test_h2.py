@@ -1,6 +1,7 @@
 """Independent checks of the optional H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
+import os
 import subprocess
 import sys
 import unittest
@@ -184,6 +185,36 @@ for coords in (dup, y * 1e-12 / np.ptp(y, axis=0).max(), np.zeros_like(y), y * 1
                 f, actual, *_ = future.result(timeout=60)
                 self.assertLess(np.linalg.norm(f - expected) / np.linalg.norm(expected), 1e-8)
                 self.assertLess(abs(actual / z - 1), 1e-8)
+
+    def test_threaded_evaluations_repeat_exactly(self):
+        # Rounding depends on the order in which the blocks of the matrix are added
+        # up, which must not depend on how the threads happen to be scheduled
+        objective = _h2.H2Objective(2)
+        y = np.random.default_rng(42).normal(size=(20000, 2)) * 20
+        for n_jobs in (2, 4):
+            force, z, s, _ = objective.repulsion(y, n_jobs)
+            for _ in range(4):
+                again = objective.repulsion(y, n_jobs)
+                self.assertEqual(again[1], z)
+                np.testing.assert_array_equal(again[0], force)
+                np.testing.assert_array_equal(again[2], s)
+
+    def test_fewer_threads_than_requested(self):
+        # The OpenMP runtime may grant fewer threads than n_jobs asks for
+        for variable in ("OMP_THREAD_LIMIT", "OMP_DYNAMIC"):
+            subprocess.run([sys.executable, "-c", """
+import numpy as np
+from openTSNE import _h2
+from tests.test_h2 import exact
+
+y = np.random.default_rng(42).normal(size=(4000, 2)) * 10
+expected, z = exact(y)
+force, actual, *_ = _h2.H2Objective(2).repulsion(y, 8)
+np.testing.assert_allclose(actual, z, rtol=0.02)
+if np.linalg.norm(force - expected) > 0.02 * np.linalg.norm(expected):
+    raise AssertionError('bad force with fewer threads than requested')
+"""], check=True, timeout=90, env=dict(
+                os.environ, **{variable: "2" if variable == "OMP_THREAD_LIMIT" else "true"}))
 
     def test_fit_and_partial_optimization(self):
         x = load_digits().data

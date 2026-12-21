@@ -34,6 +34,22 @@ from openTSNE.tsne import EPSILON, GradientResult
 # H2Pack's proxy generator uses process-global scratch and random state.
 _native_lock = threading.Lock()
 
+cdef extern from *:
+    """
+    #include <omp.h>
+    /* The size of the team that a parallel region asking for `requested` threads gets. */
+    static int granted_threads(int requested) {
+        int granted = 1;
+        #pragma omp parallel num_threads(requested)
+        {
+            #pragma omp single
+            granted = omp_get_num_threads();
+        }
+        return granted;
+    }
+    """
+    int granted_threads(int requested) nogil
+
 # Box widths covered by the proxy-point file, and the number of proxy-point sets an
 # evaluator keeps in memory, as in the reference
 cdef double CACHE_MIN_WIDTH = 1e-4
@@ -477,7 +493,7 @@ cdef class H2Objective:
     def repulsion(self, const double[:, ::1] embedding not None, int n_jobs=1):
         """Return the repulsion on each point divided by Z, Z, the sums
         s_i = sum_{j != i} K_ij, and whether they came from an H2 matrix."""
-        cdef int d = self.n_dim, previous, status, used_h2 = 0
+        cdef int d = self.n_dim, previous, dynamic, threads, status, used_h2 = 0
         if embedding.shape[0] > 2147483647 // d:
             raise OverflowError("Embedding exceeds H2Pack's integer index range.")
         cdef int n = embedding.shape[0]
@@ -499,15 +515,22 @@ cdef class H2Objective:
         cdef int i, k
         with _native_lock:
             previous = openmp.omp_get_max_threads()
+            dynamic = openmp.omp_get_dynamic()
             try:
-                openmp.omp_set_num_threads(n_jobs)
+                # H2Pack splits its work by the number of threads it asks for and leaves
+                # undone the share of a thread it does not get. So ask only for threads
+                # that a thread limit grants, and keep the runtime from granting fewer
+                openmp.omp_set_dynamic(0)
+                threads = granted_threads(n_jobs)
+                openmp.omp_set_num_threads(threads)
                 if n >= MIN_H2_POINTS:
                     self._prepare_proxies()
                 with nogil:
-                    status = self._evaluate(&y[0, 0], &embedding[0, 0], n, n_jobs, &s[0], &g[0, 0],
+                    status = self._evaluate(&y[0, 0], &embedding[0, 0], n, threads, &s[0], &g[0, 0],
                                             &kr2[0], &ones[0], sums, &used_h2)
             finally:
                 openmp.omp_set_num_threads(previous)
+                openmp.omp_set_dynamic(dynamic)
         if status != 0:
             raise RuntimeError(_FAILURES[status])
         z = sums[0] + sums[1] / self.dof
@@ -529,7 +552,7 @@ cdef class H2Objective:
                 "number: the embedding has no extent, or more than %d points in one place."
                 % MAX_LEAF_POINTS, RuntimeWarning)
         inv_z = 1.0 / z
-        for i in prange(n, nogil=True, schedule="static", num_threads=n_jobs):
+        for i in prange(n, nogil=True, schedule="static", num_threads=threads):
             for k in range(d):
                 force[i, k] = g[k, i] * inv_z
         return np.asarray(force), z, np.asarray(s), bool(used_h2)

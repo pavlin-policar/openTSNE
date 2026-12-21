@@ -28,9 +28,9 @@ typedef struct {
     size_t cap_n, cap_rank, cap_node;
     int    cap_thread, cap_nv;
     DTYPE  *xp;      // nv * n            permuted input, one array per column
-    DTYPE  *yp;      // n_thread * nv * n per-thread permuted output
+    DTYPE  *yp;      // n_thread * nv * n permuted output, one per part of the block lists
     DTYPE  *y0;      // nv * sum(rank)    upward-pass coefficients
-    DTYPE  *y1;      // n_thread * nv * sum(rank) per-thread downward-pass coefficients
+    DTYPE  *y1;      // n_thread * nv * sum(rank) downward-pass coefficients, one per part
     size_t *off;     // n_node            offset of each node's block in y0/y1 (units of DTYPE)
 } mm_ws_t;
 
@@ -219,6 +219,21 @@ MM_INLINE void mm_eval_D(H2Pack_p h2, const int node0, const int node1, DTYPE *D
     h2->krnl_eval(h2->coord + pt_s0, n_point, npt0, h2->coord + pt_s1, n_point, npt1, h2->krnl_param, Di, npt1);
 }
 
+// Cut the blocks [0, n_blk) into n_part consecutive ranges of nearly equal cost, a block
+// costing its number of entries: part k is [bound[k], bound[k + 1]).
+static void mm_split(const int n_blk, const int n_part, const int *nrow, const int *ncol, int *bound)
+{
+    double total = 0.0, acc = 0.0;
+    for (int i = 0; i < n_blk; i++) total += (double)nrow[i] * ncol[i] + 1.0;
+    int part = 1;
+    bound[0] = 0;
+    for (int i = 0; i < n_blk && part < n_part; i++) {
+        acc += (double)nrow[i] * ncol[i] + 1.0;
+        while (part < n_part && acc * n_part >= total * part) bound[part++] = i + 1;
+    }
+    while (part <= n_part) bound[part++] = n_blk;
+}
+
 // Y (n x nv) = W * X (n x nv); X[c] / Y[c] point to the length-n column c, in the
 // caller's original point order. Returns 0 on success, -1 if this H2 matrix is not
 // supported (caller falls back to H2P_matvec).
@@ -283,6 +298,23 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
     }
     int jit_failed = 0;
 
+    // The far-field and near-field sweeps add every block into an accumulator, and the
+    // order of those additions decides the rounding of the result. Upstream gave each
+    // thread an accumulator and handed the blocks out dynamically, so that a product
+    // differed from one call to the next, and summed the accumulators of threads that
+    // the OpenMP runtime had not granted, which nothing had cleared. Here the lists of
+    // admissible pairs, diagonal leaf blocks and inadmissible pairs are each cut into
+    // n_thread parts of equal cost, part k of every list adds into accumulator k, and
+    // the parts are summed in order: the product depends on the matrix and on n_thread,
+    // not on which threads ran or when.
+    const int n_part = n_thread;
+    int *bound = (int*)malloc(sizeof(int) * 3 * (n_part + 1));
+    if (bound == NULL) return -1;
+    int *adm_bound = bound, *leaf_bound = bound + (n_part + 1), *inadm_bound = bound + 2 * (n_part + 1);
+    mm_split(n_adm, n_part, h2->B_nrow, h2->B_ncol, adm_bound);
+    mm_split(n_leaf, n_part, h2->D_nrow, h2->D_ncol, leaf_bound);
+    mm_split(n_inadm, n_part, h2->D_nrow + n_leaf, h2->D_ncol + n_leaf, inadm_bound);
+
     const size_t y_len  = (size_t)nv * n;
     const size_t y1_len = (size_t)nv * rank_sum;
     DTYPE *xp = ws->xp, *yp = ws->yp, *y0 = ws->y0, *y1 = ws->y1;
@@ -290,9 +322,6 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
 
     #pragma omp parallel num_threads(n_thread)
     {
-        const int tid = omp_get_thread_num();
-        DTYPE *yp_t = yp + (size_t)tid * y_len;
-        DTYPE *y1_t = y1 + (size_t)tid * y1_len;
         DTYPE *blk = NULL;
         if (jit) {
             blk = (DTYPE*)malloc(sizeof(DTYPE) * (blk_max + 1));
@@ -302,16 +331,18 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
             }
         }
 
-        // 1. Permute the input into H2Pack's tree order; clear this thread's outputs
+        // 1. Permute the input into H2Pack's tree order; clear the accumulators
         for (int c = 0; c < nv; c++) {
             const DTYPE *src = X[c];
             DTYPE *dst = xp + (size_t)c * n;
             #pragma omp for schedule(static) nowait
             for (int i = 0; i < n; i++) dst[i] = src[fwd_pmt[i]];
         }
-        memset(yp_t, 0, sizeof(DTYPE) * y_len);
-        memset(y1_t, 0, sizeof(DTYPE) * y1_len);
-        #pragma omp barrier
+        #pragma omp for schedule(static, 1)
+        for (int part = 0; part < n_part; part++) {
+            memset(yp + (size_t)part * y_len, 0, sizeof(DTYPE) * y_len);
+            memset(y1 + (size_t)part * y1_len, 0, sizeof(DTYPE) * y1_len);
+        }
 
         // 2. Upward pass: y0[node] = U[node]^T * (x rows | children's y0)
         for (int lvl = max_level; lvl >= min_adm_lvl; lvl--) {
@@ -340,86 +371,90 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
             }
         }
 
-        // 3. Far-field coupling: y1[i] += B_ij * y0[j], y1[j] += B_ij^T * y0[i]
-        #pragma omp for schedule(dynamic, 32) nowait
-        for (int i = 0; i < n_adm; i++) {
-            const int node0 = adm_pairs[2 * i], node1 = adm_pairs[2 * i + 1];
-            const int lvl0 = node_level[node0], lvl1 = node_level[node1];
-            const DTYPE *B;
-            if (jit) {
-                if (blk == NULL) continue;
-                mm_eval_B(h2, node0, node1, lvl0, lvl1, blk);
-                B = blk;
-            } else {
-                B = h2->B_data + h2->B_ptr[i];
-            }
-            const int B_nrow = h2->B_nrow[i], B_ncol = h2->B_ncol[i];
-            if (lvl0 == lvl1) {
-                mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
-                            y0 + off[node1], U[node1]->ncol, y0 + off[node0], U[node0]->ncol,
-                            y1_t + off[node0], U[node0]->ncol, y1_t + off[node1], U[node1]->ncol, nv);
-            } else if (lvl0 > lvl1) {
-                // node1 is a leaf on a coarser level: uncompressed on node1's side
-                const int s1 = mat_cluster[2 * node1];
-                mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
-                            xp + s1, n, y0 + off[node0], U[node0]->ncol,
-                            y1_t + off[node0], U[node0]->ncol, yp_t + s1, n, nv);
-            } else {
-                const int s0 = mat_cluster[2 * node0];
-                mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
-                            y0 + off[node1], U[node1]->ncol, xp + s0, n,
-                            yp_t + s0, n, y1_t + off[node1], U[node1]->ncol, nv);
-            }
-        }
+        // 3 and 4, one part of the block lists after the other into its accumulator
+        #pragma omp for schedule(static, 1)
+        for (int part = 0; part < n_part; part++) {
+            DTYPE *yp_t = yp + (size_t)part * y_len;
+            DTYPE *y1_t = y1 + (size_t)part * y1_len;
 
-        // 4. Near field: diagonal leaf blocks, then inadmissible leaf pairs
-        #pragma omp for schedule(dynamic, 16) nowait
-        for (int i = 0; i < n_leaf; i++) {
-            const int s = mat_cluster[2 * leaf_nodes[i]];
-            const DTYPE *D;
-            if (jit) {
-                if (blk == NULL) continue;
-                mm_eval_D(h2, leaf_nodes[i], leaf_nodes[i], blk);
-                if (skip_diag) {
-                    const size_t step = (size_t)h2->D_ncol[i] + 1;
-                    for (int k = 0; k < h2->D_nrow[i]; k++) blk[k * step] = 0;
+            // 3. Far-field coupling: y1[i] += B_ij * y0[j], y1[j] += B_ij^T * y0[i]
+            for (int i = adm_bound[part]; i < adm_bound[part + 1]; i++) {
+                const int node0 = adm_pairs[2 * i], node1 = adm_pairs[2 * i + 1];
+                const int lvl0 = node_level[node0], lvl1 = node_level[node1];
+                const DTYPE *B;
+                if (jit) {
+                    if (blk == NULL) continue;
+                    mm_eval_B(h2, node0, node1, lvl0, lvl1, blk);
+                    B = blk;
+                } else {
+                    B = h2->B_data + h2->B_ptr[i];
                 }
-                D = blk;
-            } else {
-                D = h2->D_data + h2->D_ptr[i];
+                const int B_nrow = h2->B_nrow[i], B_ncol = h2->B_ncol[i];
+                if (lvl0 == lvl1) {
+                    mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
+                                y0 + off[node1], U[node1]->ncol, y0 + off[node0], U[node0]->ncol,
+                                y1_t + off[node0], U[node0]->ncol, y1_t + off[node1], U[node1]->ncol, nv);
+                } else if (lvl0 > lvl1) {
+                    // node1 is a leaf on a coarser level: uncompressed on node1's side
+                    const int s1 = mat_cluster[2 * node1];
+                    mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
+                                xp + s1, n, y0 + off[node0], U[node0]->ncol,
+                                y1_t + off[node0], U[node0]->ncol, yp_t + s1, n, nv);
+                } else {
+                    const int s0 = mat_cluster[2 * node0];
+                    mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
+                                y0 + off[node1], U[node1]->ncol, xp + s0, n,
+                                yp_t + s0, n, y1_t + off[node1], U[node1]->ncol, nv);
+                }
             }
-            mm_apply(h2->D_nrow[i], h2->D_ncol[i], D, h2->D_ncol[i],
-                     xp + s, n, yp_t + s, n, nv);
-        }
-        #pragma omp for schedule(dynamic, 8)
-        for (int i = 0; i < n_inadm; i++) {
-            const int s0 = mat_cluster[2 * inadm_pairs[2 * i]];
-            const int s1 = mat_cluster[2 * inadm_pairs[2 * i + 1]];
-            const int k = n_leaf + i;
-            const DTYPE *D;
-            if (jit) {
-                if (blk == NULL) continue;
-                mm_eval_D(h2, inadm_pairs[2 * i], inadm_pairs[2 * i + 1], blk);
-                D = blk;
-            } else {
-                D = h2->D_data + h2->D_ptr[k];
+
+            // 4. Near field: diagonal leaf blocks, then inadmissible leaf pairs
+            for (int i = leaf_bound[part]; i < leaf_bound[part + 1]; i++) {
+                const int s = mat_cluster[2 * leaf_nodes[i]];
+                const DTYPE *D;
+                if (jit) {
+                    if (blk == NULL) continue;
+                    mm_eval_D(h2, leaf_nodes[i], leaf_nodes[i], blk);
+                    if (skip_diag) {
+                        const size_t step = (size_t)h2->D_ncol[i] + 1;
+                        for (int k = 0; k < h2->D_nrow[i]; k++) blk[k * step] = 0;
+                    }
+                    D = blk;
+                } else {
+                    D = h2->D_data + h2->D_ptr[i];
+                }
+                mm_apply(h2->D_nrow[i], h2->D_ncol[i], D, h2->D_ncol[i],
+                         xp + s, n, yp_t + s, n, nv);
             }
-            mm_apply_bi(h2->D_nrow[k], h2->D_ncol[k], D, h2->D_ncol[k],
-                        xp + s1, n, xp + s0, n, yp_t + s0, n, yp_t + s1, n, nv);
+            for (int i = inadm_bound[part]; i < inadm_bound[part + 1]; i++) {
+                const int s0 = mat_cluster[2 * inadm_pairs[2 * i]];
+                const int s1 = mat_cluster[2 * inadm_pairs[2 * i + 1]];
+                const int k = n_leaf + i;
+                const DTYPE *D;
+                if (jit) {
+                    if (blk == NULL) continue;
+                    mm_eval_D(h2, inadm_pairs[2 * i], inadm_pairs[2 * i + 1], blk);
+                    D = blk;
+                } else {
+                    D = h2->D_data + h2->D_ptr[k];
+                }
+                mm_apply_bi(h2->D_nrow[k], h2->D_ncol[k], D, h2->D_ncol[k],
+                            xp + s1, n, xp + s0, n, yp_t + s0, n, yp_t + s1, n, nv);
+            }
         }
 
-        // 5. Reduce the per-thread buffers into thread 0's
+        // 5. Reduce the accumulators into the first, in order
         if (n_thread > 1) {
             #pragma omp for schedule(static) nowait
             for (size_t i = 0; i < y_len; i++) {
                 DTYPE s = yp[i];
-                for (int t = 1; t < n_thread; t++) s += yp[(size_t)t * y_len + i];
+                for (int t = 1; t < n_part; t++) s += yp[(size_t)t * y_len + i];
                 yp[i] = s;
             }
             #pragma omp for schedule(static)
             for (size_t i = 0; i < y1_len; i++) {
                 DTYPE s = y1[i];
-                for (int t = 1; t < n_thread; t++) s += y1[(size_t)t * y1_len + i];
+                for (int t = 1; t < n_part; t++) s += y1[(size_t)t * y1_len + i];
                 y1[i] = s;
             }
         }
@@ -459,5 +494,6 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         }
         free(blk);
     }
+    free(bound);
     return jit_failed ? -1 : 0;   // (out of memory: the caller falls back to H2P_matvec)
 }
