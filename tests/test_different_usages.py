@@ -28,8 +28,9 @@ TSNE = partial(openTSNE.TSNE, **tsne_params)
 class TestUsage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        rs = np.random.RandomState(0)
         cls.iris = datasets.load_iris()
-        cls.x = cls.iris.data + np.random.normal(0, 1e-3, cls.iris.data.shape)
+        cls.x = cls.iris.data + rs.normal(0, 1e-3, cls.iris.data.shape)
         cls.y = cls.iris.target
 
     def eval_embedding(self, embedding, y, method_name=None):

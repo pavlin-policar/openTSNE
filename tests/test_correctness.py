@@ -304,23 +304,25 @@ class TestTSNECorrectness(unittest.TestCase):
         np.testing.assert_equal(new_embedding_1, new_embedding_2)
 
     def test_bh_with_n_components_gt_3(self):
+        rs = np.random.RandomState(0)
         tsne = openTSNE.TSNE(
             n_components=4,
             negative_gradient_method="bh",
             neighbors="exact",
         )
-        x = np.random.rand(100, 100)
+        x = rs.rand(100, 100)
         with self.assertWarns(FutureWarning):
         # with self.assertRaises(RuntimeError):
             tsne.fit(x)
 
     def test_fft_with_n_components_gt_2(self):
+        rs = np.random.RandomState(0)
         tsne = openTSNE.TSNE(
             n_components=3,
             negative_gradient_method="fft",
             neighbors="exact",
         )
-        x = np.random.rand(100, 100)
+        x = rs.rand(100, 100)
         with self.assertRaises(RuntimeError):
             tsne.fit(x)
 
