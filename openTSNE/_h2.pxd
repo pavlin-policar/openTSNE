@@ -9,8 +9,15 @@ cdef extern from "H2Pack.h" nogil:
         const void *krnl_param, const double *x_in_0, const double *x_in_1,
         double *x_out_0, double *x_out_1) noexcept nogil
 
+    cdef struct H2P_int_vec:
+        int *data
+    ctypedef H2P_int_vec *H2P_int_vec_p
+
     cdef struct H2P_dense_mat:
-        pass
+        int nrow
+        int ncol
+        int ld
+        double *data
     ctypedef H2P_dense_mat *H2P_dense_mat_p
 
     cdef struct H2Pack:
@@ -18,6 +25,15 @@ cdef extern from "H2Pack.h" nogil:
         int n_leaf_node
         int max_level
         int n_UJ
+        int n_node
+        int root_idx
+        int max_child
+        int *children
+        int *n_child
+        int *coord_idx
+        double *enbox
+        H2P_dense_mat_p *U
+        H2P_int_vec_p *J
         int print_timers
         int print_dbginfo
         double *root_enbox

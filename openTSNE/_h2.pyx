@@ -29,11 +29,13 @@ import os
 import tempfile
 import threading
 import warnings
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
+from libc.float cimport DBL_EPSILON
 from libc.stdlib cimport malloc, free
 from libc.math cimport log, log1p, exp, log2, ceil, pow, fabs, sqrt, isfinite
 from libc.stdio cimport FILE, fopen, fclose, fscanf
@@ -466,10 +468,16 @@ cdef class _Kernel:
     cdef PPEntry _pp_cache[PP_CACHE_SLOTS]
 
     def __cinit__(self, int n_dim, double dof, double tolerance):
+        if n_dim not in (2, 3):
+            raise ValueError("H2 requires a 2-D or 3-D embedding.")
+        if not isfinite(dof) or dof <= 0:
+            raise ValueError("H2 requires finite, positive degrees of freedom.")
+        if not 0 < tolerance < 1:
+            raise ValueError("H2 tolerance must be between 0 and 1.")
         self.n_dim = n_dim
         self.tolerance = tolerance
         self.kp.pt_dim = n_dim
-        self.set_dof(dof, dof)
+        self.set_dof(dof, PROXY_DOF)
 
     def __dealloc__(self):
         cdef int i
@@ -705,6 +713,23 @@ cdef int _evaluate(_Kernel kernel, const double *Y, const double *points, int n,
     return 0
 
 
+@contextmanager
+def _h2_threads(int requested):
+    # H2Pack divides work by the size of the team it requests. A missing
+    # thread would silently leave its share undone.
+    with _native_lock:
+        previous = openmp.omp_get_max_threads()
+        dynamic = openmp.omp_get_dynamic()
+        try:
+            openmp.omp_set_dynamic(0)
+            threads = granted_threads(requested)
+            openmp.omp_set_num_threads(threads)
+            yield threads
+        finally:
+            openmp.omp_set_num_threads(previous)
+            openmp.omp_set_dynamic(dynamic)
+
+
 cdef class H2Repulsion:
     """The repulsion of t-SNE, and the repulsive term of the gradient of the degrees of
     freedom, from an H2 matrix, at any degrees of freedom. Evaluations take turns on the
@@ -714,18 +739,11 @@ cdef class H2Repulsion:
     cdef _Kernel _kernel
 
     def __cinit__(self, int n_dim, double dof=1, double tolerance=1e-3):
-        if n_dim not in (2, 3):
-            raise ValueError("H2 requires a 2-D or 3-D embedding.")
-        if not isfinite(dof) or dof <= 0:
-            raise ValueError("H2 requires finite, positive degrees of freedom.")
-        if not 0 < tolerance < 1:
-            raise ValueError("H2 tolerance must be between 0 and 1.")
         self.n_dim = n_dim
         self.tolerance = tolerance
         self.dof = dof
         self.proxy_dof = PROXY_DOF
         self._kernel = _Kernel(n_dim, dof, tolerance)
-        self._kernel.set_dof(dof, PROXY_DOF)
 
     def _set_dof(self, double dof, proxy_dof=None):
         """Evaluate at dof from now on. The proxy points stay those of PROXY_DOF, unless
@@ -742,7 +760,7 @@ cdef class H2Repulsion:
 
     cdef tuple _run(self, const double[:, ::1] embedding, int n_jobs, bint dof_grad, dof):
         """The evaluation at dof, or at the current degrees of freedom where dof is None."""
-        cdef int d = self.n_dim, previous, dynamic, threads, status, used_h2 = 0
+        cdef int d = self.n_dim, threads, status, used_h2 = 0
         cdef double a
         if dof is not None and (not isfinite(dof) or dof <= 0):
             raise ValueError("H2 requires finite, positive degrees of freedom.")
@@ -767,29 +785,17 @@ cdef class H2Repulsion:
         cdef bint accurate
         cdef int i, k
         cdef _Kernel kernel = self._kernel
-        with _native_lock:
+        with _h2_threads(n_jobs) as threads:
             if dof is not None and dof != self.dof:
                 self.dof = dof
                 kernel.set_dof(dof, self.proxy_dof)
             a = self.dof
-            previous = openmp.omp_get_max_threads()
-            dynamic = openmp.omp_get_dynamic()
-            try:
-                # H2Pack splits its work by the number of threads it asks for and leaves
-                # undone the share of a thread it does not get. So ask only for threads
-                # that a thread limit grants, and keep the runtime from granting fewer
-                openmp.omp_set_dynamic(0)
-                threads = granted_threads(n_jobs)
-                openmp.omp_set_num_threads(threads)
-                if n >= MIN_H2_POINTS:
-                    kernel._prepare_proxies()
-                with nogil:
-                    status = _evaluate(kernel, &y[0, 0], &embedding[0, 0], n, threads, &s[0], &g[0, 0],
-                                       &kr2[0], &m[0] if dof_grad else NULL, &ones[0], sums, &sum_m,
-                                       &used_h2)
-            finally:
-                openmp.omp_set_num_threads(previous)
-                openmp.omp_set_dynamic(dynamic)
+            if n >= MIN_H2_POINTS:
+                kernel._prepare_proxies()
+            with nogil:
+                status = _evaluate(kernel, &y[0, 0], &embedding[0, 0], n, threads, &s[0], &g[0, 0],
+                                   &kr2[0], &m[0] if dof_grad else NULL, &ones[0], sums, &sum_m,
+                                   &used_h2)
         if status != 0:
             raise RuntimeError(_FAILURES[status])
         z = sums[0] + sums[1] / a
@@ -825,6 +831,198 @@ cdef class H2Repulsion:
         """Return the repulsive term of the gradient of the degrees of freedom,
         (1/Z) sum_ij M_ij."""
         return self._run(embedding, n_jobs, True, dof)[4]
+
+
+cdef class H2Reference:
+    """The fixed source side of a rectangular H2 product, for one partial optimization."""
+    cdef H2Pack_p tree
+    cdef _Kernel kernel
+    cdef const double[:, ::1] points
+    cdef double[::1] center
+    cdef Py_ssize_t[::1] offsets
+    cdef double[:, ::1] weights
+
+    def __cinit__(self, const double[:, ::1] reference not None, double dof,
+                  double tolerance=1e-3, int num_threads=1):
+        cdef int d = reference.shape[1], node, status
+        cdef Py_ssize_t n = reference.shape[0], size = 0
+        cdef const double[:, ::1] y
+        self.kernel = _Kernel(d, dof, tolerance)
+        if n == 0 or num_threads < 1:
+            raise ValueError("Invalid H2 reference shape or thread count.")
+        if n > 2147483647 // d:
+            raise OverflowError("Reference exceeds H2Pack's integer index range.")
+        if not np.isfinite(reference).all():
+            raise ValueError("H2 requires finite reference coordinates.")
+        self.points = reference
+        if n < MIN_H2_POINTS:
+            return
+        self.center = np.asarray(reference).mean(axis=0)
+        y = np.ascontiguousarray((np.asarray(reference) - self.center).T)
+        with _h2_threads(num_threads):
+            self.kernel._prepare_proxies()
+            with nogil:
+                status = self.kernel._build(&y[0, 0], n, &self.tree)
+        if status != 0:
+            raise RuntimeError(_FAILURES[status])
+        if self.tree == NULL:
+            return
+        # Keep the original coordinates in tree order: subtracting two centered
+        # points can lose a small separation in an otherwise wide layout.
+        self.points = np.asarray(reference)[np.asarray(<int[:n]>self.tree.coord_idx)]
+        self.offsets = np.empty(self.tree.n_node, dtype=np.intp)
+        for node in range(self.tree.n_node):
+            self.offsets[node] = size
+            size += self.tree.U[node].ncol
+        self.weights = np.zeros((size, d + 2))
+        with nogil:
+            for node in range(self.tree.n_node):
+                self._project(node)
+
+    def __dealloc__(self):
+        if self.tree != NULL:
+            H2P_destroy(&self.tree)
+
+    cdef void _project(self, int node) noexcept nogil:
+        """Apply the nested U^T to [1, y, |y|²], relative to each node's first point."""
+        cdef H2Pack_p t = self.tree
+        cdef H2P_dense_mat_p u = t.U[node]
+        cdef int d = t.pt_dim, start = t.pt_cluster[2 * node]
+        cdef int c, child, i, j, k, row = 0, count
+        cdef double a[5]
+        cdef double shift, scale
+        cdef const double *src
+        cdef double *dst
+        if u.ncol == 0:
+            self.offsets[node] = -1
+            return
+        # Nodes are numbered in postorder. Internal rows concatenate the
+        # projected rows of the children in H2Pack's child order.
+        for c in range(max(1, t.n_child[node])):
+            if t.n_child[node]:
+                child = t.children[node * t.max_child + c]
+                if self.offsets[child] < 0:
+                    self.offsets[node] = -1
+                    return
+                count = t.U[child].ncol
+            else:
+                count = u.nrow
+            for i in range(count):
+                if t.n_child[node]:
+                    src = &self.weights[self.offsets[child] + i, 0]
+                    a[0] = src[0]
+                    a[d + 1] = src[d + 1]
+                    for k in range(d):
+                        shift = self.points[t.pt_cluster[2 * child], k] - self.points[start, k]
+                        a[k + 1] = src[k + 1] + shift * a[0]
+                        a[d + 1] += shift * (src[k + 1] + a[k + 1])
+                else:
+                    a[0] = 1
+                    a[d + 1] = 0
+                    for k in range(d):
+                        shift = self.points[start + i, k] - self.points[start, k]
+                        a[k + 1] = shift
+                        a[d + 1] += shift * shift
+                for j in range(u.ncol):
+                    scale = u.data[<size_t> row * u.ld + j]
+                    dst = &self.weights[self.offsets[node] + j, 0]
+                    for k in range(d + 2):
+                        dst[k] += scale * a[k]
+                row += 1
+
+    cdef double _far(self, int node, const double *x, double *g) noexcept nogil:
+        """Use the projected moments to sum K(x,y)(x-y) and K(x,y)(1+|x-y|²/dof)."""
+        cdef H2Pack_p t = self.tree
+        cdef KernelParams *p = &self.kernel.kp
+        cdef int d = p.pt_dim, start = t.pt_cluster[2 * node], i, j, k
+        cdef double delta[3]
+        cdef double r2, dx, w, z = 0, norm = 0, cross
+        cdef const double *a
+        for k in range(d):
+            delta[k] = x[k] - self.points[start, k]
+            norm += delta[k] * delta[k]
+        for j in range(t.U[node].ncol):
+            i = t.J[node].data[j]
+            r2 = 0
+            for k in range(d):
+                dx = x[k] - self.points[i, k]
+                r2 += dx * dx
+            w = _kval(p, r2)
+            a = &self.weights[self.offsets[node] + j, 0]
+            cross = 0
+            for k in range(d):
+                g[k] += w * (delta[k] * a[0] - a[k + 1])
+                cross += delta[k] * a[k + 1]
+            z += w * (a[0] + (norm * a[0] - 2 * cross + a[d + 1]) * p.quad[0])
+        return z
+
+    cdef double _direct(self, int start, int end, const double *x, double *g) noexcept nogil:
+        cdef KernelParams *p = &self.kernel.kp
+        cdef int i, k, d = p.pt_dim
+        cdef double delta[3]
+        cdef double r2, w, z = 0
+        for i in range(start, end):
+            r2 = 0
+            for k in range(d):
+                delta[k] = x[k] - self.points[i, k]
+                r2 += delta[k] * delta[k]
+            w = _kval(p, r2)
+            for k in range(d):
+                g[k] += w * delta[k]
+            z += w * (1 + r2 * p.quad[0])
+        return z
+
+    cdef double _visit(self, int node, const double *x, double *g) noexcept nogil:
+        cdef H2Pack_p t = self.tree
+        cdef int d = self.kernel.n_dim, start, end, j, k
+        cdef double dx, z = 0
+        cdef const double *box
+        if t == NULL:
+            return self._direct(0, self.points.shape[0], x, g)
+        start = t.pt_cluster[2 * node]
+        end = t.pt_cluster[2 * node + 1] + 1
+        box = t.enbox + <size_t> node * 2 * d
+        if node == t.root_idx:
+            # Outside the reference box the coarsest bases can extrapolate
+            # beyond their proxy points and bias the entire row mass.
+            for k in range(d):
+                dx = x[k] - self.center[k] - box[k]
+                if dx < 0 or dx > box[d + k]:
+                    return self._direct(start, end, x, g)
+        elif self.offsets[node] >= 0 and t.U[node].ncol < end - start:
+            # H2Pack's proxy surface starts one box width outside the box.
+            for k in range(d):
+                dx = x[k] - self.center[k] - box[k]
+                if dx < -box[d + k] or dx > 2 * box[d + k]:
+                    return self._far(node, x, g)
+        if not t.n_child[node]:
+            return self._direct(start, end, x, g)
+        for j in range(t.n_child[node]):
+            z += self._visit(t.children[node * t.max_child + j], x, g)
+        return z
+
+    def subtract(self, const double[:, ::1] embedding not None, double[:, ::1] gradient not None,
+                 int num_threads=1):
+        """Normalize each query independently. Return the sum of row masses for KL."""
+        cdef int d = self.kernel.n_dim, k, root = self.tree.root_idx if self.tree != NULL else 0
+        cdef Py_ssize_t i, n = embedding.shape[0]
+        if (embedding.shape[1] != d or gradient.shape[0] != n or gradient.shape[1] != d
+                or num_threads < 1):
+            raise ValueError("Invalid H2 query shape or thread count.")
+        if not np.isfinite(embedding).all():
+            raise ValueError("H2 requires finite coordinates.")
+        cdef double[::1] mass = np.empty(n)
+        cdef double[:, ::1] force = np.zeros((n, d))
+        for i in prange(n, nogil=True, schedule='static', num_threads=num_threads):
+            mass[i] = self._visit(root, &embedding[i, 0], &force[i, 0])
+        cdef double total = 0
+        for i in range(n):
+            if not isfinite(mass[i]) or mass[i] <= 0:
+                raise RuntimeError("H2 requires positive, finite query normalizations.")
+            total += mass[i]
+            for k in range(d):
+                gradient[i, k] -= force[i, k] / (mass[i] + DBL_EPSILON)
+        return total
 
 
 @lru_cache(maxsize=8)

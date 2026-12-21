@@ -71,14 +71,15 @@ class TestSelection(unittest.TestCase):
                 y.optimize(2)
         self.assertTrue(np.isfinite(y.optimize(2, negative_gradient_method="auto")).all())
 
-    def test_unsupported_modes_leave_inputs_unchanged(self):
-        y = embedding()
-        coords = np.array(y)
-        p = y.affinities.P.data.copy()
-        with self.assertRaisesRegex(ValueError, "transform"):
-            y.transform(np.zeros((1, 2)))
-        np.testing.assert_array_equal(y, coords)
-        np.testing.assert_array_equal(y.affinities.P.data, p)
+    @unittest.skipIf(has_h2, "requires a build without H2")
+    def test_transform_without_h2_does_not_recenter_reference(self):
+        x = np.random.default_rng(42).normal(size=(120, 4))
+        y = TSNE(neighbors="exact", negative_gradient_method="h2").prepare_initial(x)
+        y += 1
+        before = np.array(y)
+        with self.assertRaisesRegex(RuntimeError, "lacks H2"):
+            y.transform(x[:1], n_iter=1)
+        np.testing.assert_array_equal(y, before)
 
 
 @unittest.skipUnless(has_h2, "openTSNE built without H2")
@@ -175,7 +176,76 @@ class TestH2(unittest.TestCase):
         y = embedding()
         with self.assertRaisesRegex(ValueError, "reference"):
             kl_divergence_h2(np.asarray(y), y.affinities.P, 1, {"tolerance": 1e-3},
-                             reference_embedding=y)
+                             reference_embedding=y, compute_dof_grad=True)
+
+    def test_partial_gradient_and_normalization(self):
+        rng = np.random.default_rng(42)
+        for n in (120, 3100):
+            for d, dof in [(2, 1), (2, 0.6), (3, 1.5)]:
+                with self.subTest(n=n, d=d, dof=dof):
+                    ref = rng.normal(size=(n, d)) * 3
+                    query = rng.normal(size=(17, d)) * 3
+                    # Matching row numbers and coincident coordinates are not self pairs.
+                    query[0] = ref[0]
+                    ref[1] = ref[0]
+                    query[-1] *= 10
+                    p = rng.random((len(query), n))
+                    p /= p.sum(axis=1, keepdims=True)
+                    diff = query[:, None] - ref[None, :]
+                    base = 1 + (diff**2).sum(axis=2) / dof
+                    q = base ** -dof
+                    force = np.einsum('ij,ijk->ik', q / base, diff) / q.sum(axis=1)[:, None]
+                    positive = np.einsum('ij,ijk->ik', p / base, diff)
+                    result = kl_divergence_h2(
+                        query, csr_matrix(p), dof, {"tolerance": 1e-3},
+                        reference_embedding=ref, should_eval_error=True, n_jobs=2,
+                    )
+                    # Like BH and FFT, use row sums for the gradient and the total for KL.
+                    expected_kl = np.sum(p * np.log(p * q.sum() / q))
+                    limit = 1e-11 if n < 2000 else 0.005
+                    self.assertLess(abs(result.error - expected_kl) / len(query), limit)
+                    self.assertLess(np.linalg.norm(positive - result.gradient - force)
+                                    / np.linalg.norm(force), limit)
+                    # A distant query has little weight in the total but still
+                    # needs the right normalization when transformed on its own.
+                    tree = _h2.H2Reference(ref, dof)
+                    masses = [tree.subtract(row[None], np.zeros((1, d))) for row in query]
+                    np.testing.assert_allclose(masses, q.sum(axis=1), rtol=limit)
+
+    def test_partial_tolerance_controls_compression(self):
+        rng = np.random.default_rng(42)
+        ref = rng.normal(size=(3100, 2)) * 3
+        query = rng.normal(size=(17, 2)) * 3
+        diff = query[:, None] - ref[None, :]
+        q = 1 / (1 + (diff**2).sum(axis=2))
+        expected = np.einsum('ij,ijk->ik', q**2, diff) / q.sum(axis=1)[:, None]
+        errors = []
+        for tolerance in (1e-2, 1e-4):
+            result = kl_divergence_h2(
+                query, csr_matrix(q.shape), 1, {"tolerance": tolerance},
+                reference_embedding=ref,
+            )
+            errors.append(np.linalg.norm(result.gradient + expected))
+        self.assertLess(errors[1], errors[0])
+
+    def test_transform_independent_of_batch(self):
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(2110, 6))
+        for n, d in [(100, 3), (2100, 2)]:
+            with self.subTest(n=n, d=d):
+                y = TSNE(n_components=d, negative_gradient_method="h2", dof=0.8,
+                         neighbors="exact", random_state=42).prepare_initial(x[:n])
+                y[:] = rng.normal(size=y.shape)
+                points = x[-4:]
+                params = dict(n_iter=5, early_exaggeration_iter=2, perplexity=5)
+                batch = y.transform(points, **params)
+                single = np.vstack([y.transform(row[None], **params) for row in points])
+                reversed_batch = y.transform(points[::-1], **params)
+                self.assertEqual(batch.dof_, y.dof_)
+                self.assertTrue(np.isfinite(batch.kl_divergence_))
+                np.testing.assert_allclose(batch, single, rtol=1e-10, atol=1e-12)
+                np.testing.assert_allclose(batch, reversed_batch[::-1], rtol=1e-10, atol=1e-12)
+                self.assertFalse(np.allclose(batch, y.prepare_partial(points, perplexity=5)))
 
     def test_dof_gradient_term(self):
         # Direct below 2,000 points, from the blocks of the H2 product from there on
@@ -353,6 +423,9 @@ if np.linalg.norm(force - expected) > 0.02 * np.linalg.norm(expected):
                      early_exaggeration_iter=20, n_iter=40, random_state=42, **params).fit(x)
             self.assertTrue(np.isfinite(y).all())
             learned[method] = y.dof_
+            added = y.transform(x[:3], n_iter=2)
+            self.assertEqual(added.dof_, learned[method])
+            self.assertTrue(np.isfinite(added).all())
         self.assertGreater(abs(learned["h2"] - 1), 0.1)
         self.assertLess(abs(learned["h2"] / learned["bh"] - 1), 0.02)
 
@@ -364,6 +437,11 @@ if np.linalg.norm(force - expected) > 0.02 * np.linalg.norm(expected):
         self.assertTrue(np.isfinite(y.kl_divergence_))
         self.assertTrue(np.isfinite(y).all())
         partial = y.prepare_partial(x[:5])
-        with self.assertRaisesRegex(ValueError, "partial"):
-            partial.optimize(1)
+        before = np.array(y)
+        result = partial.optimize(3, dof=0.7)
+        self.assertTrue(np.isfinite(result).all())
+        self.assertEqual(result.dof_, 0.7)
+        np.testing.assert_array_equal(y, before)
+        with self.assertRaisesRegex(ValueError, "auto"):
+            partial.optimize(1, dof="auto")
         self.assertTrue(np.isfinite(partial.optimize(1, negative_gradient_method="bh")).all())

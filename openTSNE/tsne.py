@@ -226,8 +226,6 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     elif negative_gradient_method in {"fft", "FFT", "interpolation"}:
         negative_gradient_method = kl_divergence_fft
     elif negative_gradient_method in _H2_METHODS:
-        if isinstance(embedding, PartialTSNEEmbedding):
-            raise ValueError("H2 does not support partial embeddings. Use `bh` or `fft`.")
         # Check the dimension and tolerance, and that this build has H2, before the
         # optimization starts and exaggerates P: getting the evaluator does all three
         _import_h2()._shared_repulsion(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
@@ -403,8 +401,9 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         using one of the following aliases: ``bh``, ``BH`` or ``barnes-hut``.
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
-        ``FFT`` or ``ìnterpolation``. Alternatively, you can use ``auto`` to
-        approximately select the faster method.
+        ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
+        ``h2`` or ``H2`` uses a hierarchy built on the reference embedding
+        in 2-D or 3-D.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
@@ -566,9 +565,9 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             can be set using one of the following aliases: ``bh``, ``BH`` or
             ``barnes-hut``. For larger data sets, the FFT accelerated
             interpolation method is more appropriate and can be set using one of
-            the following aliases: ``fft``, ``FFT`` or ``ìnterpolation``.
-            Alternatively, you can use ``auto`` to approximately select the
-            faster method.
+            the following aliases: ``fft``, ``FFT`` or ``interpolation``.
+            ``auto`` chooses between these methods. ``h2`` or ``H2`` uses
+            a hierarchy built on the reference embedding in 2-D or 3-D.
 
         theta: float
             This is the trade-off parameter between speed and accuracy of the
@@ -775,7 +774,7 @@ class TSNEEmbedding(_EmbeddingArray):
         appropriate and can be set using one of the following aliases: ``fft``,
         ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
         ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for full 2-D or 3-D embeddings.
+        for 2-D or 3-D embeddings, including ``transform``.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
@@ -1001,7 +1000,7 @@ class TSNEEmbedding(_EmbeddingArray):
 
         negative_gradient_method: str
             ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-            for full 2-D or 3-D embeddings. ``auto`` never selects H2. It
+            for 2-D or 3-D embeddings. ``auto`` never selects H2. It
             chooses between Barnes-Hut (``bh``, ``BH``,
             ``barnes-hut``) for smaller data sets and interpolation (``fft``,
             ``FFT``, ``interpolation``) for larger ones.
@@ -1235,12 +1234,6 @@ class TSNEEmbedding(_EmbeddingArray):
 
         """
 
-        if self.gradient_descent_params.get("negative_gradient_method") in _H2_METHODS:
-            raise ValueError(
-                "H2 does not support transform. Use `prepare_partial` and "
-                "optimize with `bh` or `fft`."
-            )
-
         # Since the standard usage of t-SNE uses perplexities, check if the
         # currently used affinity class supports either the `perplexity` or
         # `perplexities` parameters.
@@ -1255,6 +1248,11 @@ class TSNEEmbedding(_EmbeddingArray):
                 f"{self.affinities.__class__.__name__} affinities. Please use "
                 f"`prepare_partial` and `optimize` to add points to the embedding."
             )
+
+        # A saved embedding may be loaded by a build without H2. Check before
+        # centering changes its coordinates in place.
+        if self.gradient_descent_params.get("negative_gradient_method") in _H2_METHODS:
+            _import_h2()
 
         # Center the current embedding
         self -= (np.max(self, axis=0) + np.min(self, axis=0)) / 2
@@ -1728,10 +1726,9 @@ class TSNE(BaseEstimator):
         approximately select the faster method.
 
         ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for full 2-D or 3-D embeddings. It requires a build with OpenMP and
-        either Accelerate or OpenBLAS. ``auto`` never selects H2. To add
-        points, use ``prepare_partial`` and optimize with ``bh`` or ``fft``
-        instead of calling ``transform``.
+        for 2-D or 3-D embeddings. It requires a build with OpenMP and
+        either Accelerate or OpenBLAS. ``auto`` never selects H2. During
+        ``transform``, the hierarchy is built only on the fitted points.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -2269,7 +2266,7 @@ def kl_divergence_fft(
 
 def _import_h2():
     try:
-        from openTSNE import _h2
+        import openTSNE._h2 as _h2
     except ModuleNotFoundError as e:
         if e.name != "openTSNE._h2":
             raise
@@ -2291,23 +2288,33 @@ def kl_divergence_h2(
     compute_dof_grad=False,
     **_,
 ):
-    if reference_embedding is not None:
-        raise ValueError(
-            "H2 does not support optimizing new points against a reference "
-            "embedding. Use `bh` or `fft`."
-        )
-
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
 
-    # Compute negative gradient
-    sum_Q, alpha_grad_neg = _import_h2().estimate_negative_gradient_h2(
-        embedding,
-        gradient,
-        dof=dof,
-        **h2_params,
-        num_threads=n_jobs,
-        compute_dof_grad=compute_dof_grad,
-    )
+    if reference_embedding is None:
+        reference_embedding = embedding
+        sum_Q, alpha_grad_neg = _import_h2().estimate_negative_gradient_h2(
+            embedding,
+            gradient,
+            dof=dof,
+            **h2_params,
+            num_threads=n_jobs,
+            compute_dof_grad=compute_dof_grad,
+        )
+    else:
+        if compute_dof_grad:
+            raise ValueError(
+                "The dof gradient is only defined when optimizing an embedding "
+                "with respect to itself, not against a reference embedding."
+            )
+        if P.shape != (len(embedding), len(reference_embedding)):
+            raise ValueError("Expected one affinity per query and reference point pair.")
+        reference = h2_params.get("reference")
+        if reference is None:
+            reference = _import_h2().H2Reference(
+                reference_embedding, dof, num_threads=n_jobs, **h2_params
+            )
+        sum_Q = reference.subtract(embedding, gradient, n_jobs)
+        alpha_grad_neg = 0.0
 
     # Compute positive gradient
     sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
@@ -2315,7 +2322,7 @@ def kl_divergence_h2(
         P.indptr,
         P.data,
         embedding,
-        embedding,
+        reference_embedding,
         gradient,
         dof,
         num_threads=n_jobs,
@@ -2615,6 +2622,12 @@ class gradient_descent:
             "max_num_intervals": max_num_intervals,
         }
         h2_params = {"tolerance": h2_tol}
+        if reference_embedding is not None and objective_function is kl_divergence_h2:
+            # Keep the tree for this optimization only: the reference may move
+            # or the degrees of freedom may change between calls.
+            h2_params["reference"] = _import_h2().H2Reference(
+                reference_embedding, dof, tolerance=h2_tol, num_threads=n_jobs
+            )
 
         # Lie about the P values for bigger attraction forces
         if exaggeration != 1:

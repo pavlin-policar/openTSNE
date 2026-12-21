@@ -166,6 +166,8 @@ H2-matrix t-SNE
 
 The third approximation, used with ``negative_gradient_method="h2"``, treats the repulsive forces as products of the matrix of all pairwise kernel values with a few vectors [4]_. As in Barnes-Hut, the embedding is partitioned into a tree of boxes. The interactions between well-separated boxes are compressed into low-rank blocks with nested bases, each box's basis built from those of its children, which makes the matrix an :math:`\mathcal{H}^2` matrix and lets the products run in :math:`\mathcal{O}(N)` time. The ``h2_tol`` parameter sets the relative accuracy to which the blocks are compressed: lower values give more accurate forces at the cost of longer runtime.
 
+When adding points with ``transform`` or ``prepare_partial``, H2 builds the tree from the reference embedding alone. Each new point interacts only with the reference points, with its own normalization. The tree and its compressed sums are reused across iterations of each optimization. H2 sums the interactions directly for fewer than 2,000 reference points or for a query outside the tree's bounding box.
+
 Optimization
 ------------
 
