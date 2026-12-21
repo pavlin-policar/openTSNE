@@ -109,8 +109,9 @@ class TestTSNEParameterFlow(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.x = np.random.randn(100, 4)
-        cls.x_test = np.random.randn(25, 4)
+        rs = np.random.RandomState(0)
+        cls.x = rs.randn(100, 4)
+        cls.x_test = rs.randn(25, 4)
 
     @check_params({**grad_descent_params, **{
         "early_exaggeration_iter": [50, 100],
@@ -291,10 +292,11 @@ class TestTSNEParameterFlow(unittest.TestCase):
 class TestTSNEInplaceOptimization(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        rs = np.random.RandomState(0)
         cls.tsne = TSNE()
         cls.x = datasets.load_iris()["data"]
         cls.x_test = cls.x[::3]
-        cls.x_test += np.random.normal(0, 1, size=cls.x_test.shape)
+        cls.x_test += rs.normal(0, 1, size=cls.x_test.shape)
 
     def test_embedding_inplace_optimization(self):
         embedding1 = self.tsne.prepare_initial(self.x)
@@ -376,9 +378,10 @@ class TestTSNEInplaceOptimization(unittest.TestCase):
 class TestTSNECallbackParams(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        rs = np.random.RandomState(0)
         cls.tsne = TSNE()
-        cls.x = np.random.randn(100, 4)
-        cls.x_test = np.random.randn(25, 4)
+        cls.x = rs.randn(100, 4)
+        cls.x_test = rs.randn(25, 4)
 
     def test_can_pass_callbacks_to_tsne_object(self):
         callback = MagicMock()
@@ -444,8 +447,9 @@ class TestTSNECallbackParams(unittest.TestCase):
 class TestAlternativeFitUsageWithAffinityAndInitialization(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.x = np.random.normal(100, 50, (25, 4))
-        cls.init = np.random.normal(0, 1e-4, (25, 2))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(100, 50, (25, 4))
+        cls.init = rs.normal(0, 1e-4, (25, 2))
 
     def test_fails_if_no_parameters_specified(self):
         tsne = TSNE()
@@ -474,7 +478,8 @@ class TestAlternativeFitUsageWithAffinityAndInitialization(unittest.TestCase):
         TSNE(early_exaggeration_iter=0, n_iter=0).fit(self.x, initialization="pca")
 
     def test_parameter_init_takes_precendence_over_constructor_init(self):
-        constructor_init = np.random.normal(1, 1e-4, self.init.shape)
+        rs = np.random.RandomState(0)
+        constructor_init = rs.normal(1, 1e-4, self.init.shape)
         embedding = TSNE(
             early_exaggeration_iter=0, n_iter=0, initialization=constructor_init
         ).fit(self.x, initialization=self.init)
@@ -498,7 +503,8 @@ class TSNEInitialization(unittest.TestCase):
     def setUpClass(cls):
         # It would be nice if the initial data were not nicely behaved to test
         # for low variance
-        cls.x = np.random.normal(100, 50, (25, 4))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(100, 50, (25, 4))
         cls.iris = datasets.load_iris()["data"]
 
     def test_low_variance(self):
@@ -600,8 +606,9 @@ class TestRandomState(unittest.TestCase):
     def setUpClass(cls):
         # It would be nice if the initial data were not nicely behaved to test
         # for low variance
-        cls.x = np.random.normal(10000, 50, (25, 4))
-        cls.x_test = np.random.normal(100, 50, (25, 4))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(10000, 50, (25, 4))
+        cls.x_test = rs.normal(100, 50, (25, 4))
 
     def test_same_results_on_fixed_random_state_random_init(self):
         """Results should be exactly the same if we provide a random state."""
@@ -1023,8 +1030,9 @@ class TestAffinityIntegration(unittest.TestCase):
     def setUpClass(cls):
         # It would be nice if the initial data were not nicely behaved to test
         # for low variance
-        cls.x = np.random.normal(100, 50, (25, 4))
-        cls.x_test = np.random.normal(100, 50, (25, 4))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(100, 50, (25, 4))
+        cls.x_test = rs.normal(100, 50, (25, 4))
 
     def test_transform_with_standard_affinity(self):
         init = openTSNE.initialization.random(self.x)
@@ -1058,22 +1066,25 @@ class TestAffinityIntegration(unittest.TestCase):
 
 class TestTSNEEmebedding(unittest.TestCase):
     def test_pickling(self):
+        rs = np.random.RandomState(0)
         tsne = TSNE(random_state=4)
-        embedding = tsne.fit(np.random.randn(100, 4))
+        embedding = tsne.fit(rs.randn(100, 4))
         loaded_obj = pickle.loads(pickle.dumps(embedding))
         self.assertIsInstance(loaded_obj, openTSNE.TSNEEmbedding)
         self.assertIsInstance(loaded_obj.affinities, openTSNE.affinity.Affinities)
         self.assertEqual(4, loaded_obj.random_state)
 
     def test_pickling_with_transform(self):
+        rs = np.random.RandomState(0)
         tsne = TSNE(random_state=4)
-        embedding: openTSNE.TSNEEmbedding = tsne.fit(np.random.randn(100, 4))
+        embedding: openTSNE.TSNEEmbedding = tsne.fit(rs.randn(100, 4))
         loaded_obj: openTSNE.TSNEEmbedding = pickle.loads(pickle.dumps(embedding))
-        loaded_obj.transform(np.random.randn(100, 4))
+        loaded_obj.transform(rs.randn(100, 4))
 
     @unittest.skipIf(not is_package_installed("hnswlib"), "`hnswlib` is not installed")
     def test_pickling_with_transform_hnsw(self):
-        x, x_new = np.random.randn(100, 4), np.random.randn(20, 4)
+        rs = np.random.RandomState(0)
+        x, x_new = rs.randn(100, 4), rs.randn(20, 4)
         tsne = TSNE(neighbors="hnsw", random_state=4)
         embedding: openTSNE.TSNEEmbedding = tsne.fit(x)
         loaded_obj: openTSNE.TSNEEmbedding = pickle.loads(pickle.dumps(embedding))
@@ -1086,8 +1097,9 @@ class TestTSNEEmebedding(unittest.TestCase):
         )
 
     def test_pickling_preserves_optimization_iters(self):
+        rs = np.random.RandomState(0)
         tsne = TSNE(early_exaggeration_iter=3, n_iter=7, random_state=4)
-        embedding = tsne.fit(np.random.randn(100, 4))
+        embedding = tsne.fit(rs.randn(100, 4))
         self.assertEqual(embedding.optimization_iters_, 10)
 
         loaded = pickle.loads(pickle.dumps(embedding))
@@ -1096,8 +1108,9 @@ class TestTSNEEmebedding(unittest.TestCase):
     def test_unpickling_legacy_layout_keeps_fixed_dof(self):
         # Pickles from before the versioned layout stored the array state
         # followed by eight attributes, and no `dof_`.
+        rs = np.random.RandomState(0)
         tsne = TSNE(dof=5, n_iter=10, early_exaggeration_iter=0, random_state=4)
-        embedding = tsne.fit(np.random.randn(100, 4))
+        embedding = tsne.fit(rs.randn(100, 4))
         array_state = np.ndarray.__reduce__(embedding.view(np.ndarray))[2]
         legacy_state = array_state + (
             embedding.optimizer,
@@ -1114,7 +1127,7 @@ class TestTSNEEmebedding(unittest.TestCase):
 
         np.testing.assert_array_equal(restored, embedding)
         self.assertEqual(restored.dof_, 5)
-        partial = restored.prepare_partial(np.random.randn(5, 4))
+        partial = restored.prepare_partial(rs.randn(5, 4))
         self.assertEqual(partial.gradient_descent_params["dof"], 5)
 
 
@@ -1297,7 +1310,8 @@ class TestEmbeddingCopy(unittest.TestCase):
 
 class TestPrecomputedDistanceMatrices(unittest.TestCase):
     def test_precomputed_dist_matrix_via_affinities_uses_spectral_init(self):
-        x = np.random.normal(0, 1, (200, 5))
+        rs = np.random.RandomState(0)
+        x = rs.normal(0, 1, (200, 5))
         d = squareform(pdist(x))
 
         aff = affinity.PerplexityBasedNN(d, metric="precomputed")
@@ -1312,7 +1326,8 @@ class TestPrecomputedDistanceMatrices(unittest.TestCase):
         np.testing.assert_allclose(embedding, desired_init, rtol=1e-5, atol=1e-10)
 
     def test_precomputed_dist_matrix_via_tsne_interface_uses_spectral_init(self):
-        x = np.random.normal(0, 1, (200, 5))
+        rs = np.random.RandomState(0)
+        x = rs.normal(0, 1, (200, 5))
         d = squareform(pdist(x))
 
         aff = affinity.PerplexityBasedNN(d, metric="precomputed")
@@ -1347,7 +1362,8 @@ class TestPrecomputedDistanceMatrices(unittest.TestCase):
 
 class TestMisc(unittest.TestCase):
     def test_very_large_affinity_matrices(self):
-        x = np.random.normal(0, 1, (50, 10))
+        rs = np.random.RandomState(0)
+        x = rs.normal(0, 1, (50, 10))
         aff = PerplexityBasedNN(x, perplexity=30)
 
         # Super large affinity matrices have so many indices, it needs to be
@@ -1364,8 +1380,9 @@ class TestMisc(unittest.TestCase):
         TSNE().fit(x, affinities=aff)
 
     def test_interpolation_grid_not_called_using_bh(self):
-        x1 = np.random.normal(0, 1, (50, 10))
-        x2 = np.random.normal(0, 1, (20, 10))
+        rs = np.random.RandomState(0)
+        x1 = rs.normal(0, 1, (50, 10))
+        x2 = rs.normal(0, 1, (20, 10))
 
         with patch("openTSNE.TSNEEmbedding.prepare_interpolation_grid") as prep_grid:
             tsne = openTSNE.TSNE(negative_gradient_method="bh")
@@ -1456,3 +1473,31 @@ class TestEmbeddingBandwidths(unittest.TestCase):
         self.assertIsNone(loaded.sigmas_)
         self.assertIsNone(loaded.bandwidth_converged_)
         np.testing.assert_array_equal(loaded, partial_embedding)
+
+
+class TestTransformInitializationWithMissingNeighbors(unittest.TestCase):
+    """Neighbors with index -1, which the nearest neighbor search did not find,
+    are ignored when placing new points."""
+
+    def setUp(self):
+        rs = np.random.RandomState(0)
+        self.embedding = rs.normal(size=(30, 2))
+        self.neighbors = rs.randint(0, 30, size=(5, 6))
+        self.distances = rs.uniform(1, 2, size=(5, 6))
+        self.neighbors[:2, 4:] = -1
+        self.distances[:2, 4:] = np.inf
+
+    def test_median(self):
+        result = initialization.median(self.embedding, self.neighbors)
+        expected = [np.median(self.embedding[n[n >= 0]], axis=0) for n in self.neighbors]
+        np.testing.assert_allclose(result, expected)
+
+    def test_weighted_mean(self):
+        result = initialization.weighted_mean(
+            np.zeros((5, 3)), self.embedding, self.neighbors, self.distances
+        )
+        expected = [
+            np.average(self.embedding[n[n >= 0]], axis=0, weights=d[n >= 0])
+            for n, d in zip(self.neighbors, self.distances)
+        ]
+        np.testing.assert_allclose(result, expected)

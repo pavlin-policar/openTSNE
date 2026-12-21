@@ -60,6 +60,7 @@ cdef extern from "math.h":
     double fmax(double x, double y) nogil
     double isinf(long double) nogil
     double INFINITY
+    double NAN
 
 
 cpdef tuple compute_gaussian_perplexity(
@@ -76,6 +77,11 @@ cpdef tuple compute_gaussian_perplexity(
     ``sqrt(tau[i, h]) * exp(-tau[i, h] * d_ij ** 2 / 2)``, where the precision
     ``tau[i, h]`` is found by bisection so that the kernel's perplexity over
     the k neighbors matches ``desired_perplexities[h]``.
+
+    Slots with an infinite distance, neighbors the nearest neighbor search
+    did not find, are left out: their probabilities are zero. A point with
+    no neighbors found gets a row of zeros and a precision of nan, and is not
+    converged.
 
     Returns
     -------
@@ -98,7 +104,7 @@ cpdef tuple compute_gaussian_perplexity(
         double[:, ::1] tau = np.ones((n_samples, n_scales))
         unsigned char[:, ::1] converged = np.zeros((n_samples, n_scales), dtype=np.uint8)
 
-        Py_ssize_t i, j, h, iteration
+        Py_ssize_t i, j, h, iteration, n_found
         double[:] desired_entropies = np.log(desired_perplexities)
 
         double min_tau, max_tau, sum_Pi, sum_PiDj, entropy, entropy_diff, sqrt_tau
@@ -107,6 +113,16 @@ cpdef tuple compute_gaussian_perplexity(
         num_threads = 1
 
     for i in prange(n_samples, nogil=True, schedule="guided", num_threads=num_threads):
+        n_found = 0
+        for j in range(k_neighbors):
+            if isinf(distances[i, j]):
+                continue
+            n_found = n_found + 1
+        if n_found == 0:
+            for h in range(n_scales):
+                tau[i, h] = NAN
+            continue
+
         # For every scale find a precision tau that fits the perplexity
         for h in range(n_scales):
             min_tau, max_tau = -INFINITY, INFINITY
@@ -115,11 +131,15 @@ cpdef tuple compute_gaussian_perplexity(
                 sqrt_tau = sqrt(tau[i, h])
 
                 for j in range(k_neighbors):
+                    if isinf(distances[i, j]):
+                        continue
                     multiscale_P[i, h, j] = sqrt_tau * exp(-distances[i, j] ** 2 * tau[i, h] * 0.5)
                     sum_Pi = sum_Pi + multiscale_P[i, h, j]
                 sum_Pi = sum_Pi + EPSILON
 
                 for j in range(k_neighbors):
+                    if isinf(distances[i, j]):
+                        continue
                     sum_PiDj = sum_PiDj + multiscale_P[i, h, j] / sum_Pi * distances[i, j] ** 2
 
                 entropy = tau[i, h] * 0.5 * sum_PiDj + log(sum_Pi) - log(tau[i, h]) * 0.5
@@ -642,6 +662,7 @@ cpdef tuple estimate_negative_gradient_bh(
             dof,
             &alpha_grad_neg_i[i],
             compute_dof_grad,
+            tree.tolerance,
         )
 
     # Aggregate sum_Q from all points
@@ -674,14 +695,15 @@ cdef void _estimate_negative_gradient_single(
     double dof,
     double *alpha_grad_neg,
     bint compute_dof_grad,
+    double tolerance,
 ) noexcept nogil:
-    # Make sure that we spend no time on empty nodes or simple self-interactions
-    if node.num_points == 0 or node.is_leaf and is_close(node, point, EPSILON):
+    # Make sure that we spend no time on empty nodes
+    if node.num_points == 0:
         return
 
     cdef:
         double distance = EPSILON
-        double q_ij, qij_term, tmp, b
+        double q_ij, qij_term, z_term, tmp, b
         double grad_coeff
         Py_ssize_t d
 
@@ -705,7 +727,21 @@ cdef void _estimate_negative_gradient_single(
 
         qij_term = q_ij * node.num_points
 
-        sum_Q[0] += qij_term
+        # A leaf whose center of mass lies within the tree's tolerance of the
+        # point holds the point itself, together with any points that coincide
+        # with it. The point's pairing with itself is not part of sum_Q or of
+        # the dof gradient, so only the other num_points - 1 count there. The
+        # force needs no such correction: the point's own term, point - point,
+        # is zero, so num_points * (point - center of mass) is already the sum
+        # over the others. Points embedded against a reference tree are not in
+        # it, and one within the tolerance of a reference leaf is taken for one
+        # of its points.
+        if node.is_leaf and is_close(node, point, tolerance):
+            z_term = q_ij * (node.num_points - 1)
+        else:
+            z_term = qij_term
+
+        sum_Q[0] += z_term
 
         # Compute the gradient contribution
         if dof != 1:
@@ -720,7 +756,7 @@ cdef void _estimate_negative_gradient_single(
         # Compute the negative alpha gradient contribution (only when needed
         # for dof learning — this adds a log + two divides per visited node).
         if compute_dof_grad:
-            alpha_grad_neg[0] += qij_term * dof_grad_g(distance, dof)
+            alpha_grad_neg[0] += z_term * dof_grad_g(distance, dof)
 
         return
 
@@ -735,6 +771,7 @@ cdef void _estimate_negative_gradient_single(
             dof,
             alpha_grad_neg,
             compute_dof_grad,
+            tolerance,
         )
 
 
