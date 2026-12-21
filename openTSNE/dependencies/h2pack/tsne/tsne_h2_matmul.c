@@ -1,3 +1,12 @@
+// Adapted for openTSNE from tsne-h2pack's src/tsne_h2_matmul.c at commit 4afb89c
+// (https://github.com/xinxing02/tsne-h2pack-python/blob/4afb89c281bef048f1452b943c07ed4cc43ab374/src/tsne_h2_matmul.c).
+// openTSNE's changes, described in ../README.md:
+// - skip_diag leaves the diagonal out of the product;
+// - blocks are added into accumulators that belong to fixed parts of the block lists,
+//   so that a product repeats exactly and stays correct when OpenMP grants fewer threads;
+// - second and second_sum sum a second kernel over the same blocks, for the gradient of
+//   the degrees of freedom.
+//
 // Fused multi-vector H2 matvec for the t-SNE repulsive force.
 //
 // Every iteration needs W * [1 | Y0 | Y1] for the same H2 matrix W. Calling

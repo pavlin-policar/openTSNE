@@ -1,3 +1,6 @@
+// Adapted for openTSNE from tsne-h2pack's include/tsne_h2pack.h at commit 4afb89c
+// (https://github.com/xinxing02/tsne-h2pack-python/blob/4afb89c281bef048f1452b943c07ed4cc43ab374/include/tsne_h2pack.h):
+// declares only the fused product of tsne_h2_matmul.c, with openTSNE's arguments.
 #pragma once
 #include "H2Pack.h"
 
