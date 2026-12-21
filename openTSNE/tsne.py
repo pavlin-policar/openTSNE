@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from time import time
 from types import SimpleNamespace
+from typing import Optional
 
 import numpy as np
 from sklearn.base import BaseEstimator
@@ -58,7 +59,9 @@ class IterationState:
         :func:`optimize` calls.
 
     exaggeration: float
-        The exaggeration factor in effect for this iteration.
+        The exaggeration factor in effect for this iteration. With an
+        exaggeration schedule, this is the schedule's value for this
+        iteration.
 
     embedding: TSNEEmbedding or PartialTSNEEmbedding
         A snapshot of the embedding at the current iteration. The embedding
@@ -89,6 +92,14 @@ class IterationState:
     dof_grad: float
         The gradient of the loss with respect to ``dof``. Zero for
         fixed-dof runs.
+
+    learning_rate: Optional[float]
+        The learning rate of this iteration's update. With
+        ``learning_rate="auto"`` and an exaggeration schedule, it follows the
+        schedule as ``N / exaggeration``.
+
+    momentum: Optional[float]
+        The momentum of this iteration's update.
     """
 
     iteration: int
@@ -98,6 +109,8 @@ class IterationState:
     error: float
     dof: float
     dof_grad: float
+    learning_rate: Optional[float] = None
+    momentum: Optional[float] = None
 
 
 def _snapshot_embedding(embedding, dof, optimization_iters):
@@ -199,6 +212,32 @@ def _check_callbacks(callbacks):
     return callbacks
 
 
+def _per_iteration(value, n_iter, name):
+    """Expand a scalar or a per-iteration sequence into an array with one
+    float per iteration."""
+    values = np.asarray(value, dtype=float)
+    if values.ndim == 0:
+        return np.full(n_iter, float(values))
+    if values.ndim != 1 or values.shape[0] != n_iter:
+        raise ValueError(
+            "`%s` must be a scalar or a 1-D sequence with one value per "
+            "iteration (%d); got shape %s." % (name, n_iter, values.shape)
+        )
+    return values
+
+
+def _format_per_iteration(value):
+    """Format a scalar or a per-iteration sequence for log messages."""
+    values = np.asarray(value, dtype=float)
+    if values.ndim == 0:
+        return "%.2f" % values
+    if values.size == 0:
+        return "[]"
+    if np.all(values == values[0]):
+        return "%.2f" % values[0]
+    return "%.2f->%.2f" % (values[0], values[-1])
+
+
 def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     """Convert the user-friendly params into something the optimizer can
     understand."""
@@ -252,12 +291,18 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     optim_params["n_jobs"] = n_jobs
 
     # Determine learning rate if requested
+    # With an exaggeration schedule, the automatic learning rate follows it,
+    # one value per iteration
     learning_rate = optim_params.get("learning_rate", "auto")
-    if learning_rate == "auto":
+    if isinstance(learning_rate, str) and learning_rate == "auto":
         exaggeration = optim_params.get("exaggeration", None)
         if exaggeration is None:
             exaggeration = 1
-        learning_rate = n_samples / exaggeration
+        # Non-positive exaggeration is rejected by `gradient_descent`
+        with np.errstate(divide="ignore"):
+            learning_rate = n_samples / np.asarray(exaggeration, dtype=float)
+        if learning_rate.ndim == 0:
+            learning_rate = float(learning_rate)
     optim_params["learning_rate"] = learning_rate
 
 
@@ -534,19 +579,26 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         n_iter: int
             The number of optimization iterations.
 
-        learning_rate: Union[str, float]
+        learning_rate: Union[str, float, array_like]
             The learning rate for t-SNE optimization. When
             ``learning_rate="auto"`` the appropriate learning rate is selected
             according to N / exaggeration as determined in Belkina et al.
             (2019), Nature Communications. Note that this will result in a
             different learning rate during the early exaggeration phase and
-            afterwards. This should *not* be used when adding samples into
-            existing embeddings, where the learning rate often needs to be much
-            lower to obtain convergence.
+            afterwards, and that with an exaggeration schedule the learning
+            rate follows the schedule, iteration by iteration. This should
+            *not* be used when adding samples into existing embeddings, where
+            the learning rate often needs to be much lower to obtain
+            convergence. A 1-D sequence with one value per iteration (length
+            ``n_iter``) sets the learning rate of each iteration.
 
-        exaggeration: float
+        exaggeration: Union[float, array_like]
             The exaggeration factor is used to increase the attractive forces of
-            nearby points, producing more compact clusters.
+            nearby points, producing more compact clusters. A 1-D sequence with
+            one positive value per iteration (length ``n_iter``) sets the
+            exaggeration of each iteration, e.g.
+            ``exaggeration=cosine_schedule(12, 1, n_iter)`` from
+            :mod:`openTSNE.schedules`.
 
         momentum: float
             Momentum accounts for gradient directions from previous iterations,
@@ -947,19 +999,26 @@ class TSNEEmbedding(_EmbeddingArray):
         n_iter: int
             The number of optimization iterations.
 
-        learning_rate: Union[str, float]
+        learning_rate: Union[str, float, array_like]
             The learning rate for t-SNE optimization. When
             ``learning_rate="auto"`` the appropriate learning rate is selected
             according to N / exaggeration as determined in Belkina et al.
             (2019), Nature Communications. Note that this will result in a
             different learning rate during the early exaggeration phase and
-            afterwards. This should *not* be used when adding samples into
-            existing embeddings, where the learning rate often needs to be much
-            lower to obtain convergence.
+            afterwards, and that with an exaggeration schedule the learning
+            rate follows the schedule, iteration by iteration. This should
+            *not* be used when adding samples into existing embeddings, where
+            the learning rate often needs to be much lower to obtain
+            convergence. A 1-D sequence with one value per iteration (length
+            ``n_iter``) sets the learning rate of each iteration.
 
-        exaggeration: float
+        exaggeration: Union[float, array_like]
             The exaggeration factor is used to increase the attractive forces of
-            nearby points, producing more compact clusters.
+            nearby points, producing more compact clusters. A 1-D sequence with
+            one positive value per iteration (length ``n_iter``) sets the
+            exaggeration of each iteration, e.g.
+            ``exaggeration=cosine_schedule(12, 1, n_iter)`` from
+            :mod:`openTSNE.schedules`.
 
         dof: Union[float, str]
             Degrees of freedom as described in Kobak et al. "Heavy-tailed
@@ -1170,17 +1229,20 @@ class TSNEEmbedding(_EmbeddingArray):
         early_exaggeration_iter: int
             The number of iterations to run in the *early exaggeration* phase.
 
-        early_exaggeration: float
+        early_exaggeration: Union[float, array_like]
             The exaggeration factor to use during the *early exaggeration* phase.
-            Typical values range from 4 to 32.
+            Typical values range from 4 to 32. A 1-D sequence with one value
+            per iteration (length ``early_exaggeration_iter``) sets the
+            exaggeration of each iteration.
 
         n_iter: int
             The number of iterations to run in the normal optimization regime.
 
-        exaggeration: float
+        exaggeration: Union[float, array_like]
             The exaggeration factor to use during the normal optimization phase.
             This can be used to form more densely packed clusters and is useful
-            for large data sets.
+            for large data sets. A 1-D sequence with one value per iteration
+            (length ``n_iter``) sets the exaggeration of each iteration.
 
         initial_momentum: float
             The momentum to use during the *early exaggeration* phase.
@@ -1558,27 +1620,35 @@ class TSNE(BaseEstimator):
         the appropriate learning rate is selected according to N / exaggeration
         as determined in Belkina et al. (2019), Nature Communications. Note that
         this will result in a different learning rate during the early
-        exaggeration phase and afterwards. This should *not* be used when
-        adding samples into existing embeddings, where the learning rate often
-        needs to be much lower to obtain convergence.
+        exaggeration phase and afterwards, and that with an exaggeration
+        schedule the learning rate follows the schedule, iteration by
+        iteration. This should *not* be used when adding samples into existing
+        embeddings, where the learning rate often needs to be much lower to
+        obtain convergence.
 
     early_exaggeration_iter: int
         The number of iterations to run in the *early exaggeration* phase.
 
-    early_exaggeration: Union[str, float]
+    early_exaggeration: Union[str, float, array_like]
         The exaggeration factor to use during the *early exaggeration* phase.
         Typical values range from 4 to 32. When ``early_exaggeration="auto"``
         early exaggeration factor defaults to 12, unless desired subsequent
         exaggeration is higher, i.e.: ``early_exaggeration = max(12,
-        exaggeration)``.
+        exaggeration)``, taking the largest value of an exaggeration schedule.
+        A 1-D sequence with one value per iteration (length
+        ``early_exaggeration_iter``) sets the exaggeration of each iteration,
+        e.g. ``early_exaggeration=cosine_schedule(12, 1, 250)`` from
+        :mod:`openTSNE.schedules` decays it smoothly instead of switching
+        abruptly to ``exaggeration``.
 
     n_iter: int
         The number of iterations to run in the normal optimization regime.
 
-    exaggeration: float
+    exaggeration: Union[float, array_like]
         The exaggeration factor to use during the normal optimization phase.
         This can be used to form more densely packed clusters and is useful
-        for large data sets.
+        for large data sets. A 1-D sequence with one value per iteration
+        (length ``n_iter``) sets the exaggeration of each iteration.
 
     dof: Union[float, str]
         Degrees of freedom as described in Kobak et al. "Heavy-tailed kernels
@@ -1746,16 +1816,22 @@ class TSNE(BaseEstimator):
         self.n_components = n_components
         self.perplexity = perplexity
         self.learning_rate = learning_rate
-        if early_exaggeration == "auto":
+        if isinstance(early_exaggeration, str) and early_exaggeration == "auto":
             if exaggeration is None:
                 self.early_exaggeration = 12
             else:
-                self.early_exaggeration = max(12, exaggeration)
+                self.early_exaggeration = max(12, float(np.max(exaggeration)))
         else:
             self.early_exaggeration = early_exaggeration
         self.early_exaggeration_iter = early_exaggeration_iter
         self.n_iter = n_iter
         self.exaggeration = exaggeration
+        # Check schedule lengths here, before `fit` spends time on affinities
+        _per_iteration(
+            self.early_exaggeration, early_exaggeration_iter, "early_exaggeration"
+        )
+        if exaggeration is not None:
+            _per_iteration(exaggeration, n_iter, "exaggeration")
         self.dof = dof
         self.initial_dof = initial_dof
         self.theta = theta
@@ -2295,32 +2371,30 @@ class gradient_descent:
             A callable that evaluates the error and gradient for the current
             embedding, and the dof gradient when ``compute_dof_grad`` is set.
 
-        learning_rate: Union[str, float]
-            The learning rate for t-SNE optimization. When
-            ``learning_rate="auto"`` the appropriate learning rate is selected
-            according to N / exaggeration as determined in Belkina et al.
-            (2019), Nature Communications. Note that this will result in a
-            different learning rate during the early exaggeration phase and
-            afterwards. This should *not* be used when adding samples into
-            existing embeddings, where the learning rate often needs to be much
-            lower to obtain convergence.
+        learning_rate: Union[float, array_like]
+            The learning rate for t-SNE optimization: a single value, or a 1-D
+            sequence with one value per iteration (length ``n_iter``). The
+            ``"auto"`` setting of the higher-level ``optimize`` methods is
+            resolved before this is called.
 
         momentum: float
             Momentum accounts for gradient directions from previous iterations,
             resulting in faster convergence.
 
-        exaggeration: float
+        exaggeration: Union[float, array_like]
             The exaggeration factor is used to increase the attractive forces of
-            nearby points, producing more compact clusters.
+            nearby points, producing more compact clusters. Either a single
+            value, or a 1-D sequence with one positive value per iteration
+            (length ``n_iter``), e.g. from :mod:`openTSNE.schedules`.
 
         dof: Union[float, str]
             Degrees of freedom of the Student's t-distribution. If
             ``dof="auto"``, the degrees of freedom are learned during
             optimization, starting from ``initial_dof`` if given, otherwise
             from ``embedding.dof_``. Learning is not supported against a
-            ``reference_embedding`` and raises a ``ValueError``; with
-            ``exaggeration != 1`` it emits a warning, since the dof gradient
-            is then not the gradient of the KL divergence.
+            ``reference_embedding`` and raises a ``ValueError``; with any
+            exaggeration other than 1 it emits a warning, since the dof
+            gradient is then not the gradient of the KL divergence.
 
         initial_dof: Optional[float]
             Value to restart dof learning from when ``dof="auto"``; it
@@ -2331,10 +2405,10 @@ class gradient_descent:
         dof_lr: float
             Base learning rate for the learnable degrees of freedom when
             ``dof="auto"``. dof is learned in log space, and the update is
-            applied with an effective rate of ``dof_lr / exaggeration`` -- the
-            same ``1/exaggeration`` factor the embedding's ``N / exaggeration``
-            rate uses, which cancels the exaggeration-induced inflation of the
-            dof gradient.
+            applied with an effective rate of ``dof_lr / exaggeration``, using
+            the current iteration's exaggeration -- the same ``1/exaggeration``
+            factor the embedding's ``N / exaggeration`` rate uses, which
+            cancels the exaggeration-induced inflation of the dof gradient.
 
         min_gain: float
             Minimum individual gain for each parameter.
@@ -2438,6 +2512,13 @@ class gradient_descent:
 
         if exaggeration is None:
             exaggeration = 1
+        exaggeration_values = _per_iteration(exaggeration, n_iter, "exaggeration")
+        learning_rate_values = _per_iteration(learning_rate, n_iter, "learning_rate")
+        exaggeration_label = _format_per_iteration(exaggeration)
+        learning_rate_label = _format_per_iteration(learning_rate)
+        exaggeration, learning_rate = exaggeration_values, learning_rate_values
+        if np.any(exaggeration <= 0):
+            raise ValueError("`exaggeration` must be positive.")
 
         # Validate the dof arguments before `P` is exaggerated in place, so a
         # rejected call leaves the affinities intact
@@ -2450,14 +2531,14 @@ class gradient_descent:
                 )
             if initial_dof is not None:
                 _check_initial_dof(initial_dof)
-            if exaggeration != 1:
+            if np.any(exaggeration != 1):
                 warnings.warn(
                     "Learning the degrees of freedom (`dof='auto'`) with "
                     "exaggeration=%s is not well defined: exaggeration rescales "
                     "the attractive term of the dof gradient but not the "
                     "repulsive one, so the learned value does not minimize the "
                     "KL divergence. Learn dof with `exaggeration=1`, or pass a "
-                    "fixed `dof` for exaggerated phases." % exaggeration,
+                    "fixed `dof` for exaggerated phases." % exaggeration_label,
                     stacklevel=2,
                 )
         elif initial_dof is not None:
@@ -2497,9 +2578,11 @@ class gradient_descent:
             "max_num_intervals": max_num_intervals,
         }
 
-        # Lie about the P values for bigger attraction forces
-        if exaggeration != 1:
-            P *= exaggeration
+        # Lie about the P values for bigger attraction forces: during the loop,
+        # `P` holds the affinities multiplied by `current_exaggeration`. It is
+        # rescaled in place only when the factor changes, and divided back
+        # before returning.
+        current_exaggeration = 1.0
 
         # Notify the callbacks that the optimization is about to start
         if isinstance(callbacks, Iterable):
@@ -2508,8 +2591,8 @@ class gradient_descent:
                 getattr(callback, "optimization_about_to_start", lambda: ...)()
 
         timer = utils.Timer(
-            "Running optimization with exaggeration=%.2f, lr=%.2f for %d iterations..."
-            % (exaggeration, learning_rate, n_iter),
+            "Running optimization with exaggeration=%s, lr=%s for %d iterations..."
+            % (exaggeration_label, learning_rate_label, n_iter),
             verbose=verbose,
         )
         timer.__enter__()
@@ -2548,6 +2631,10 @@ class gradient_descent:
                 verbose and (iteration + 1) % eval_error_every_iter == 0
             )
 
+            if exaggeration[iteration] != current_exaggeration:
+                P *= exaggeration[iteration] / current_exaggeration
+                current_exaggeration = float(exaggeration[iteration])
+
             result = objective_function(
                 embedding,
                 P,
@@ -2575,13 +2662,15 @@ class gradient_descent:
                 clip_gradient_norm(gradient, max_grad_norm, inplace=True)
 
             # Correct the KL divergence w.r.t. the exaggeration if needed
-            if should_eval_error and exaggeration != 1:
-                error = error / exaggeration - np.log(exaggeration)
+            if should_eval_error and current_exaggeration != 1:
+                error = (
+                    error / current_exaggeration - np.log(current_exaggeration)
+                )
 
             if should_call_callback:
                 state = IterationState(
                     iteration=iteration + 1,
-                    exaggeration=exaggeration,
+                    exaggeration=current_exaggeration,
                     embedding=_snapshot_embedding(
                         embedding, dof_, initial_iter + iteration + 1
                     ),
@@ -2589,13 +2678,15 @@ class gradient_descent:
                     error=error,
                     dof=dof_,
                     dof_grad=dof_grad,
+                    learning_rate=float(learning_rate[iteration]),
+                    momentum=momentum,
                 )
                 # Continue only if all the callbacks say so
                 should_stop = any(bool(c(state)) for c in callbacks)
                 if should_stop:
                     # Make sure to un-exaggerate P so it's not corrupted in future runs
-                    if exaggeration != 1:
-                        P /= exaggeration
+                    if current_exaggeration != 1:
+                        P /= current_exaggeration
                     embedding.dof_ = dof_
                     # Callbacks run before this iteration's update, which is
                     # skipped, so it is not counted
@@ -2609,7 +2700,7 @@ class gradient_descent:
                 # 1/exaggeration factor as the embedding's N/exaggeration, which
                 # cancels the exaggeration-induced inflation of the gradient's
                 # attractive term.
-                dof_learning_rate = dof_lr / exaggeration
+                dof_learning_rate = dof_lr / current_exaggeration
                 log_dof = np.log(dof_)
                 # Chain rule: dC/d(log_dof) = dC/d(dof) * dof = dof_grad * dof.
                 log_dof_grad = np.atleast_1d(dof_grad * dof_)
@@ -2621,7 +2712,7 @@ class gradient_descent:
 
             step = self.optimizers["embedding"].step(
                 gradient.view(np.ndarray),
-                learning_rate,
+                learning_rate[iteration],
                 momentum,
                 min_gain=min_gain,
             )
@@ -2662,8 +2753,8 @@ class gradient_descent:
         embedding.optimization_iters_ = initial_iter + n_iter
 
         # Make sure to un-exaggerate P so it's not corrupted in future runs
-        if exaggeration != 1:
-            P /= exaggeration
+        if current_exaggeration != 1:
+            P /= current_exaggeration
 
         # The error from the loop is the one for the previous, non-updated
         # embedding. We need to return the error for the actual final embedding, so
