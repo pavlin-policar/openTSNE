@@ -83,21 +83,28 @@ cdef void add_point_to(Node * node, double * point):
     # the point, so the box eventually shrinks around it. For a point outside
     # the box, every child is equally far from it and the descent never ends.
 
-    # If the node is a leaf node and empty, we're done. We'll also limit the
-    # branching of each node to prevent memory explosions. 1e-6 here is
-    # effectively the minimum size that a node can take
-    if node.is_leaf and node.num_points == 0 or is_close(node, point, 1e-6):
+    # If the node is a leaf node and empty, we're done. A point within 1e-6 of
+    # a leaf's points joins that leaf instead of splitting it, which bounds the
+    # depth of the tree when points coincide; 1e-6 is effectively the minimum
+    # size that a node can take. Only leaves take points in: an internal node
+    # that kept one would count it in its own total but in none of its
+    # children, and the point would be lost whenever the node is opened.
+    if node.is_leaf and (node.num_points == 0 or is_close(node, point, 1e-6)):
         update_center_of_mass(node, point)
         return
 
-    # Otherwise, we have to split the node and sink the previous, existing
-    # point into the appropriate child node
-    cdef Py_ssize_t child_index
+    # Otherwise, we have to split the node and sink the existing points, which
+    # all share the leaf's center of mass, into the appropriate child node
+    cdef Py_ssize_t child_index, d
+    cdef Node * child
 
     if node.is_leaf:
         split_node(node)
         child_index = get_child_idx_for(node, node.center_of_mass)
-        update_center_of_mass(&node.children[child_index], node.center_of_mass)
+        child = &node.children[child_index]
+        for d in range(node.n_dims):
+            child.center_of_mass[d] = node.center_of_mass[d]
+        child.num_points = node.num_points
 
     update_center_of_mass(node, point)
 
