@@ -168,7 +168,7 @@ class TestH2(unittest.TestCase):
                 _h2.H2Objective(2, 1)(np.zeros((8, 2)), None, dof)
 
     def test_dof_gradient_term(self):
-        # Direct below 2,000 points, from a second H2 matrix from there on
+        # Direct below 2,000 points, from the blocks of the H2 product from there on
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
             objective = _h2.H2Objective(d, dof)
             for n in (1999, 2100):
@@ -177,6 +177,19 @@ class TestH2(unittest.TestCase):
                     expected = exact_dof_term(y, dof)
                     limit = 0.005 if n >= 2000 else 1e-11
                     self.assertLess(abs(objective.dof_gradient(y) / expected - 1), limit)
+
+    def test_dof_term_leaves_the_repulsion_alone(self):
+        # The product that also sums the dof term evaluates K in its own routine
+        for d, dof in [(2, 1), (2, 0.8), (3, 2)]:
+            with self.subTest(d=d, dof=dof):
+                y = np.random.default_rng(42).normal(size=(2100, d)) * 5
+                objective = _h2.H2Objective(d, dof)
+                self.assertTrue(objective.repulsion(y)[3])
+                no_attraction = csr_matrix((2100, 2100))
+                alone = objective(y, no_attraction, dof).gradient
+                together = objective(y, no_attraction, dof, compute_dof_grad=True).gradient
+                self.assertGreater(np.abs(alone).max(), 0)
+                np.testing.assert_allclose(together, alone, rtol=1e-9, atol=1e-18)
 
     def test_dof_gradient_matches_barnes_hut(self):
         # Barnes-Hut at theta 0 sums over all pairs. One objective follows the dof

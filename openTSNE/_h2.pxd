@@ -62,5 +62,11 @@ cdef extern from "H2Pack_kernels.h" nogil:
         double *x_out_0, double *x_out_1)
 
 cdef extern from "tsne/tsne_h2pack.h" nogil:
-    int tsne_h2_matmul(H2Pack_p h2, int nv, const double **X, double **Y, int skip_diag, void **ws)
+    ctypedef double (*tsne_h2_second_fptr)(
+        const double *coord0, const int ld0, const int n0,
+        const double *coord1, const int ld1, const int n1,
+        const void *krnl_param, double *mat, const int ldm,
+        const double *w0, const double *w1) noexcept nogil
+    int tsne_h2_matmul(H2Pack_p h2, int nv, const double **X, double **Y, int skip_diag,
+                       tsne_h2_second_fptr second, double *second_sum, void **ws)
     void tsne_h2_matmul_free(void **ws)

@@ -192,31 +192,50 @@ void tsne_h2_matmul_free(void **ws_)
     *ws_ = NULL;
 }
 
+// One block of the kernel into mat. With a second kernel, returns w0^T M w1 for its
+// block M on the same points; otherwise 0.
+MM_INLINE DTYPE mm_eval(
+    H2Pack_p h2, const tsne_h2_second_fptr second,
+    const DTYPE *coord0, const int ld0, const int n0, const DTYPE *coord1, const int ld1, const int n1,
+    DTYPE *mat, const DTYPE *w0, const DTYPE *w1
+)
+{
+    if (second != NULL) return second(coord0, ld0, n0, coord1, ld1, n1, h2->krnl_param, mat, n1, w0, w1);
+    h2->krnl_eval(coord0, ld0, n0, coord1, ld1, n1, h2->krnl_param, mat, n1);
+    return 0;
+}
+
 // B block of admissible pair i, evaluated as in H2P_build_B_AOT()
-MM_INLINE void mm_eval_B(H2Pack_p h2, const int node0, const int node1, const int lvl0, const int lvl1, DTYPE *Bi)
+MM_INLINE DTYPE mm_eval_B(
+    H2Pack_p h2, const tsne_h2_second_fptr second, const int node0, const int node1,
+    const int lvl0, const int lvl1, DTYPE *Bi, const DTYPE *w0, const DTYPE *w1
+)
 {
     const int n_point = h2->n_point;
     const int *pt_cluster = h2->pt_cluster;
     H2P_dense_mat_p J0 = h2->J_coord[node0], J1 = h2->J_coord[node1];
     if (lvl0 == lvl1) {
-        h2->krnl_eval(J0->data, J0->ncol, J0->ncol, J1->data, J1->ncol, J1->ncol, h2->krnl_param, Bi, J1->ncol);
+        return mm_eval(h2, second, J0->data, J0->ncol, J0->ncol, J1->data, J1->ncol, J1->ncol, Bi, w0, w1);
     } else if (lvl0 > lvl1) {
         const int pt_s1 = pt_cluster[2 * node1], npt1 = pt_cluster[2 * node1 + 1] - pt_s1 + 1;
-        h2->krnl_eval(J0->data, J0->ncol, J0->ncol, h2->coord + pt_s1, n_point, npt1, h2->krnl_param, Bi, npt1);
+        return mm_eval(h2, second, J0->data, J0->ncol, J0->ncol, h2->coord + pt_s1, n_point, npt1, Bi, w0, w1);
     } else {
         const int pt_s0 = pt_cluster[2 * node0], npt0 = pt_cluster[2 * node0 + 1] - pt_s0 + 1;
-        h2->krnl_eval(h2->coord + pt_s0, n_point, npt0, J1->data, J1->ncol, J1->ncol, h2->krnl_param, Bi, J1->ncol);
+        return mm_eval(h2, second, h2->coord + pt_s0, n_point, npt0, J1->data, J1->ncol, J1->ncol, Bi, w0, w1);
     }
 }
 
 // D block of the point clusters of node0 x node1, evaluated as in H2P_build_D_AOT()
-MM_INLINE void mm_eval_D(H2Pack_p h2, const int node0, const int node1, DTYPE *Di)
+MM_INLINE DTYPE mm_eval_D(
+    H2Pack_p h2, const tsne_h2_second_fptr second, const int node0, const int node1,
+    DTYPE *Di, const DTYPE *w0, const DTYPE *w1
+)
 {
     const int n_point = h2->n_point;
     const int *pt_cluster = h2->pt_cluster;
     const int pt_s0 = pt_cluster[2 * node0], npt0 = pt_cluster[2 * node0 + 1] - pt_s0 + 1;
     const int pt_s1 = pt_cluster[2 * node1], npt1 = pt_cluster[2 * node1 + 1] - pt_s1 + 1;
-    h2->krnl_eval(h2->coord + pt_s0, n_point, npt0, h2->coord + pt_s1, n_point, npt1, h2->krnl_param, Di, npt1);
+    return mm_eval(h2, second, h2->coord + pt_s0, n_point, npt0, h2->coord + pt_s1, n_point, npt1, Di, w0, w1);
 }
 
 // Cut the blocks [0, n_blk) into n_part consecutive ranges of nearly equal cost, a block
@@ -242,13 +261,23 @@ static void mm_split(const int n_blk, const int n_part, const int *nrow, const i
 // of a kernel matrix can be many orders of magnitude larger than the rest of its row, and
 // a caller that subtracts it from the finished product has already lost the digits of the
 // rest. Needs a matrix built with BD_JIT = 1.
+//
+// With second != NULL, *second_sum receives x^T M x for the first column x of X and a
+// second kernel M on the same points, from the same sweep over the blocks: `second`
+// evaluates a block of W as the kernel of the matrix would and returns the weighted sum
+// of the same block of M, so that whatever the two kernels share is computed once. In
+// the far field M is taken in the bases of W, M(X_i, X_j) ~ U_i M(J_i, J_j) U_j^T, which
+// the weights of the upward pass turn into a sum over the skeleton points; in the near
+// field it is exact. The diagonal of M is included. Needs a matrix built with BD_JIT = 1.
 int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *const *Y,
-                   const int skip_diag, void **ws_)
+                   const int skip_diag, const tsne_h2_second_fptr second, DTYPE *second_sum,
+                   void **ws_)
 {
     if (h2 == NULL || h2->is_HSS != 0 || h2->krnl_dim != 1) return -1;
     const int jit = (h2->BD_JIT != 0);
     if (jit && (h2->krnl_eval == NULL || h2->J_coord == NULL)) return -1;
     if (skip_diag && !jit) return -1;
+    if (second != NULL && (!jit || second_sum == NULL)) return -1;
 
     const int n            = h2->krnl_mat_size;
     const int n_node       = h2->n_node;
@@ -310,6 +339,9 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
     const int n_part = n_thread;
     int *bound = (int*)malloc(sizeof(int) * 3 * (n_part + 1));
     if (bound == NULL) return -1;
+    // The second kernel's sum, one per part, added up in order like the accumulators
+    DTYPE *second_part = (DTYPE*)calloc(n_part, sizeof(DTYPE));
+    if (second_part == NULL) { free(bound); return -1; }
     int *adm_bound = bound, *leaf_bound = bound + (n_part + 1), *inadm_bound = bound + 2 * (n_part + 1);
     mm_split(n_adm, n_part, h2->B_nrow, h2->B_ncol, adm_bound);
     mm_split(n_leaf, n_part, h2->D_nrow, h2->D_ncol, leaf_bound);
@@ -376,6 +408,7 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         for (int part = 0; part < n_part; part++) {
             DTYPE *yp_t = yp + (size_t)part * y_len;
             DTYPE *y1_t = y1 + (size_t)part * y1_len;
+            DTYPE second_acc = 0;
 
             // 3. Far-field coupling: y1[i] += B_ij * y0[j], y1[j] += B_ij^T * y0[i]
             for (int i = adm_bound[part]; i < adm_bound[part + 1]; i++) {
@@ -384,7 +417,12 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
                 const DTYPE *B;
                 if (jit) {
                     if (blk == NULL) continue;
-                    mm_eval_B(h2, node0, node1, lvl0, lvl1, blk);
+                    // The first column's weights on either side: the coefficients of the
+                    // upward pass, or the entries themselves where a side is uncompressed.
+                    // A pair stands for its block and the transpose
+                    const DTYPE *w0 = lvl0 >= lvl1 ? y0 + off[node0] : xp + mat_cluster[2 * node0];
+                    const DTYPE *w1 = lvl0 <= lvl1 ? y0 + off[node1] : xp + mat_cluster[2 * node1];
+                    second_acc += 2 * mm_eval_B(h2, second, node0, node1, lvl0, lvl1, blk, w0, w1);
                     B = blk;
                 } else {
                     B = h2->B_data + h2->B_ptr[i];
@@ -414,7 +452,7 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
                 const DTYPE *D;
                 if (jit) {
                     if (blk == NULL) continue;
-                    mm_eval_D(h2, leaf_nodes[i], leaf_nodes[i], blk);
+                    second_acc += mm_eval_D(h2, second, leaf_nodes[i], leaf_nodes[i], blk, xp + s, xp + s);
                     if (skip_diag) {
                         const size_t step = (size_t)h2->D_ncol[i] + 1;
                         for (int k = 0; k < h2->D_nrow[i]; k++) blk[k * step] = 0;
@@ -433,7 +471,8 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
                 const DTYPE *D;
                 if (jit) {
                     if (blk == NULL) continue;
-                    mm_eval_D(h2, inadm_pairs[2 * i], inadm_pairs[2 * i + 1], blk);
+                    second_acc += 2 * mm_eval_D(h2, second, inadm_pairs[2 * i], inadm_pairs[2 * i + 1],
+                                                blk, xp + s0, xp + s1);
                     D = blk;
                 } else {
                     D = h2->D_data + h2->D_ptr[k];
@@ -441,6 +480,7 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
                 mm_apply_bi(h2->D_nrow[k], h2->D_ncol[k], D, h2->D_ncol[k],
                             xp + s1, n, xp + s0, n, yp_t + s0, n, yp_t + s1, n, nv);
             }
+            second_part[part] = second_acc;
         }
 
         // 5. Reduce the accumulators into the first, in order
@@ -494,6 +534,12 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         }
         free(blk);
     }
+    if (second != NULL) {
+        DTYPE total = 0;
+        for (int part = 0; part < n_part; part++) total += second_part[part];
+        *second_sum = total;
+    }
+    free(second_part);
     free(bound);
     return jit_failed ? -1 : 0;   // (out of memory: the caller falls back to H2P_matvec)
 }
