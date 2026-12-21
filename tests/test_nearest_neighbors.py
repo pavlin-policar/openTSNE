@@ -48,8 +48,9 @@ class KNNIndexTestMixin:
     knn_index = NotImplemented
 
     def __init__(self, *args, **kwargs):
-        self.x1 = np.random.normal(100, 50, (150, 50))
-        self.x2 = np.random.normal(100, 50, (100, 50))
+        rs = np.random.RandomState(0)
+        self.x1 = rs.normal(100, 50, (150, 50))
+        self.x2 = rs.normal(100, 50, (100, 50))
         self.iris = datasets.load_iris().data
         super().__init__(*args, **kwargs)
 

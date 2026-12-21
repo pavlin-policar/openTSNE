@@ -38,7 +38,8 @@ AFFINITY_CLASSES = [
 class TestPerplexityBased(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.x = np.random.normal(100, 50, (91, 4))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(100, 50, (91, 4))
 
     def test_doesnt_change_perplexity_parameter_value(self):
         aff = PerplexityBasedNN(self.x, perplexity=140)
@@ -186,8 +187,9 @@ class TestGammaSmoothedPerplexityNN(unittest.TestCase):
 class TestMultiscale(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.x = np.random.normal(100, 50, (91, 4))
-        cls.x2 = np.random.normal(100, 50, (30, 4))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(100, 50, (91, 4))
+        cls.x2 = rs.normal(100, 50, (30, 4))
 
     def test_handles_too_large_perplexities(self):
         # x has 91 samples, this means that the max perplexity that we allow is
@@ -351,8 +353,9 @@ class TestMultiscale(unittest.TestCase):
 class TestUniform(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.x = np.random.normal(100, 50, (91, 4))
-        cls.y = np.random.normal(100, 50, (31, 4))
+        rs = np.random.RandomState(0)
+        cls.x = rs.normal(100, 50, (91, 4))
+        cls.y = rs.normal(100, 50, (31, 4))
 
     def test_all_unsymmetrized_values_the_same(self):
         aff = Uniform(self.x, k_neighbors=10, symmetrize=False)
@@ -407,7 +410,8 @@ class TestAffinityMatrixCorrectness(unittest.TestCase):
             )
 
     def test_handles_precomputed_distance_matrices(self):
-        x = np.random.normal(0, 1, (200, 5))
+        rs = np.random.RandomState(0)
+        x = rs.normal(0, 1, (200, 5))
         d = squareform(pdist(x))
 
         for method_name, cls in AFFINITY_CLASSES:
@@ -417,7 +421,8 @@ class TestAffinityMatrixCorrectness(unittest.TestCase):
             )
 
     def test_affinity_matrix_matches_precomputed_distance_affinity_matrix_random(self):
-        x = np.random.normal(0, 1, (200, 5))
+        rs = np.random.RandomState(0)
+        x = rs.normal(0, 1, (200, 5))
         d = squareform(pdist(x))
 
         for method_name, cls in AFFINITY_CLASSES:
@@ -429,7 +434,8 @@ class TestAffinityMatrixCorrectness(unittest.TestCase):
             )
 
     def test_affinity_matrix_matches_precomputed_distance_affinity_matrix_iris(self):
-        x = self.iris + np.random.normal(0, 1e-3, self.iris.shape)  # iris contains duplicate rows
+        rs = np.random.RandomState(0)
+        x = self.iris + rs.normal(0, 1e-3, self.iris.shape)  # iris contains duplicate rows
         d = squareform(pdist(x))
 
         for method_name, cls in AFFINITY_CLASSES:
@@ -444,8 +450,9 @@ class TestAffinityMatrixCorrectness(unittest.TestCase):
 class TestAffinityAcceptsKnnIndexAsParameter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        rs = np.random.RandomState(0)
         cls.iris = datasets.load_iris().data
-        cls.iris += np.random.normal(0, 1e-3, cls.iris.shape)
+        cls.iris += rs.normal(0, 1e-3, cls.iris.shape)
 
     def test_fails_if_neither_data_nor_index_specified(self):
         for method_name, cls in AFFINITY_CLASSES:
