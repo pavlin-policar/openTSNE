@@ -228,22 +228,10 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     elif negative_gradient_method in _H2_METHODS:
         if isinstance(embedding, PartialTSNEEmbedding):
             raise ValueError("H2 does not support partial embeddings. Use `bh` or `fft`.")
-        dof = optim_params.get("dof", 1)
-        if dof == "auto":
-            # The objective follows the learned value from its first evaluation on
-            dof = 1
-        try:
-            from openTSNE._h2 import H2Objective
-        except ModuleNotFoundError as e:
-            if e.name != "openTSNE._h2":
-                raise
-            raise RuntimeError(
-                "This build of openTSNE lacks H2. Build with OpenMP and Accelerate "
-                "or OpenBLAS on a Unix platform, or select `bh` or `fft`."
-            ) from e
-        negative_gradient_method = H2Objective(
-            embedding.shape[1], dof, optim_params.get("h2_tol", 1e-3)
-        )
+        # Check the dimension and tolerance, and that this build has H2, before the
+        # optimization starts and exaggerates P: getting the evaluator does all three
+        _import_h2()._shared_repulsion(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
+        negative_gradient_method = kl_divergence_h2
     else:
         raise ValueError(
             "Unrecognized gradient method. Please choose one of "
@@ -2279,6 +2267,73 @@ def kl_divergence_fft(
     )
 
 
+def _import_h2():
+    try:
+        from openTSNE import _h2
+    except ModuleNotFoundError as e:
+        if e.name != "openTSNE._h2":
+            raise
+        raise RuntimeError(
+            "This build of openTSNE lacks H2. Build with OpenMP and Accelerate "
+            "or OpenBLAS on a Unix platform, or select `bh` or `fft`."
+        ) from e
+    return _h2
+
+
+def kl_divergence_h2(
+    embedding,
+    P,
+    dof,
+    h2_params,
+    reference_embedding=None,
+    should_eval_error=False,
+    n_jobs=1,
+    compute_dof_grad=False,
+    **_,
+):
+    if reference_embedding is not None:
+        raise ValueError(
+            "H2 does not support optimizing new points against a reference "
+            "embedding. Use `bh` or `fft`."
+        )
+
+    gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
+
+    # Compute negative gradient
+    sum_Q, alpha_grad_neg = _import_h2().estimate_negative_gradient_h2(
+        embedding,
+        gradient,
+        dof=dof,
+        **h2_params,
+        num_threads=n_jobs,
+        compute_dof_grad=compute_dof_grad,
+    )
+
+    # Compute positive gradient
+    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
+        P.indices,
+        P.indptr,
+        P.data,
+        embedding,
+        embedding,
+        gradient,
+        dof,
+        num_threads=n_jobs,
+        should_eval_error=should_eval_error,
+        compute_dof_grad=compute_dof_grad,
+    )
+
+    if should_eval_error:
+        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
+
+    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
+    return GradientResult(
+        error=kl_divergence_,
+        gradient=gradient,
+        dof_grad=dof_grad,
+    )
+
+
 class gradient_descent:
     def __init__(self):
         # One optimizer per learnable parameter. Additional entries (e.g.
@@ -2559,6 +2614,7 @@ class gradient_descent:
             "ints_in_interval": ints_in_interval,
             "max_num_intervals": max_num_intervals,
         }
+        h2_params = {"tolerance": h2_tol}
 
         # Lie about the P values for bigger attraction forces
         if exaggeration != 1:
@@ -2617,6 +2673,7 @@ class gradient_descent:
                 dof=dof_,
                 bh_params=bh_params,
                 fft_params=fft_params,
+                h2_params=h2_params,
                 reference_embedding=reference_embedding,
                 n_jobs=n_jobs,
                 should_eval_error=should_eval_error,
@@ -2737,6 +2794,7 @@ class gradient_descent:
             dof=dof_,
             bh_params=bh_params,
             fft_params=fft_params,
+            h2_params=h2_params,
             reference_embedding=reference_embedding,
             n_jobs=n_jobs,
             should_eval_error=True,

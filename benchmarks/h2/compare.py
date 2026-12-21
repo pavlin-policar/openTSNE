@@ -98,7 +98,7 @@ def compare(directory):
     count = failures = 0
     largest = 0.0
     for name, y, tol in cases():
-        evaluator = _h2.H2Objective(y.shape[1], tolerance=tol)
+        evaluator = _h2.H2Repulsion(y.shape[1], tolerance=tol)
         with np.load(directory / (name + '.npz')) as ref:
             worst = 0.0
             for i in range(REPEATS):

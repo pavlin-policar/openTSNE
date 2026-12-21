@@ -24,6 +24,7 @@ The far field of an H2 matrix is compressed against proxy points, which H2Pack
 selects for one kernel and takes seconds over. They are generated for dof 1 and used
 at every dof: the errors are those of proxy points generated for the dof at hand.
 """
+import atexit
 import os
 import tempfile
 import threading
@@ -38,9 +39,6 @@ from libc.math cimport log, log1p, exp, log2, ceil, pow, fabs, sqrt, isfinite
 from libc.stdio cimport FILE, fopen, fclose, fscanf
 from cython.parallel cimport prange
 cimport openmp
-
-from openTSNE import _tsne
-from openTSNE.tsne import EPSILON, GradientResult
 
 
 # H2Pack's proxy generator uses process-global scratch and random state.
@@ -707,10 +705,11 @@ cdef int _evaluate(_Kernel kernel, const double *Y, const double *points, int n,
     return 0
 
 
-cdef class H2Objective:
+cdef class H2Repulsion:
     """The repulsion of t-SNE, and the repulsive term of the gradient of the degrees of
-    freedom, from an H2 matrix. One optimization call owns one objective."""
-    cdef readonly double tolerance, dof
+    freedom, from an H2 matrix, at any degrees of freedom. Evaluations take turns on the
+    module's lock, each at the degrees of freedom it asks for."""
+    cdef readonly double tolerance, dof, proxy_dof
     cdef int n_dim
     cdef _Kernel _kernel
 
@@ -724,6 +723,7 @@ cdef class H2Objective:
         self.n_dim = n_dim
         self.tolerance = tolerance
         self.dof = dof
+        self.proxy_dof = PROXY_DOF
         self._kernel = _Kernel(n_dim, dof, tolerance)
         self._kernel.set_dof(dof, PROXY_DOF)
 
@@ -737,10 +737,15 @@ cdef class H2Objective:
             proxy_dof = PROXY_DOF
         with _native_lock:
             self.dof = dof
+            self.proxy_dof = proxy_dof
             self._kernel.set_dof(dof, proxy_dof)
 
-    cdef tuple _run(self, const double[:, ::1] embedding, int n_jobs, bint dof_grad):
+    cdef tuple _run(self, const double[:, ::1] embedding, int n_jobs, bint dof_grad, dof):
+        """The evaluation at dof, or at the current degrees of freedom where dof is None."""
         cdef int d = self.n_dim, previous, dynamic, threads, status, used_h2 = 0
+        cdef double a
+        if dof is not None and (not isfinite(dof) or dof <= 0):
+            raise ValueError("H2 requires finite, positive degrees of freedom.")
         if embedding.shape[0] > 2147483647 // d:
             raise OverflowError("Embedding exceeds H2Pack's integer index range.")
         cdef int n = embedding.shape[0]
@@ -763,6 +768,10 @@ cdef class H2Objective:
         cdef int i, k
         cdef _Kernel kernel = self._kernel
         with _native_lock:
+            if dof is not None and dof != self.dof:
+                self.dof = dof
+                kernel.set_dof(dof, self.proxy_dof)
+            a = self.dof
             previous = openmp.omp_get_max_threads()
             dynamic = openmp.omp_get_dynamic()
             try:
@@ -783,12 +792,12 @@ cdef class H2Objective:
                 openmp.omp_set_dynamic(dynamic)
         if status != 0:
             raise RuntimeError(_FAILURES[status])
-        z = sums[0] + sums[1] / self.dof
+        z = sums[0] + sums[1] / a
         if not isfinite(z) or (z <= 0 and sums[3] == 0):
             raise RuntimeError("H2 requires an embedding whose normalization is positive and finite.")
         # What rounding takes from Z and from the repulsion, by the size of the terms
         # of their differences. A Z that is not positive has lost everything
-        accurate = z > 0 and ROUNDING * sums[3] / self.dof <= self.tolerance * z
+        accurate = z > 0 and ROUNDING * sums[3] / a <= self.tolerance * z
         if accurate and sums[2] > 0:
             accurate = ROUNDING * sqrt(sums[4] / sums[2]) <= self.tolerance
         if not accurate:
@@ -807,28 +816,45 @@ cdef class H2Objective:
                 force[i, k] = g[k, i] * inv_z
         return np.asarray(force), z, np.asarray(s), bool(used_h2), sum_m * inv_z
 
-    def repulsion(self, const double[:, ::1] embedding not None, int n_jobs=1):
+    def repulsion(self, const double[:, ::1] embedding not None, int n_jobs=1, dof=None):
         """Return the repulsion on each point divided by Z, Z, the sums
         s_i = sum_{j != i} K_ij, and whether they came from an H2 matrix."""
-        return self._run(embedding, n_jobs, False)[:4]
+        return self._run(embedding, n_jobs, False, dof)[:4]
 
-    def dof_gradient(self, const double[:, ::1] embedding not None, int n_jobs=1):
+    def dof_gradient(self, const double[:, ::1] embedding not None, int n_jobs=1, dof=None):
         """Return the repulsive term of the gradient of the degrees of freedom,
         (1/Z) sum_ij M_ij."""
-        return self._run(embedding, n_jobs, True)[4]
+        return self._run(embedding, n_jobs, True, dof)[4]
 
-    def __call__(self, embedding, P, dof, n_jobs=1, should_eval_error=False,
-                 compute_dof_grad=False, **_):
-        if dof != self.dof:
-            self._set_dof(dof)
-        gradient, sum_Q, _, _, alpha_grad_neg = self._run(embedding, n_jobs, compute_dof_grad)
-        gradient *= -1
-        sum_P, error, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
-            P.indices, P.indptr, P.data, embedding, embedding, gradient, dof,
-            num_threads=n_jobs, should_eval_error=should_eval_error,
-            compute_dof_grad=compute_dof_grad,
-        )
-        if should_eval_error:
-            error += sum_P * np.log(sum_Q + EPSILON)
-        dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
-        return GradientResult(error=error, gradient=gradient, dof_grad=dof_grad)
+
+@lru_cache(maxsize=8)
+def _shared_repulsion(int n_dim, double tolerance):
+    """The evaluator for these settings, kept between calls and between fits with the
+    proxy points it has read."""
+    return H2Repulsion(n_dim, 1, tolerance)
+
+
+# Release the evaluators, and with them their proxy-point files, before the interpreter
+# finalizes what is left
+atexit.register(_shared_repulsion.cache_clear)
+
+
+def estimate_negative_gradient_h2(
+    const double[:, ::1] embedding not None,
+    double[:, ::1] gradient not None,
+    double dof=1,
+    double tolerance=1e-3,
+    int num_threads=1,
+    bint compute_dof_grad=False,
+):
+    """Subtract the repulsion on each point divided by Z from gradient, as the other
+    negative-gradient estimates of openTSNE do. Return Z and the repulsive term of the
+    gradient of the degrees of freedom, which is 0 unless compute_dof_grad."""
+    if gradient.shape[0] != embedding.shape[0] or gradient.shape[1] != embedding.shape[1]:
+        raise ValueError("The gradient must have the shape of the embedding.")
+    if not 0 < tolerance < 1:
+        raise ValueError("H2 tolerance must be between 0 and 1.")
+    cdef H2Repulsion repulsion = _shared_repulsion(embedding.shape[1], tolerance)
+    force, sum_Q, _, _, dof_term = repulsion._run(embedding, num_threads, compute_dof_grad, dof)
+    np.subtract(gradient, force, out=np.asarray(gradient))
+    return sum_Q, dof_term
