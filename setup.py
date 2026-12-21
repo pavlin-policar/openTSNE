@@ -179,8 +179,11 @@ def has_c_library(library, extension=".c", include_dirs=(), library_dirs=(),
 
         try:
             # Try to compile the file using the C compiler
+            # Keep the object file in the temporary directory: for an absolute
+            # source path, the default is a copy of that path under the current one
             objects = compiler.compile(
                 [name],
+                output_dir=directory,
                 extra_preargs=list(extra_preargs),
                 extra_postargs=list(extra_postargs),
             )
@@ -215,7 +218,7 @@ def has_compiler_flag(flag, compiler_type):
         compiler = ccompiler.new_compiler()
         customize_compiler(compiler)
         try:
-            compiler.compile([name], extra_postargs=["-Werror", flag])
+            compiler.compile([name], output_dir=directory, extra_postargs=["-Werror", flag])
             return True
         except (CompileError, LinkError):
             return False
