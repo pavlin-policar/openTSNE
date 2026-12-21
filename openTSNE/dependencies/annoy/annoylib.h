@@ -835,6 +835,10 @@ class AnnoyIndexInterface {
   virtual void get_item(S item, T* v) const = 0;
   virtual void set_seed(int q) = 0;
   virtual bool on_disk_build(const char* filename, char** error=NULL) = 0;
+  // openTSNE addition: in-memory equivalents of save() and load(), so an index
+  // can be pickled without a temporary file (see openTSNE issue #210).
+  virtual bool serialize(const char** data, size_t* size, char** error=NULL) const = 0;
+  virtual bool deserialize(const char* data, size_t size, char** error=NULL) = 0;
 };
 
 template<typename S, typename T, typename Distance, typename Random, class ThreadedBuildPolicy>
@@ -1017,6 +1021,61 @@ public:
       unload();
       return load(filename, prefault, error);
     }
+  }
+
+  // openTSNE addition. Points `data` at the bytes save() would write, without
+  // touching the index: unlike save(), the index is not re-loaded from a file
+  // afterwards. `data` is valid until the index is modified or unloaded.
+  bool serialize(const char** data, size_t* size, char** error=NULL) const {
+    if (!_built) {
+      set_error_from_string(error, "You can't serialize an index that hasn't been built");
+      return false;
+    }
+    *data = (const char*) _nodes;
+    *size = (size_t) _s * (size_t) _n_nodes;
+    return true;
+  }
+
+  // openTSNE addition. Like load(), but copies the bytes into memory owned by
+  // the index instead of mmapping a file, so no file stays open afterwards.
+  bool deserialize(const char* data, size_t size, char** error=NULL) {
+    if (size == 0) {
+      set_error_from_string(error, "Size of index is zero");
+      return false;
+    } else if (size % _s) {
+      set_error_from_string(error, "Index size is not a multiple of vector size. Ensure you are opening using the same metric you used to create the index.");
+      return false;
+    }
+
+    unload();
+    _nodes = malloc(size);
+    if (_nodes == NULL) {
+      set_error_from_errno(error, "Unable to allocate memory");
+      return false;
+    }
+    memcpy(_nodes, data, size);
+    _n_nodes = (S)(size / _s);
+    _nodes_size = _n_nodes;
+
+    // Find the roots the same way load() does
+    _roots.clear();
+    S m = -1;
+    for (S i = _n_nodes - 1; i >= 0; i--) {
+      S k = _get(i)->n_descendants;
+      if (m == -1 || k == m) {
+        _roots.push_back(i);
+        m = k;
+      } else {
+        break;
+      }
+    }
+    if (_roots.size() > 1 && _get(_roots.front())->children[0] == _get(_roots.back())->children[0])
+      _roots.pop_back();
+    _loaded = true;
+    _built = true;
+    _n_items = m;
+    if (_verbose) showUpdate("found %lu roots with degree %d\n", _roots.size(), m);
+    return true;
   }
 
   void reinitialize() {
