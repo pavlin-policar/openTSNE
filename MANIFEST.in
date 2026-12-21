@@ -1,5 +1,6 @@
 recursive-include openTSNE/ *.py *.h *.c *.cpp *.pyx *.pxd
 
+recursive-include openTSNE/dependencies/h2pack LICENSE README.md
 include LICENSE
 include README.rst
 include docs/source/images/macosko_2015.png
