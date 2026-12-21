@@ -57,8 +57,112 @@ cdef extern from *:
         }
         return granted;
     }
+
+    /* Kernel rows. A power, a logarithm or an exponential per matrix entry is what the
+       kernels cost once dof is not 1, and one call of the math library per entry is
+       several times slower than a vector routine. */
+    #include <math.h>
+    #ifdef __APPLE__
+    /* Accelerate's vForce takes whole arrays. H2Pack's own kernel reaches pow() one
+       entry at a time on NEON, so on Apple platforms these rows also stand in for it. */
+    #include <Accelerate/Accelerate.h>
+    #define H2_OWN_POWER_ROWS 1
+    #else
+    /* Elsewhere these rows call the math library once per entry: the compiler turns a
+       loop over log, exp or pow into vector calls only under -ffast-math. H2Pack's
+       kernel has a vector pow() where the build enables AVX, so it keeps K. Measured on
+       x86-64 without AVX: K takes the same time either way. */
+    #define H2_OWN_POWER_ROWS 0
+    #endif
+    #define H2_CHUNK 256
+
+    /* x[j] = c |p - q_j|² for the point p = i of coord0 and the n points q_j from j0
+       on of coord1; coordinates are dimension-major */
+    static inline void h2_scaled_r2(const double *coord0, int ld0, int i, const double *coord1,
+                                    int ld1, int j0, int n, int dim, double c, double *x) {
+        const double px = coord0[i], py = coord0[ld0 + i];
+        const double *x1 = coord1 + j0, *y1 = coord1 + ld1 + j0;
+        if (dim == 2) {
+            #pragma omp simd
+            for (int j = 0; j < n; j++) {
+                const double dx = px - x1[j], dy = py - y1[j];
+                x[j] = c * (dx * dx + dy * dy);
+            }
+        } else {
+            const double pz = coord0[2 * ld0 + i];
+            const double *z1 = coord1 + 2 * ld1 + j0;
+            #pragma omp simd
+            for (int j = 0; j < n; j++) {
+                const double dx = px - x1[j], dy = py - y1[j], dz = pz - z1[j];
+                x[j] = c * (dx * dx + dy * dy + dz * dz);
+            }
+        }
+    }
+
+    /* out[j] = (1 + x[j])^a for x >= 0, n <= H2_CHUNK */
+    static inline void h2_power_row(const double *x, int n, double a, double *out) {
+    #ifdef __APPLE__
+        double t[H2_CHUNK];
+        vvlog1p(t, x, &n);
+        for (int j = 0; j < n; j++) t[j] *= a;
+        vvexp(out, t, &n);
+    #else
+        #pragma omp simd
+        for (int j = 0; j < n; j++) out[j] = pow(1.0 + x[j], a);
+    #endif
+    }
+
+    /* out[j] = q g at x[j] = r² / dof, with q = (1 + x)^-dof and
+       g = log(1 + x) - x / (1 + x), n <= H2_CHUNK. Below x = 1e-3, g is the series of
+       `_mval`: the difference of its two terms leaves x²/2 */
+    static inline void h2_dof_row(const double *x, int n, double dof, int unit, double *out) {
+        double t[H2_CHUNK], q[H2_CHUNK];
+    #ifdef __APPLE__
+        vvlog1p(t, x, &n);
+        if (!unit) {
+            for (int j = 0; j < n; j++) q[j] = -dof * t[j];
+            vvexp(q, q, &n);
+        }
+    #else
+        #pragma omp simd
+        for (int j = 0; j < n; j++) t[j] = log(1.0 + x[j]);
+        if (!unit) {
+            #pragma omp simd
+            for (int j = 0; j < n; j++) q[j] = exp(-dof * t[j]);
+        }
+    #endif
+        if (unit) {
+            for (int j = 0; j < n; j++) q[j] = 1.0 / (1.0 + x[j]);
+        }
+        #pragma omp simd
+        for (int j = 0; j < n; j++) {
+            const double v = x[j];
+            const double series = v * v * (0.5 - v * (2.0 / 3.0 - v * (0.75 - v * 0.8)));
+            out[j] = q[j] * (v < 1e-3 ? series : t[j] - v / (1.0 + v));
+        }
+    }
+
+    /* The n0 x n1 block of (1 + c r²)^a, or with dof_kernel of M, into mat */
+    static void h2_kernel_rows(const double *coord0, int ld0, int n0, const double *coord1, int ld1,
+                               int n1, int dim, int dof_kernel, int unit, double c, double a,
+                               double dof, double *mat, int ldm) {
+        double x[H2_CHUNK];
+        for (int i = 0; i < n0; i++) {
+            double *row = mat + (size_t) i * ldm;
+            for (int j0 = 0; j0 < n1; j0 += H2_CHUNK) {
+                const int n = n1 - j0 < H2_CHUNK ? n1 - j0 : H2_CHUNK;
+                h2_scaled_r2(coord0, ld0, i, coord1, ld1, j0, n, dim, c, x);
+                if (dof_kernel) h2_dof_row(x, n, dof, unit, row + j0);
+                else h2_power_row(x, n, a, row + j0);
+            }
+        }
+    }
     """
     int granted_threads(int requested) nogil
+    int H2_OWN_POWER_ROWS
+    void h2_kernel_rows(const double *coord0, int ld0, int n0, const double *coord1, int ld1,
+                        int n1, int dim, bint dof_kernel, bint unit, double c, double a,
+                        double dof, double *mat, int ldm) nogil
 
 # Box widths covered by the proxy-point file, and the number of proxy-point sets an
 # evaluator keeps in memory, as in the reference
@@ -152,7 +256,12 @@ cdef void _kernel_eval(
     cdef double *row
     cdef double x0_i, y0_i, z0_i, dx, dy, dz, d
     cdef int i, j
-    if p.kind == KERNEL_DOF_GRAD:
+    if p.kind == KERNEL_DOF_GRAD or (H2_OWN_POWER_ROWS and not p.unit):
+        h2_kernel_rows(coord0, ld0, n0, coord1, ld1, n1, p.pt_dim, p.kind == KERNEL_DOF_GRAD,
+                       p.unit, p.quad[0], p.quad[1], p.dof, mat, ldm)
+    elif p.unit:
+        # (1 + r^2)^-2 by one divide: H2Pack's quadratic kernel goes through pow(),
+        # which on NEON without SLEEF is a scalar log/exp per entry
         for i in range(n0):
             row = mat + <size_t> i * ldm
             x0_i = x0[i]
@@ -161,26 +270,16 @@ cdef void _kernel_eval(
                 for j in range(n1):
                     dx = x0_i - x1[j]
                     dy = y0_i - y1[j]
-                    row[j] = _mval(p, dx * dx + dy * dy)
+                    d = 1.0 + dx * dx + dy * dy
+                    row[j] = 1.0 / (d * d)
             else:
                 z0_i = z0[i]
                 for j in range(n1):
                     dx = x0_i - x1[j]
                     dy = y0_i - y1[j]
                     dz = z0_i - z1[j]
-                    row[j] = _mval(p, dx * dx + dy * dy + dz * dz)
-    elif p.pt_dim == 2 and p.unit:
-        # (1 + r^2)^-2 by one divide: H2Pack's quadratic kernel goes through pow(),
-        # which on NEON without SLEEF is a scalar log/exp per entry
-        for i in range(n0):
-            row = mat + <size_t> i * ldm
-            x0_i = x0[i]
-            y0_i = y0[i]
-            for j in range(n1):
-                dx = x0_i - x1[j]
-                dy = y0_i - y1[j]
-                d = 1.0 + dx * dx + dy * dy
-                row[j] = 1.0 / (d * d)
+                    d = 1.0 + dx * dx + dy * dy + dz * dz
+                    row[j] = 1.0 / (d * d)
     elif p.pt_dim == 2:
         Quadratic_2D_eval_intrin_t(coord0, ld0, n0, coord1, ld1, n1, <const void *> p.quad, mat, ldm)
     else:
