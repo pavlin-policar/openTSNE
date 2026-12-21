@@ -159,6 +159,13 @@ So clearly, increasing the number of interpolation points can be problematic, so
 
 By shifting most of the computation onto the interpolation points, we have effectively made the computational complexity dependent on the number of interpolation points :math:`p` rather than :math:`N`. The computational complexity, therefore, reduces to :math:`\mathcal{O}(N)` with respect to :math:`N`.
 
+.. _h2:
+
+H2-matrix t-SNE
+~~~~~~~~~~~~~~~
+
+The third approximation, used with ``negative_gradient_method="h2"``, treats the repulsive forces as products of the matrix of all pairwise kernel values with a few vectors [4]_. As in Barnes-Hut, the embedding is partitioned into a tree of boxes. The interactions between well-separated boxes are compressed into low-rank blocks with nested bases, each box's basis built from those of its children, which makes the matrix an :math:`\mathcal{H}^2` matrix and lets the products run in :math:`\mathcal{O}(N)` time. The ``h2_tol`` parameter sets the relative accuracy to which the blocks are compressed: lower values give more accurate forces at the cost of longer runtime.
+
 Optimization
 ------------
 
@@ -209,3 +216,5 @@ References
 .. [2] Van der Maaten, Laurens. `“Accelerating t-SNE using tree-based algorithms” <http://www.jmlr.org/papers/volume15/vandermaaten14a/vandermaaten14a.pdf>`__, Journal of Machine Learning Research (2014).
 
 .. [3] Linderman, George C., et al. `"Fast interpolation-based t-SNE for improved visualization of single-cell RNA-seq data" <https://www.nature.com/articles/s41592-018-0308-4>`__, Nature Methods (2019).
+
+.. [4] Xing, Xin. `“h2-tsne: Linear-Time t-SNE via H² Matrix-Vector Multiplication” <https://arxiv.org/abs/2612.14547>`__, arXiv:2612.14547 (2026).

@@ -3,7 +3,7 @@ openTSNE
 
 |Build Status| |ReadTheDocs Badge| |License Badge|
 
-openTSNE is a modular Python implementation of t-Distributed Stochasitc Neighbor Embedding (t-SNE) [1]_, a popular dimensionality-reduction algorithm for visualizing high-dimensional data sets. openTSNE incorporates the latest improvements to the t-SNE algorithm, including the ability to add new data points to existing embeddings [2]_, massive speed improvements [3]_ [4]_ [5]_, enabling t-SNE to scale to millions of data points and various tricks to improve global alignment of the resulting visualizations [6]_.
+openTSNE is a modular Python implementation of t-Distributed Stochasitc Neighbor Embedding (t-SNE) [1]_, a popular dimensionality-reduction algorithm for visualizing high-dimensional data sets. openTSNE incorporates the latest improvements to the t-SNE algorithm, including the ability to add new data points to existing embeddings [2]_, massive speed improvements [3]_ [4]_ [5]_ [8]_, enabling t-SNE to scale to millions of data points and various tricks to improve global alignment of the resulting visualizations [6]_.
 
 .. figure:: docs/source/images/macosko_2015.png
    :alt: Macosko 2015 mouse retina t-SNE embedding
@@ -109,7 +109,7 @@ If you make use of openTSNE for your work we would appreciate it if you would ci
         url={https://www.jstatsoft.org/index.php/jss/article/view/v109i03}
     }
     
-openTSNE implements two efficient algorithms for t-SNE. Please consider citing the original authors of the algorithm that you use. If you use FIt-SNE (default), then the citation is [5]_ below, but if you use Barnes-Hut the citations are [3]_ and [4]_.
+openTSNE implements three efficient algorithms for t-SNE. Please consider citing the original authors of the algorithm that you use. If you use FIt-SNE (default), then the citation is [5]_ below, if you use Barnes-Hut the citations are [3]_ and [4]_, and if you use H2 (``negative_gradient_method="h2"``) the citation is [8]_.
 
 
 References
@@ -131,6 +131,8 @@ References
     individual cells using nanoliter droplets.”
     <https://www.sciencedirect.com/science/article/pii/S0092867415005498>`__
     Cell 161.5 (2015): 1202-1214.
+.. [8] Xing, Xin. `“h2-tsne: Linear-Time t-SNE via H² Matrix-Vector Multiplication.”
+    <https://arxiv.org/abs/2612.14547>`__ arXiv preprint arXiv:2612.14547 (2026).
 
 .. |Build Status| image:: https://dev.azure.com/pavlingp/openTSNE/_apis/build/status/Test?branchName=master
    :target: https://dev.azure.com/pavlingp/openTSNE/_build/latest?definitionId=1&branchName=master
