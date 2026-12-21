@@ -78,15 +78,16 @@ def _replace_failed_neighbors(indices, distances, failed, random_state, verbose,
 
 
 def _mark_missing_neighbors(indices, distances, n_samples, library, skip=None):
-    """Mark the neighbors an NN-descent search did not find.
+    """Mark the neighbors a nearest neighbor search did not find.
 
-    A search cannot leave the component of the search graph it starts in, so
-    it finds fewer than ``k`` neighbors for points in components of fewer than
-    ``k`` points. The slots it cannot fill have an infinite distance. rinnd
-    leaves their index at ``-1``; pynndescent maps it through its vertex
-    order, which turns it into a copy of a valid index. Entries with an index
-    outside the data or a non-finite distance, and repeats of an index listed
-    earlier in the row, are therefore treated as missing.
+    Entries with an index outside the data or a non-finite distance, and
+    repeats of an index listed earlier in the row, are treated as missing.
+    Repeats come from NN-descent searches. Such a search cannot leave the
+    component of the search graph it starts in, so it finds fewer than ``k``
+    neighbors for points in components of fewer than ``k`` points. The slots
+    it cannot fill have an infinite distance. rinnd leaves their index at
+    ``-1``; pynndescent maps it through its vertex order, which turns it into
+    a copy of a valid index.
 
     Missing neighbors get index ``-1`` and distance ``inf`` and are moved
     after the neighbors that were found, which keep their order. The rows of
@@ -388,13 +389,15 @@ class Annoy(KNNIndex):
 
         # Return the nearest neighbors in the training set, which include the
         # query points themselves
-        distances = np.zeros((N, k + 1))
-        indices = np.zeros((N, k + 1)).astype(int)
+        # Annoy can return fewer neighbors than requested; the slots it does
+        # not fill stay missing
+        distances = np.full((N, k + 1), np.inf)
+        indices = np.full((N, k + 1), -1)
 
         def getnns(i):
-            indices[i], distances[i] = self.index.get_nns_by_item(
-                i, k + 1, include_distances=True
-            )
+            nns, dists = self.index.get_nns_by_item(i, k + 1, include_distances=True)
+            indices[i, :len(nns)] = nns
+            distances[i, :len(nns)] = self._convert_distances(np.asarray(dists))
 
         if self.n_jobs == 1:
             for i in range(N):
@@ -408,7 +411,8 @@ class Annoy(KNNIndex):
 
         timer.__exit__()
 
-        return _exclude_self(indices, self._convert_distances(distances))
+        indices, distances = _exclude_self(indices, distances)
+        return _mark_missing_neighbors(indices, distances, N, "annoy")
 
     def query(self, query, k):
         timer = utils.Timer(
@@ -419,13 +423,15 @@ class Annoy(KNNIndex):
         timer.__enter__()
 
         N = query.shape[0]
-        distances = np.zeros((N, k))
-        indices = np.zeros((N, k)).astype(int)
+        distances = np.full((N, k), np.inf)
+        indices = np.full((N, k), -1)
 
         def getnns(i):
-            indices[i], distances[i] = self.index.get_nns_by_vector(
+            nns, dists = self.index.get_nns_by_vector(
                 query[i], k, include_distances=True
             )
+            indices[i, :len(nns)] = nns
+            distances[i, :len(nns)] = self._convert_distances(np.asarray(dists))
 
         if self.n_jobs == 1:
             for i in range(N):
@@ -439,7 +445,7 @@ class Annoy(KNNIndex):
 
         timer.__exit__()
 
-        return indices, self._convert_distances(distances)
+        return _mark_missing_neighbors(indices, distances, self.n_samples, "annoy")
 
     def _convert_distances(self, distances):
         """Convert distances reported by Annoy to the scale of the metric."""
@@ -1109,13 +1115,16 @@ class PrecomputedNeighbors(KNNIndex):
         A N x K matrix containing the distances to from data point i to its k
         nearest neighbors.
 
-    A neighbor that was not found is marked with index ``-1`` and distance
-    ``inf``, as in :meth:`KNNIndex.build`.
+    A neighbor that was not found can be given index ``-1`` or a non-finite
+    distance. It is then marked with both, index ``-1`` and distance ``inf``,
+    and moved to the end of its row, as in :meth:`KNNIndex.build`.
 
     """
     def __init__(self, neighbors, distances):
-        self.distances, self.indices = distances, neighbors
         self.n_samples = neighbors.shape[0]
+        self.indices, self.distances = _mark_missing_neighbors(
+            neighbors, distances, self.n_samples, "PrecomputedNeighbors"
+        )
         self.k = neighbors.shape[1]
 
     def build(self):

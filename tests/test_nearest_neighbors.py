@@ -1085,3 +1085,78 @@ class TestNNDescentMissingNeighbors(unittest.TestCase):
 
         indices, distances = knn_index.query(x[400:], 60)
         check_neighbor_lists(self, x, x[400:], indices, distances, exclude_self=False)
+
+
+class TestAnnoyMissingNeighbors(unittest.TestCase):
+    """Annoy can return fewer neighbors than requested."""
+
+    def test_short_results_are_marked(self):
+        from openTSNE.dependencies.annoy import AnnoyIndex
+
+        class ShortAnnoyIndex:
+            """Returns five neighbors fewer than requested for the first ten
+            points and for every query."""
+
+            def __init__(self, *args):
+                self.index = AnnoyIndex(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.index, name)
+
+            def get_nns_by_item(self, i, n, include_distances):
+                nns, dists = self.index.get_nns_by_item(
+                    i, n, include_distances=include_distances
+                )
+                return (nns[:n - 5], dists[:n - 5]) if i < 10 else (nns, dists)
+
+            def get_nns_by_vector(self, v, n, include_distances):
+                nns, dists = self.index.get_nns_by_vector(
+                    v, n, include_distances=include_distances
+                )
+                return nns[:n - 5], dists[:n - 5]
+
+        x = check_random_state(0).normal(size=(200, 5))
+        with patch("openTSNE.dependencies.annoy.AnnoyIndex", ShortAnnoyIndex):
+            knn_index = nearest_neighbors.Annoy(x, 20, random_state=0)
+            indices, distances = knn_index.build()
+            query_indices, query_distances = knn_index.query(x[:30], 20)
+
+        check_neighbor_lists(self, x, x, indices, distances, exclude_self=True)
+        n_found = np.sum(indices >= 0, axis=1)
+        np.testing.assert_array_equal(n_found[:10], 15)
+        np.testing.assert_array_equal(n_found[10:], 20)
+
+        check_neighbor_lists(
+            self, x, x[:30], query_indices, query_distances, exclude_self=False
+        )
+        np.testing.assert_array_equal(np.sum(query_indices >= 0, axis=1), 15)
+
+
+class TestPrecomputedNeighborsMissingNeighbors(unittest.TestCase):
+    def test_missing_neighbors_are_marked(self):
+        x = check_random_state(0).normal(size=(50, 5))
+        d = squareform(pdist(x))
+        np.fill_diagonal(d, np.inf)
+        neighbors = np.argsort(d, axis=1)[:, :10]
+        distances = np.take_along_axis(d, neighbors, axis=1)
+
+        given_neighbors, given_distances = neighbors.copy(), distances.copy()
+        # Missing neighbors marked by index, with a finite distance
+        given_neighbors[:5, 3] = -1
+        given_distances[:5, 3] = 0
+        # Missing neighbors marked by distance only
+        given_distances[5:10, 6] = np.nan
+
+        knn_index = nearest_neighbors.PrecomputedNeighbors(
+            given_neighbors, given_distances
+        )
+        indices, dists = knn_index.build()
+
+        expected = np.ones_like(neighbors, dtype=bool)
+        expected[:5, 3] = expected[5:10, 6] = False
+        for i in range(50):
+            n_found = np.sum(expected[i])
+            np.testing.assert_array_equal(indices[i, :n_found], neighbors[i, expected[i]])
+            np.testing.assert_array_equal(dists[i, :n_found], distances[i, expected[i]])
+            np.testing.assert_array_equal(indices[i, n_found:], -1)
+            np.testing.assert_array_equal(dists[i, n_found:], np.inf)
