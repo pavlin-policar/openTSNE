@@ -662,6 +662,7 @@ cpdef tuple estimate_negative_gradient_bh(
             dof,
             &alpha_grad_neg_i[i],
             compute_dof_grad,
+            tree.tolerance,
         )
 
     # Aggregate sum_Q from all points
@@ -694,14 +695,15 @@ cdef void _estimate_negative_gradient_single(
     double dof,
     double *alpha_grad_neg,
     bint compute_dof_grad,
+    double tolerance,
 ) noexcept nogil:
-    # Make sure that we spend no time on empty nodes or simple self-interactions
-    if node.num_points == 0 or node.is_leaf and is_close(node, point, EPSILON):
+    # Make sure that we spend no time on empty nodes
+    if node.num_points == 0:
         return
 
     cdef:
         double distance = EPSILON
-        double q_ij, qij_term, tmp, b
+        double q_ij, qij_term, z_term, tmp, b
         double grad_coeff
         Py_ssize_t d
 
@@ -725,7 +727,21 @@ cdef void _estimate_negative_gradient_single(
 
         qij_term = q_ij * node.num_points
 
-        sum_Q[0] += qij_term
+        # A leaf whose center of mass lies within the tree's tolerance of the
+        # point holds the point itself, together with any points that coincide
+        # with it. The point's pairing with itself is not part of sum_Q or of
+        # the dof gradient, so only the other num_points - 1 count there. The
+        # force needs no such correction: the point's own term, point - point,
+        # is zero, so num_points * (point - center of mass) is already the sum
+        # over the others. Points embedded against a reference tree are not in
+        # it, and one within the tolerance of a reference leaf is taken for one
+        # of its points.
+        if node.is_leaf and is_close(node, point, tolerance):
+            z_term = q_ij * (node.num_points - 1)
+        else:
+            z_term = qij_term
+
+        sum_Q[0] += z_term
 
         # Compute the gradient contribution
         if dof != 1:
@@ -740,7 +756,7 @@ cdef void _estimate_negative_gradient_single(
         # Compute the negative alpha gradient contribution (only when needed
         # for dof learning — this adds a log + two divides per visited node).
         if compute_dof_grad:
-            alpha_grad_neg[0] += qij_term * dof_grad_g(distance, dof)
+            alpha_grad_neg[0] += z_term * dof_grad_g(distance, dof)
 
         return
 
@@ -755,6 +771,7 @@ cdef void _estimate_negative_gradient_single(
             dof,
             alpha_grad_neg,
             compute_dof_grad,
+            tolerance,
         )
 
 

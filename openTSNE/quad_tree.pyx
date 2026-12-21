@@ -37,6 +37,7 @@ cimport numpy as cnp
 cnp.import_array()
 import numpy as np
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from libc.float cimport DBL_EPSILON, DBL_MIN
 
 
 cdef extern from "math.h":
@@ -71,25 +72,32 @@ cdef Py_ssize_t get_child_idx_for(Node * node, double * point) noexcept nogil:
 
 
 cdef inline void update_center_of_mass(Node * node, double * point) noexcept nogil:
+    # The running mean moves the center of mass towards the point rather than
+    # recomputing it from the sum: the result lies between the old center and
+    # the point, give or take an ulp, so the center of mass stays within the
+    # range of the points it summarizes instead of drifting with every update.
+    # Adding a point equal to the center leaves it unchanged, however many
+    # copies arrive.
     cdef Py_ssize_t d
     for d in range(node.n_dims):
-        node.center_of_mass[d] = (node.center_of_mass[d] * node.num_points + point[d]) / (node.num_points + 1)
+        node.center_of_mass[d] += (point[d] - node.center_of_mass[d]) / (node.num_points + 1)
     node.num_points += 1
 
 
-cdef void add_point_to(Node * node, double * point):
+cdef void add_point_to(Node * node, double * point, double tolerance):
     # The point must lie inside the node's bounding box. The descent terminates
     # because each child box is half the size of its parent and still contains
     # the point, so the box eventually shrinks around it. For a point outside
     # the box, every child is equally far from it and the descent never ends.
 
-    # If the node is a leaf node and empty, we're done. A point within 1e-6 of
-    # a leaf's points joins that leaf instead of splitting it, which bounds the
-    # depth of the tree when points coincide; 1e-6 is effectively the minimum
-    # size that a node can take. Only leaves take points in: an internal node
-    # that kept one would count it in its own total but in none of its
-    # children, and the point would be lost whenever the node is opened.
-    if node.is_leaf and (node.num_points == 0 or is_close(node, point, 1e-6)):
+    # If the node is a leaf node and empty, we're done. A point within the
+    # tree's tolerance of a leaf's center of mass joins that leaf instead of
+    # splitting it. A leaf narrower than the tolerance therefore never splits,
+    # which bounds the depth of the tree when points coincide. Only leaves take
+    # points in: an internal node that kept one would count it in its own total
+    # but in none of its children, and the point would be lost whenever the
+    # node is opened.
+    if node.is_leaf and (node.num_points == 0 or is_close(node, point, tolerance)):
         update_center_of_mass(node, point)
         return
 
@@ -111,7 +119,7 @@ cdef void add_point_to(Node * node, double * point):
     # Finally, once the node is properly split, insert the new point into the
     # corresponding child
     child_index = get_child_idx_for(node, point)
-    add_point_to(&node.children[child_index], point)
+    add_point_to(&node.children[child_index], point, tolerance)
 
 
 cdef void split_node(Node * node):
@@ -192,12 +200,23 @@ cdef class QuadTree:
 
             double[:] center = np.zeros(n_dim)
             double length = 0
+            double max_abs = 0
             Py_ssize_t d, i
 
         for d in range(n_dim):
             center[d] = (x_max[d] + x_min[d]) / 2
             if x_max[d] - x_min[d] > length:
                 length = x_max[d] - x_min[d]
+            max_abs = max(max_abs, fabs(x_min[d]), fabs(x_max[d]))
+
+        # Points closer than the tolerance in every coordinate share a leaf.
+        # It scales with the layout, so the tree resolves a layout spanning
+        # 1e-3 as finely as one spanning 1e3, and a leaf splits at most about
+        # 30 times before it is narrower than the tolerance. Below 64 ulps of
+        # the coordinates the box centers can no longer be computed reliably, so
+        # the tolerance never goes below that, and never to zero, which would
+        # leave identical points at the origin splitting forever.
+        self.tolerance = max(1e-9 * length, 64 * DBL_EPSILON * max_abs, DBL_MIN)
 
         self.root = Node()
         init_node(&self.root, n_dim, &center[0], length)
@@ -207,7 +226,7 @@ cdef class QuadTree:
         # length above can leave an extreme point a fraction of an ulp outside
         # the very box it defines.
         for i in range(data.shape[0]):
-            add_point_to(&self.root, &data[i, 0])
+            add_point_to(&self.root, &data[i, 0], self.tolerance)
 
     cpdef void add_points(self, double[:, ::1] points):
         """Insert points into the tree.
@@ -234,7 +253,7 @@ cdef class QuadTree:
                 raise_out_of_bounds(&self.root, &points[i, 0])
 
         for i in range(points.shape[0]):
-            add_point_to(&self.root, &points[i, 0])
+            add_point_to(&self.root, &points[i, 0], self.tolerance)
 
     cpdef void add_point(self, double[::1] point):
         """Insert a single point into the tree.
@@ -254,7 +273,7 @@ cdef class QuadTree:
 
         if not is_in_bounds(&self.root, &point[0]):
             raise_out_of_bounds(&self.root, &point[0])
-        add_point_to(&self.root, &point[0])
+        add_point_to(&self.root, &point[0], self.tolerance)
 
     def __dealloc__(self):
         delete_node(&self.root)

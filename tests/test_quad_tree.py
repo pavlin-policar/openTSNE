@@ -1,7 +1,11 @@
+import os
+import subprocess
+import sys
 import unittest
 
 import numpy as np
 
+import openTSNE
 from openTSNE import _tsne
 from openTSNE.quad_tree import QuadTree
 
@@ -127,26 +131,35 @@ class TestBarnesHutAgainstAllPairs(unittest.TestCase):
     must reach a leaf and stay counted there, also when it lies within the
     tree's duplicate threshold of other points or of a node's center of mass.
 
-    The force is compared before the normalization by Z, which also depends on
-    how a point's own leaf is told apart from the others.
+    Z must leave out each point's pairing with itself, also when other points
+    share its leaf, and count every other pair.
 
     """
 
     @staticmethod
-    def all_pairs_force(y, dof):
-        """sum_j b_ij^-(dof + 1) (y_i - y_j), b_ij = 1 + |y_i - y_j|^2 / dof."""
+    def all_pairs(y, dof):
+        """The force sum_j w_ij / b_ij (y_i - y_j) and Z = sum_{i != j} w_ij,
+        where b_ij = 1 + |y_i - y_j|^2 / dof and w_ij = b_ij^-dof."""
         diff = y[:, None, :] - y[None, :, :]
         b = 1 + (diff ** 2).sum(axis=2) / dof
-        return np.einsum("ij,ijd->id", b ** (-dof - 1), diff)
+        w = b ** -dof
+        # The diagonal entries of w are exactly 1
+        return np.einsum("ij,ijd->id", w / b, diff), w.sum() - len(y)
 
     @staticmethod
-    def bh_force(y, dof):
+    def bh(y, dof):
         gradient = np.zeros_like(y)
         sum_q, _ = _tsne.estimate_negative_gradient_bh(
             QuadTree(y), y, gradient, theta=0, dof=dof
         )
-        # The gradient is the negative of the force, divided by sum_q + EPSILON
-        return -gradient * (sum_q + np.finfo(float).eps)
+        return gradient, sum_q
+
+    def cases(self):
+        for n_dims in (1, 2, 3):
+            for name, y in self.layouts(n_dims):
+                y = np.ascontiguousarray(y)
+                for dof in (1, 0.7):
+                    yield dict(n_dims=n_dims, layout=name, dof=dof), y, dof
 
     def layouts(self, n_dims):
         rs = np.random.RandomState(0)
@@ -157,16 +170,62 @@ class TestBarnesHutAgainstAllPairs(unittest.TestCase):
         duplicates = np.repeat(sites, rs.randint(1, 5, 300), axis=0)
         yield "duplicates", rs.permutation(duplicates)
 
-    def test_theta_zero_matches_all_pairs(self):
-        for n_dims in (1, 2, 3):
-            for name, y in self.layouts(n_dims):
-                y = np.ascontiguousarray(y)
-                for dof in (1, 0.7):
-                    with self.subTest(n_dims=n_dims, layout=name, dof=dof):
-                        expected = self.all_pairs_force(y, dof)
-                        actual = self.bh_force(y, dof)
-                        error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
-                        self.assertLess(error, 1e-10)
+    def test_theta_zero_force_matches_all_pairs(self):
+        for params, y, dof in self.cases():
+            with self.subTest(**params):
+                expected, _ = self.all_pairs(y, dof)
+                gradient, sum_q = self.bh(y, dof)
+                # The gradient is the negative of the force, divided by sum_q + EPSILON
+                actual = -gradient * (sum_q + np.finfo(float).eps)
+                error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+                self.assertLess(error, 1e-10)
+
+    def test_theta_zero_z_and_gradient_match_all_pairs(self):
+        for params, y, dof in self.cases():
+            with self.subTest(**params):
+                force, z = self.all_pairs(y, dof)
+                gradient, sum_q = self.bh(y, dof)
+                self.assertLess(abs(sum_q / z - 1), 1e-10)
+                expected = -force / z
+                error = np.linalg.norm(gradient - expected) / np.linalg.norm(expected)
+                self.assertLess(error, 1e-10)
+
+
+class TestQuadTreeCoincidentPoints(unittest.TestCase):
+    """Coincident points must end up in one leaf instead of splitting it again
+    and again. When all points coincide, the root box has no extent and cannot
+    separate anything, so the tree terminates only if each new copy is judged
+    close to the center of mass the earlier copies left behind.
+
+    A runaway split overflows the stack and kills the process, so each tree is
+    built in a subprocess.
+
+    """
+
+    def build_in_subprocess(self, value, n_points, n_dims):
+        package_root = os.path.dirname(os.path.dirname(openTSNE.__file__))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (package_root, env.get("PYTHONPATH")) if p
+        )
+        code = (
+            "import numpy as np\n"
+            "from openTSNE.quad_tree import QuadTree\n"
+            f"QuadTree(np.full(({n_points}, {n_dims}), {value!r}))\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, timeout=120
+        )
+
+    def test_many_identical_points(self):
+        # Enough copies that a running mean of the form (c * n + p) / (n + 1)
+        # drifts by thousands of ulps away from p. 1e9 + 0.3 has an ulp above
+        # 1e-7, so any absolute threshold of 1e-6 is only a few ulps there.
+        for value in (3.7, 12345.678, 1e9 + 0.3):
+            for n_dims in (1, 2, 3):
+                with self.subTest(value=value, n_dims=n_dims):
+                    result = self.build_in_subprocess(value, 200_000, n_dims)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode()[-2000:])
 
 
 if __name__ == "__main__":

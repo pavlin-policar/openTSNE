@@ -23,5 +23,7 @@ cdef bint is_close(Node * node, double * point, double eps) noexcept nogil
 
 cdef class QuadTree:
     cdef Node root
+    # Points closer than this in every coordinate share a leaf
+    cdef double tolerance
     cpdef void add_points(self, double[:, ::1] points)
     cpdef void add_point(self, double[::1] point)
