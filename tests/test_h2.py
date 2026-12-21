@@ -4,6 +4,7 @@ from importlib.util import find_spec
 import subprocess
 import sys
 import unittest
+import warnings
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -75,11 +76,48 @@ class TestH2(unittest.TestCase):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d))
                     expected, z = exact(y, dof)
-                    force, actual_z, _, _, compressed = objective.repulsion(y)
+                    force, actual_z, _, compressed = objective.repulsion(y)
                     self.assertEqual(compressed, n >= 2000)
                     limit = 0.02 if compressed else 1e-11
                     self.assertLess(abs(actual_z / z - 1), limit)
                     self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), limit)
+
+    def test_spread_out_and_shifted_layouts(self):
+        # Neither the self term of a point, which dwarfs the rest of its row once the
+        # points are far apart, nor the distance from the origin may cost accuracy
+        y = np.random.default_rng(42).normal(size=(2100, 2))
+        objective = _h2.H2Objective(2)
+        for scale, shift in [(1e3, 0), (1e6, 0), (1e12, 0), (16, 1e6), (16, -1e9)]:
+            with self.subTest(scale=scale, shift=shift):
+                coords = y * scale + shift
+                expected, z = exact(coords)
+                force, actual_z, s, compressed = objective.repulsion(coords)
+                self.assertTrue(compressed)
+                self.assertGreater(s.min(), 0)
+                self.assertLess(abs(actual_z / z - 1), 0.02)
+                self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.02)
+
+    def test_rounding_loss_raises(self):
+        # Two tight groups a billion apart: the differences behind the force and Z
+        # have no digits left, and a wrong result must not pass for a right one
+        y = np.random.default_rng(42).normal(size=(2100, 2))
+        y[:1050] += 1e9
+        with self.assertRaisesRegex(RuntimeError, "rounding"):
+            _h2.H2Objective(2).repulsion(y)
+
+    def test_sums_over_all_pairs_warn(self):
+        y = np.random.default_rng(42).normal(size=(4200, 2))
+        y[:2048] = 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            self.assertTrue(_h2.H2Objective(2).repulsion(y)[3])
+        y[:2049] = 0
+        expected, z = exact(y)
+        with self.assertWarnsRegex(RuntimeWarning, "all pairs"):
+            force, actual_z, _, compressed = _h2.H2Objective(2).repulsion(y)
+        self.assertFalse(compressed)
+        self.assertLess(abs(actual_z / z - 1), 1e-11)
+        self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 1e-11)
 
     def test_gradient_and_kl_at_fixed_coordinates(self):
         y = embedding()

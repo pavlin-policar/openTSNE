@@ -3,6 +3,11 @@
 Run `python benchmarks/h2/compare.py PATH_TO_CHECKOUT` with openTSNE installed.
 The reference runs in a separate process with the same BLAS and strict floating
 point arithmetic. The comparison covers fresh forces, not optimizer schedules.
+
+Run it from the root of the openTSNE checkout, or with openTSNE installed. The two
+agree to rounding, not bit for bit: openTSNE leaves the self term out of its sums
+and centers the coordinates, where the reference adds the self term and subtracts
+it again. Up to that change (openTSNE 3cbe428) every value was identical.
 """
 import ctypes as ct
 import os
@@ -17,6 +22,10 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 PIN = "4afb89c281bef048f1452b943c07ed4cc43ab374"
 REPEATS = 3
+# Largest relative difference from the reference that still counts as rounding. Z and
+# the force get more room: on the spread-out case the reference's own Z is 5e-7 from
+# the sum over all pairs, having subtracted two nearly equal sums.
+TOLERANCE = {'s': 1e-9, 'z': 1e-6, 'force': 1e-6}
 
 
 def build(root, library):
@@ -87,23 +96,28 @@ def compare(directory):
     from openTSNE import _h2
     print('openTSNE', _h2.__file__, 'reference', PIN, flush=True)
     count = failures = 0
+    largest = 0.0
     for name, y, tol in cases():
         evaluator = _h2.H2Objective(y.shape[1], tolerance=tol)
         with np.load(directory / (name + '.npz')) as ref:
+            worst = 0.0
             for i in range(REPEATS):
-                f, z, s, v, used = evaluator.repulsion(y)
+                f, z, s, used = evaluator.repulsion(y)
                 if used != (len(y) >= 2000) or used != ref['used'][i]:
                     raise AssertionError(f'{name}: wrong evaluation path')
-                for key, actual in [('s', s), ('v', v), ('z', z), ('force', f)]:
+                for key, actual in [('s', s), ('z', z), ('force', f)]:
                     expected = ref[key][i]
                     if not np.isfinite(actual).all() or np.shape(actual) != expected.shape:
                         raise AssertionError((name, key))
-                    if np.asarray(actual).tobytes() != expected.tobytes():
-                        print(name, i, key, 'max absolute difference', np.max(np.abs(actual - expected)))
+                    difference = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+                    if not difference <= TOLERANCE[key]:
+                        print(name, i, key, 'relative difference', difference)
                         failures += 1
+                    worst = max(worst, difference)
                     count += 1
-        print(name, 'H2' if used else 'direct', flush=True)
-    print(f'{count} bitwise comparisons, {failures} failures')
+        largest = max(largest, worst)
+        print(f"{name} {'H2' if used else 'direct'}: largest relative difference {worst:.1e}", flush=True)
+    print(f'{count} comparisons, {failures} failures, largest relative difference {largest:.1e}')
     if not count or failures:
         raise SystemExit(1)
 

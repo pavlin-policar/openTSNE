@@ -222,11 +222,18 @@ MM_INLINE void mm_eval_D(H2Pack_p h2, const int node0, const int node1, DTYPE *D
 // Y (n x nv) = W * X (n x nv); X[c] / Y[c] point to the length-n column c, in the
 // caller's original point order. Returns 0 on success, -1 if this H2 matrix is not
 // supported (caller falls back to H2P_matvec).
-int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *const *Y, void **ws_)
+//
+// With skip_diag != 0 the diagonal of W is left out: Y = (W - diag(W)) * X. The diagonal
+// of a kernel matrix can be many orders of magnitude larger than the rest of its row, and
+// a caller that subtracts it from the finished product has already lost the digits of the
+// rest. Needs a matrix built with BD_JIT = 1.
+int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *const *Y,
+                   const int skip_diag, void **ws_)
 {
     if (h2 == NULL || h2->is_HSS != 0 || h2->krnl_dim != 1) return -1;
     const int jit = (h2->BD_JIT != 0);
     if (jit && (h2->krnl_eval == NULL || h2->J_coord == NULL)) return -1;
+    if (skip_diag && !jit) return -1;
 
     const int n            = h2->krnl_mat_size;
     const int n_node       = h2->n_node;
@@ -373,6 +380,10 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
             if (jit) {
                 if (blk == NULL) continue;
                 mm_eval_D(h2, leaf_nodes[i], leaf_nodes[i], blk);
+                if (skip_diag) {
+                    const size_t step = (size_t)h2->D_ncol[i] + 1;
+                    for (int k = 0; k < h2->D_nrow[i]; k++) blk[k * step] = 0;
+                }
                 D = blk;
             } else {
                 D = h2->D_data + h2->D_ptr[i];

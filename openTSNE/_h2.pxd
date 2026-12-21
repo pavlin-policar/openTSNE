@@ -62,5 +62,5 @@ cdef extern from "H2Pack_kernels.h" nogil:
         double *x_out_0, double *x_out_1)
 
 cdef extern from "tsne/tsne_h2pack.h" nogil:
-    int tsne_h2_matmul(H2Pack_p h2, int nv, const double **X, double **Y, void **ws)
+    int tsne_h2_matmul(H2Pack_p h2, int nv, const double **X, double **Y, int skip_diag, void **ws)
     void tsne_h2_matmul_free(void **ws)

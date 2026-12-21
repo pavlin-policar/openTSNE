@@ -1,21 +1,28 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
 """H2 repulsion after Xing (arXiv:2612.14547), adapted from tsne-h2pack.
 
-For fixed degrees of freedom a, K_ij = (1 + ||y_i - y_j||² / a)^(-a-1).
-A single H2 product gives s = K 1 and V = K Y. After removing self terms,
-the repulsion is (y_i s_i - V_i) / Z. The identity q_ij = (1 + r²/a) K_ij
-lets us recover Z = sum q_ij from the same product.
+For fixed degrees of freedom a, K_ij = (1 + ||y_i - y_j||² / a)^(-a-1). A single H2
+product of K without its diagonal gives s = K 1 and V = K Y, and with them the
+repulsion on point i before normalization, g_i = y_i s_i - V_i = sum_j K_ij (y_i - y_j).
+The identity q_ij = (1 + r_ij²/a) K_ij gives the normalization from the same product:
+Z = sum_ij q_ij = sum_i s_i + (2/a) sum_i y_i . g_i.
+
+Both g_i and Z are differences of terms that grow with the distance of the points
+from the origin, so the product runs on coordinates centered on their mean, which
+changes neither. What the differences still lose to rounding is estimated from the
+size of their terms; an evaluation that loses more than the tolerance raises.
 """
 import os
 import tempfile
 import threading
+import warnings
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from libc.stdlib cimport malloc, free
-from libc.math cimport log2, ceil, pow, fabs, isfinite
+from libc.math cimport log2, ceil, pow, fabs, sqrt, isfinite
 from libc.stdio cimport FILE, fopen, fclose, fscanf
 from cython.parallel cimport prange
 cimport openmp
@@ -40,6 +47,21 @@ cdef int MIN_H2_POINTS = 2000
 cdef enum:
     SUM_BLK = 4096
     SUM_NBLK = 256
+    N_SUMS = 5
+# The largest leaf whose dense block a thread may hold (32 MiB)
+cdef int MAX_LEAF_POINTS = 2048
+# Rounding error of the differences behind g_i and Z, relative to the size of their
+# terms. Measured: 1 to 3 units of double precision (2.2e-16)
+cdef double ROUNDING = 8 * 2.220446049250313e-16
+cdef enum:
+    FAILED_NATIVE = -1
+    FAILED_EXTENT = -2
+    FAILED_PROXIES = -3
+_FAILURES = {
+    FAILED_NATIVE: "H2Pack could not build or apply the H2 matrix; it most likely ran out of memory.",
+    FAILED_EXTENT: "H2 requires an embedding of finite extent.",
+    FAILED_PROXIES: "H2Pack could not generate or read the proxy points of the H2 matrix.",
+}
 
 
 ctypedef struct KernelParams:
@@ -110,75 +132,102 @@ cdef inline double _kval(const KernelParams *p, double r2) noexcept nogil:
     return pow(d, p.quad[1])
 
 
-cdef inline void _direct_row(const KernelParams *p, const double *Y, int d, int n, int i,
-                             double *s, double *v) noexcept nogil:
-    """s_i = sum_{j != i} K_ij and v_i = sum_{j != i} K_ij y_j."""
-    cdef int j, k
-    cdef double r2, diff, w, acc_s = 0, acc_v0 = 0, acc_v1 = 0, acc_v2 = 0
+cdef inline void _direct_row(const KernelParams *p, const double *points, int d, int n, int i,
+                             double *s, double *g, double *kr2) noexcept nogil:
+    """s_i = sum_{j != i} K_ij, g_i = sum_{j != i} K_ij (y_i - y_j) and
+    kr2_i = sum_{j != i} K_ij r_ij², term by term: nothing cancels. Unlike the rest of
+    this module, `points` holds one point after the other."""
+    cdef int j
+    cdef const double *y_i = points + <size_t> i * d
+    cdef const double *y_j
+    cdef double r2, w, dx, dy, dz = 0, acc_s = 0, acc_r = 0, acc_g0 = 0, acc_g1 = 0, acc_g2 = 0
     for j in range(n):
         if j == i:
             continue
-        r2 = 0
-        for k in range(d):
-            diff = Y[<size_t> k * n + i] - Y[<size_t> k * n + j]
-            r2 = r2 + diff * diff
+        y_j = points + <size_t> j * d
+        dx = y_i[0] - y_j[0]
+        dy = y_i[1] - y_j[1]
+        r2 = dx * dx + dy * dy
+        if d == 3:
+            dz = y_i[2] - y_j[2]
+            r2 = r2 + dz * dz
         w = _kval(p, r2)
         acc_s = acc_s + w
-        acc_v0 = acc_v0 + w * Y[j]
-        acc_v1 = acc_v1 + w * Y[<size_t> n + j]
-        if d == 3:
-            acc_v2 = acc_v2 + w * Y[<size_t> 2 * n + j]
+        acc_r = acc_r + w * r2
+        acc_g0 = acc_g0 + w * dx
+        acc_g1 = acc_g1 + w * dy
+        acc_g2 = acc_g2 + w * dz
     s[i] = acc_s
-    v[i] = acc_v0
-    v[<size_t> n + i] = acc_v1
+    kr2[i] = acc_r
+    g[i] = acc_g0
+    g[<size_t> n + i] = acc_g1
     if d == 3:
-        v[<size_t> 2 * n + i] = acc_v2
+        g[<size_t> 2 * n + i] = acc_g2
 
 
-cdef inline void _z_block(const double *Y, const double *s, const double *v, int d, int n,
-                          int i_s, int i_e, double *out) noexcept nogil:
+cdef inline void _sum_block(const double *Y, const double *s, double *g, const double *kr2,
+                            int d, int n, int i_s, int i_e, bint direct, double *out) noexcept nogil:
+    """The sums of `_sums` over the points [i_s, i_e)."""
     cdef int i, k
-    cdef double a1 = 0, a2 = 0, a3 = 0, norm2, ydotv, y
+    cdef double a_s = 0, a_kr2 = 0, a_g2 = 0, c_z = 0, c_g = 0, norm2, ydotg, g2, y, gk
     for i in range(i_s, i_e):
         norm2 = 0
-        ydotv = 0
+        ydotg = 0
+        g2 = 0
         for k in range(d):
             y = Y[<size_t> k * n + i]
+            gk = g[<size_t> k * n + i]
+            if not direct:
+                gk = y * s[i] - gk
+                g[<size_t> k * n + i] = gk
             norm2 = norm2 + y * y
-            ydotv = ydotv + y * v[<size_t> k * n + i]
-        a1 = a1 + s[i]
-        a2 = a2 + norm2 * s[i]
-        a3 = a3 + ydotv
-    out[0] = a1
-    out[1] = a2
-    out[2] = a3
+            ydotg = ydotg + y * gk
+            g2 = g2 + gk * gk
+        a_s = a_s + s[i]
+        a_g2 = a_g2 + g2
+        if direct:
+            a_kr2 = a_kr2 + kr2[i]
+        else:
+            a_kr2 = a_kr2 + 2 * ydotg
+            c_z = c_z + 2 * norm2 * s[i]
+            c_g = c_g + norm2 * s[i] * s[i]
+    out[0] = a_s
+    out[1] = a_kr2
+    out[2] = a_g2
+    out[3] = c_z
+    out[4] = c_g
 
 
-cdef double _normalization(const KernelParams *p, const double *Y, const double *s,
-                           const double *v, int d, int n, int n_thread) noexcept nogil:
-    """Z = sum s + (2 sum |y|^2 s - 2 sum y . v) / dof, block-wise in a fixed order."""
-    cdef double blk[3 * SUM_NBLK]
-    cdef double z1 = 0, z2 = 0, z3 = 0
-    cdef int s0, n_s, n_blk, b, i_s, i_e
-    s0 = 0
+cdef void _sums(const double *Y, const double *s, double *g, const double *kr2, int d, int n,
+                int n_thread, bint direct, double *sums) noexcept nogil:
+    """Sums over the points, block-wise in a fixed order:
+
+        sums[0] = sum_i s_i
+        sums[1] = sum_i sum_{j != i} K_ij r_ij²
+        sums[2] = sum_i |g_i|²
+
+    After direct sums that is all. After an H2 product, g holds V = K Y on entry and
+    g_i = y_i s_i - V_i on exit, sums[1] is 2 sum_i y_i . g_i, and the sizes of the terms
+    of those two differences, which bound what they lose to rounding, are
+
+        sums[3] = 2 sum_i |y_i|² s_i     for sums[1]
+        sums[4] = sum_i |y_i|² s_i²      for sums[2]
+    """
+    cdef double blk[N_SUMS * SUM_NBLK]
+    cdef int s0 = 0, n_s, n_blk, b, k, i_s, i_e
+    for k in range(N_SUMS):
+        sums[k] = 0
     while s0 < n:
         n_s = min(n - s0, SUM_BLK * SUM_NBLK)
         n_blk = (n_s + SUM_BLK - 1) // SUM_BLK
         for b in prange(n_blk, nogil=True, schedule="static", num_threads=n_thread):
             i_s = s0 + b * SUM_BLK
             i_e = min(i_s + SUM_BLK, s0 + n_s)
-            _z_block(Y, s, v, d, n, i_s, i_e, &blk[3 * b])
+            _sum_block(Y, s, g, kr2, d, n, i_s, i_e, direct, &blk[N_SUMS * b])
         for b in range(n_blk):
-            z1 = z1 + blk[3 * b]
-            z2 = z2 + blk[3 * b + 1]
-            z3 = z3 + blk[3 * b + 2]
+            for k in range(N_SUMS):
+                sums[k] = sums[k] + blk[N_SUMS * b + k]
         s0 = s0 + SUM_BLK * SUM_NBLK
-    z2 = z2 * 2.0
-    z3 = z3 * 2.0
-    if p.unit:
-        return z1 + z2 - z3
-    # quad[0] is 1 / dof
-    return z1 + (z2 - z3) * p.quad[0]
 
 
 cdef void _pp_free(H2P_dense_mat_p *pp, int max_level) noexcept nogil:
@@ -188,24 +237,6 @@ cdef void _pp_free(H2P_dense_mat_p *pp, int max_level) noexcept nogil:
     for i in range(max_level + 1):
         H2P_dense_mat_destroy(&pp[i])
     free(pp)
-
-
-cdef double _direct_z(const KernelParams *p, const double *Y, const double *s,
-                      const double *v, int d, int n) noexcept nogil:
-    # The reference's direct path accumulates the last term coordinate first.
-    cdef double a = 0, b = 0, c = 0, norm, y
-    cdef int i, k
-    for i in range(n):
-        a += s[i]
-        norm = 0
-        for k in range(d):
-            y = Y[<size_t> k * n + i]
-            norm += y * y
-        b += norm * s[i]
-    for k in range(d):
-        for i in range(n):
-            c += Y[<size_t> k * n + i] * v[<size_t> k * n + i]
-    return a + 2 * b * p.quad[0] - 2 * c * p.quad[0]
 
 
 @lru_cache(maxsize=4)
@@ -363,17 +394,17 @@ cdef class H2Objective:
             return 0
         H2P_init(&h2, self.n_dim, 1, QR_REL_NRM, &tol)
         if h2 == NULL:
-            return -1
+            return FAILED_NATIVE
         h2.print_timers = 0
         h2.print_dbginfo = 0
         h2.root_enbox = self._root_enbox(Y, n)
         if h2.root_enbox == NULL:
             H2P_destroy(&h2)
-            return -1
+            return FAILED_NATIVE
         width = h2.root_enbox[self.n_dim]
         if not isfinite(width):
             H2P_destroy(&h2)
-            return -2
+            return FAILED_EXTENT
         # H2Pack pads children by 2e-12, so widths converge to 4e-12.
         # Stop above that fixed point and bound depth for coincident points.
         min_width = max(8e-12, width / (1 << 30))
@@ -383,31 +414,36 @@ cdef class H2Objective:
         H2P_partition_points(h2, n, Y, 100, min_width)
         if h2.n_leaf_node <= 0:
             H2P_destroy(&h2)
-            return -1
+            return FAILED_NATIVE
         if h2.max_level <= 2:
             H2P_destroy(&h2)
             return 0
         # A stopped leaf can exceed the normal 100-point limit. Bound the
-        # dense scratch block to 32 MiB per thread rather than allocating N².
+        # dense scratch block per thread rather than allocating N².
         for i in range(h2.n_leaf_node):
             node = h2.height_nodes[i]
-            if h2.pt_cluster[2 * node + 1] - h2.pt_cluster[2 * node] >= 2048:
+            # pt_cluster holds the first and the last point of a node
+            if h2.pt_cluster[2 * node + 1] - h2.pt_cluster[2 * node] + 1 > MAX_LEAF_POINTS:
                 H2P_destroy(&h2)
                 return 0
         pp = self._proxy_points(h2)
         if pp == NULL:
             H2P_destroy(&h2)
-            return -1
+            return FAILED_PROXIES
         # Just-in-time B and D blocks: the matrix serves one product
         H2P_build(h2, pp, 1, &self.kp, _kernel_eval, _kernel_bimv, bimv_flop)
         if h2.n_UJ <= 0:
             H2P_destroy(&h2)
-            return -1
+            return FAILED_NATIVE
         out[0] = h2
         return 0
 
-    cdef double _evaluate(self, const double *Y, int n, int threads, double *s,
-                          double *v, const double *ones, int *used_h2) noexcept nogil:
+    cdef int _evaluate(self, const double *Y, const double *points, int n, int threads,
+                       double *s, double *g, double *kr2, const double *ones, double *sums,
+                       int *used_h2) noexcept nogil:
+        """s_i = sum_{j != i} K_ij and g_i = sum_{j != i} K_ij (y_i - y_j), and the sums of
+        `_sums`. Y holds the centered coordinates one dimension after the other, `points`
+        the embedding as given. Returns 0, or a negative number on failure."""
         cdef int d = self.n_dim, i, k, status
         cdef H2Pack_p h2 = NULL
         cdef void *scratch = NULL
@@ -418,29 +454,30 @@ cdef class H2Objective:
             return status
         used_h2[0] = h2 != NULL
         if h2 == NULL:
+            # On the embedding as given: differences of the original coordinates are
+            # exact, those of centered ones are not
             for i in prange(n, schedule="static", num_threads=threads):
-                _direct_row(&self.kp, Y, d, n, i, s, v)
-            return _direct_z(&self.kp, Y, s, v, d, n)
-
-        inputs[0] = ones
-        outputs[0] = s
-        for k in range(d):
-            inputs[k + 1] = Y + <size_t> k * n
-            outputs[k + 1] = v + <size_t> k * n
-        status = tsne_h2_matmul(h2, d + 1, inputs, outputs, &scratch)
-        tsne_h2_matmul_free(&scratch)
-        H2P_destroy(&h2)
-        if status != 0:
-            return -1
-        for i in prange(n, schedule="static", num_threads=threads):
-            s[i] -= 1.0
+                _direct_row(&self.kp, points, d, n, i, s, g, kr2)
+        else:
+            inputs[0] = ones
+            outputs[0] = s
             for k in range(d):
-                v[<size_t> k * n + i] -= Y[<size_t> k * n + i]
-        return _normalization(&self.kp, Y, s, v, d, n, threads)
+                inputs[k + 1] = Y + <size_t> k * n
+                outputs[k + 1] = g + <size_t> k * n
+            # Without the diagonal: next to K_ii = 1, the rest of a row of a spread-out
+            # embedding is below rounding
+            status = tsne_h2_matmul(h2, d + 1, inputs, outputs, 1, &scratch)
+            tsne_h2_matmul_free(&scratch)
+            H2P_destroy(&h2)
+            if status != 0:
+                return FAILED_NATIVE
+        _sums(Y, s, g, kr2, d, n, threads, not used_h2[0], sums)
+        return 0
 
     def repulsion(self, const double[:, ::1] embedding not None, int n_jobs=1):
-        """Return the normalized force, Z and the off-diagonal products."""
-        cdef int d = self.n_dim, previous, used_h2 = 0
+        """Return the repulsion on each point divided by Z, Z, the sums
+        s_i = sum_{j != i} K_ij, and whether they came from an H2 matrix."""
+        cdef int d = self.n_dim, previous, status, used_h2 = 0
         if embedding.shape[0] > 2147483647 // d:
             raise OverflowError("Embedding exceeds H2Pack's integer index range.")
         cdef int n = embedding.shape[0]
@@ -448,12 +485,17 @@ cdef class H2Objective:
             raise ValueError("Invalid H2 embedding shape or thread count.")
         if not np.isfinite(embedding).all():
             raise ValueError("H2 requires finite coordinates.")
-        cdef const double[:, ::1] y = np.ascontiguousarray(np.asarray(embedding).T)
+        # Centered: see the module docstring
+        coordinates = np.asarray(embedding)
+        cdef const double[:, ::1] y = np.ascontiguousarray((coordinates - coordinates.mean(axis=0)).T)
         cdef double[::1] s = np.empty(n)
-        cdef double[:, ::1] v = np.empty((d, n))
+        cdef double[:, ::1] g = np.empty((d, n))
+        cdef double[::1] kr2 = np.empty(n)
         cdef double[::1] ones = np.ones(n)
         cdef double[:, ::1] force = np.empty((n, d))
+        cdef double sums[N_SUMS]
         cdef double z, inv_z
+        cdef bint accurate
         cdef int i, k
         with _native_lock:
             previous = openmp.omp_get_max_threads()
@@ -462,16 +504,35 @@ cdef class H2Objective:
                 if n >= MIN_H2_POINTS:
                     self._prepare_proxies()
                 with nogil:
-                    z = self._evaluate(&y[0, 0], n, n_jobs, &s[0], &v[0, 0], &ones[0], &used_h2)
+                    status = self._evaluate(&y[0, 0], &embedding[0, 0], n, n_jobs, &s[0], &g[0, 0],
+                                            &kr2[0], &ones[0], sums, &used_h2)
             finally:
                 openmp.omp_set_num_threads(previous)
-        if not isfinite(z) or z <= 0:
-            raise RuntimeError("H2 failed to compute a positive, finite normalization.")
+        if status != 0:
+            raise RuntimeError(_FAILURES[status])
+        z = sums[0] + sums[1] / self.dof
+        if not isfinite(z) or (z <= 0 and sums[3] == 0):
+            raise RuntimeError("H2 requires an embedding whose normalization is positive and finite.")
+        # What rounding takes from Z and from the repulsion, by the size of the terms
+        # of their differences. A Z that is not positive has lost everything
+        accurate = z > 0 and ROUNDING * sums[3] / self.dof <= self.tolerance * z
+        if accurate and sums[2] > 0:
+            accurate = ROUNDING * sqrt(sums[4] / sums[2]) <= self.tolerance
+        if not accurate:
+            raise RuntimeError(
+                "H2 cannot evaluate this embedding to its tolerance of %g: rounding leaves too "
+                "few digits of the repulsion, because tight groups of points lie too far from "
+                "the center of the embedding." % self.tolerance)
+        if n >= MIN_H2_POINTS and not used_h2:
+            warnings.warn(
+                "H2 summed over all pairs of points, which takes time quadratic in their "
+                "number: the embedding has no extent, or more than %d points in one place."
+                % MAX_LEAF_POINTS, RuntimeWarning)
         inv_z = 1.0 / z
         for i in prange(n, nogil=True, schedule="static", num_threads=n_jobs):
             for k in range(d):
-                force[i, k] = (y[k, i] * s[i] - v[k, i]) * inv_z
-        return np.asarray(force), z, np.asarray(s), np.asarray(v).T, bool(used_h2)
+                force[i, k] = g[k, i] * inv_z
+        return np.asarray(force), z, np.asarray(s), bool(used_h2)
 
     def __call__(self, embedding, P, dof, n_jobs=1, should_eval_error=False, **_):
         gradient, sum_Q = self.repulsion(embedding, n_jobs)[:2]
