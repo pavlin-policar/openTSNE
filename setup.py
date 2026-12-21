@@ -458,7 +458,7 @@ setup(
     python_requires=">=3.11",
     install_requires=[
         "numpy>=1.16.6",
-        "rinnd>=0.5.2,<0.6",
+        "rinnd>=0.5.2,!=0.5.3,<0.6",
         "scikit-learn>=0.20",
         "scipy>=1.4",
     ],
