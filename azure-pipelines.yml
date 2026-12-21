@@ -70,6 +70,13 @@ jobs:
   - script: flake8 . --count --select=E901,E999,F821,F822,F823 --show-source --statistics
     displayName: 'Check for syntax errors'
 
+  # The H2 extension is built only where its dependencies are found, and its tests
+  # skip themselves without it. On Linux it needs the CBLAS header and library of
+  # OpenBLAS, which the image does not have.
+  - bash: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+    condition: eq(variables['Agent.OS'], 'Linux')
+    displayName: 'Install OpenBLAS for the H2 extension'
+
   - script: pip install -v .
     displayName: 'Install package'
 
@@ -93,6 +100,11 @@ jobs:
   # instead of the installed package. We can easily achieve this by renaming the source folder.
   - bash: mv openTSNE src
     displayName: 'Remove source files from path'
+
+  # Without this, a build that drops the H2 extension still passes: its tests skip
+  - bash: python -c "import openTSNE._h2"
+    condition: eq(variables['Agent.OS'], 'Linux')
+    displayName: 'Check that the H2 extension was built'
 
   - script: pytest -v
     timeoutInMinutes: 15
