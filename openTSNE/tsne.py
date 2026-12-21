@@ -230,7 +230,8 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
             raise ValueError("H2 does not support partial embeddings. Use `bh` or `fft`.")
         dof = optim_params.get("dof", 1)
         if dof == "auto":
-            raise ValueError("H2 requires a fixed `dof`.")
+            # The objective follows the learned value from its first evaluation on
+            dof = 1
         try:
             from openTSNE._h2 import H2Objective
         except ModuleNotFoundError as e:
@@ -786,7 +787,7 @@ class TSNEEmbedding(_EmbeddingArray):
         appropriate and can be set using one of the following aliases: ``fft``,
         ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
         ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for full 2-D or 3-D embeddings with fixed ``dof``.
+        for full 2-D or 3-D embeddings.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
@@ -1012,8 +1013,8 @@ class TSNEEmbedding(_EmbeddingArray):
 
         negative_gradient_method: str
             ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-            for full 2-D or 3-D embeddings with fixed ``dof``. ``auto`` never
-            selects H2. It chooses between Barnes-Hut (``bh``, ``BH``,
+            for full 2-D or 3-D embeddings. ``auto`` never selects H2. It
+            chooses between Barnes-Hut (``bh``, ``BH``,
             ``barnes-hut``) for smaller data sets and interpolation (``fft``,
             ``FFT``, ``interpolation``) for larger ones.
 
@@ -1739,10 +1740,10 @@ class TSNE(BaseEstimator):
         approximately select the faster method.
 
         ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for full 2-D or 3-D embeddings with fixed ``dof``. It requires a build
-        with OpenMP and either Accelerate or OpenBLAS. ``auto`` never selects
-        H2. To add points, use ``prepare_partial`` and optimize with ``bh`` or
-        ``fft`` instead of calling ``transform``.
+        for full 2-D or 3-D embeddings. It requires a build with OpenMP and
+        either Accelerate or OpenBLAS. ``auto`` never selects H2. To add
+        points, use ``prepare_partial`` and optimize with ``bh`` or ``fft``
+        instead of calling ``transform``.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -1884,8 +1885,6 @@ class TSNE(BaseEstimator):
         if self.verbose:
             print("-" * 80, repr(self), "-" * 80, sep="\n")
 
-        if self.dof == "auto" and self.negative_gradient_method in _H2_METHODS:
-            raise ValueError("H2 requires a fixed `dof`.")
         embedding = self.prepare_initial(X, affinities, initialization)
 
         # With `dof="auto"`, dof is held at 1 during early exaggeration, where

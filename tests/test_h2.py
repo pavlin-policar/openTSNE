@@ -13,6 +13,7 @@ from scipy.sparse import csr_matrix
 from sklearn.datasets import load_digits
 
 from openTSNE import TSNE, TSNEEmbedding, affinity
+from openTSNE.tsne import kl_divergence_bh
 
 
 has_h2 = find_spec("openTSNE._h2") is not None
@@ -33,6 +34,21 @@ def exact(y, dof=1):
         z += q.sum()
         force[rows] = np.einsum('ij,ijk->ik', q / base, diff)
     return force / z, z
+
+
+def exact_dof_term(y, dof=1):
+    """The repulsive term of the dof gradient: (1/Z) sum_ij q_ij g(r_ij² / dof) with
+    g(x) = log(1 + x) - x / (1 + x), summed over all pairs."""
+    z = total = 0.0
+    for i in range(0, len(y), 128):
+        rows = np.arange(i, min(i + 128, len(y)))
+        diff = y[rows, None, :] - y[None, :, :]
+        x = np.einsum('ijk,ijk->ij', diff, diff) / dof
+        q = (1 + x) ** -dof
+        q[rows - i, rows] = 0
+        z += q.sum()
+        total += (q * (np.log1p(x) - x / (1 + x))).sum()
+    return total / z
 
 
 def embedding(n=80, d=2):
@@ -57,12 +73,8 @@ class TestSelection(unittest.TestCase):
         y = embedding()
         coords = np.array(y)
         p = y.affinities.P.data.copy()
-        with self.assertRaisesRegex(ValueError, "fixed"):
-            y.optimize(2, dof="auto", exaggeration=12, inplace=True)
         with self.assertRaisesRegex(ValueError, "transform"):
             y.transform(np.zeros((1, 2)))
-        with self.assertRaisesRegex(ValueError, "fixed"):
-            TSNE(negative_gradient_method="H2", dof="auto").fit(np.eye(100))
         np.testing.assert_array_equal(y, coords)
         np.testing.assert_array_equal(y.affinities.P.data, p)
 
@@ -151,8 +163,52 @@ class TestH2(unittest.TestCase):
             y[0, 0] = np.nan
             with self.assertRaisesRegex(ValueError, "finite"):
                 _h2.H2Objective(2).repulsion(y)
-        with self.assertRaisesRegex(ValueError, "degrees of freedom"):
-            _h2.H2Objective(2, 1)(np.zeros((8, 2)), None, 0.8)
+        for dof in (0, -1, np.nan, np.inf):
+            with self.assertRaisesRegex(ValueError, "degrees of freedom"):
+                _h2.H2Objective(2, 1)(np.zeros((8, 2)), None, dof)
+
+    def test_dof_gradient_term(self):
+        # Direct below 2,000 points, from a second H2 matrix from there on
+        for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
+            objective = _h2.H2Objective(d, dof)
+            for n in (1999, 2100):
+                with self.subTest(d=d, dof=dof, n=n):
+                    y = np.random.default_rng(42).normal(size=(n, d)) * 5
+                    expected = exact_dof_term(y, dof)
+                    limit = 0.005 if n >= 2000 else 1e-11
+                    self.assertLess(abs(objective.dof_gradient(y) / expected - 1), limit)
+
+    def test_dof_gradient_matches_barnes_hut(self):
+        # Barnes-Hut at theta 0 sums over all pairs. One objective follows the dof
+        # that it is called with
+        y = embedding()
+        a, p = np.asarray(y), y.affinities.P
+        objective = _h2.H2Objective(2)
+        for dof in (1, 0.8, 2.5):
+            expected = kl_divergence_bh(a, p, dof, {"theta": 0}, compute_dof_grad=True,
+                                        should_eval_error=True)
+            actual = objective(a, p, dof, compute_dof_grad=True, should_eval_error=True)
+            self.assertEqual(objective.dof, dof)
+            np.testing.assert_allclose(actual.dof_grad, expected.dof_grad, rtol=1e-9)
+            np.testing.assert_allclose(actual.gradient, expected.gradient, rtol=1e-9, atol=1e-15)
+            np.testing.assert_allclose(actual.error, expected.error, rtol=1e-9)
+            self.assertEqual(objective(a, p, dof).dof_grad, 0)
+
+    def test_evaluations_do_not_depend_on_earlier_dof(self):
+        # Proxy points belong to a grid of dof; a kernel that has moved across the
+        # grid and back evaluates as one that never moved
+        y = np.random.default_rng(42).normal(size=(2100, 2)) * 5
+        moved = _h2.H2Objective(2, 1)
+        first = moved.repulsion(y), moved.dof_gradient(y)
+        for dof in (0.9, 0.5, 1):
+            moved._set_dof(dof)
+            fresh = _h2.H2Objective(2, dof)
+            for actual, expected in zip(moved.repulsion(y), fresh.repulsion(y)):
+                np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(moved.dof_gradient(y), fresh.dof_gradient(y))
+        for actual, expected in zip(moved.repulsion(y), first[0]):
+            np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(moved.dof_gradient(y), first[1])
 
     def test_h2_tol_reaches_the_objective(self):
         from openTSNE.tsne import _handle_nice_params
@@ -241,6 +297,20 @@ if np.linalg.norm(force - expected) > 0.02 * np.linalg.norm(expected):
     raise AssertionError('bad force with fewer threads than requested')
 """], check=True, timeout=90, env=dict(
                 os.environ, **{variable: "2" if variable == "OMP_THREAD_LIMIT" else "true"}))
+
+    def test_fit_learns_dof_as_barnes_hut_does(self):
+        # 2,097 points, so that the dof gradient comes from an H2 matrix. Measured:
+        # 1.6389 against 1.6364
+        x = load_digits().data
+        x = np.concatenate([x, x[:300]])
+        learned = {}
+        for method, params in (("h2", {}), ("bh", {"theta": 0.1})):
+            y = TSNE(negative_gradient_method=method, dof="auto", n_jobs=2, neighbors="exact",
+                     early_exaggeration_iter=20, n_iter=40, random_state=42, **params).fit(x)
+            self.assertTrue(np.isfinite(y).all())
+            learned[method] = y.dof_
+        self.assertGreater(abs(learned["h2"] - 1), 0.1)
+        self.assertLess(abs(learned["h2"] / learned["bh"] - 1), 0.02)
 
     def test_fit_and_partial_optimization(self):
         x = load_digits().data

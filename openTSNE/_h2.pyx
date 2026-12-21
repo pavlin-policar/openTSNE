@@ -1,7 +1,7 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
 """H2 repulsion after Xing (arXiv:2612.14547), adapted from tsne-h2pack.
 
-For fixed degrees of freedom a, K_ij = (1 + ||y_i - y_j||² / a)^(-a-1). A single H2
+For degrees of freedom a, K_ij = (1 + ||y_i - y_j||² / a)^(-a-1). A single H2
 product of K without its diagonal gives s = K 1 and V = K Y, and with them the
 repulsion on point i before normalization, g_i = y_i s_i - V_i = sum_j K_ij (y_i - y_j).
 The identity q_ij = (1 + r_ij²/a) K_ij gives the normalization from the same product:
@@ -11,6 +11,16 @@ Both g_i and Z are differences of terms that grow with the distance of the point
 from the origin, so the product runs on coordinates centered on their mean, which
 changes neither. What the differences still lose to rounding is estimated from the
 size of their terms; an evaluation that loses more than the tolerance raises.
+
+Where the degrees of freedom are learned, their gradient has the repulsive term
+(1/Z) sum_ij M_ij with M_ij = q_ij (log(1 + x_ij) - x_ij / (1 + x_ij)), x = r²/a. M is
+a second kernel, with an H2 matrix of its own on the same points, of which only the
+product with the vector of ones is needed.
+
+The far field of an H2 matrix is compressed against proxy points, which H2Pack
+selects for one kernel and takes seconds over. Learned degrees of freedom change at
+every iteration, so proxy points are generated for K on a coarse grid of degrees of
+freedom, and both kernels use those of the nearest grid value.
 """
 import os
 import tempfile
@@ -22,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from libc.stdlib cimport malloc, free
-from libc.math cimport log2, ceil, pow, fabs, sqrt, isfinite
+from libc.math cimport log, log1p, exp, log2, ceil, pow, fabs, sqrt, isfinite, round
 from libc.stdio cimport FILE, fopen, fclose, fscanf
 from cython.parallel cimport prange
 cimport openmp
@@ -69,6 +79,15 @@ cdef int MAX_LEAF_POINTS = 2048
 # Rounding error of the differences behind g_i and Z, relative to the size of their
 # terms. Measured: 1 to 3 units of double precision (2.2e-16)
 cdef double ROUNDING = 8 * 2.220446049250313e-16
+# Proxy points are generated for K at the degrees of freedom exp(k PROXY_DOF_STEP), k an
+# integer, and both kernels use those nearest to their own. Measured at tolerances
+# 1e-3 and 1e-4 for dof 0.4 to 1.6: proxy points of K from a dof up to e times larger
+# or smaller leave the error of the force, of Z and of the sum of M where it is with
+# proxy points of their own
+cdef double PROXY_DOF_STEP = 1
+cdef enum:
+    KERNEL_FORCE = 0
+    KERNEL_DOF_GRAD = 1
 cdef enum:
     FAILED_NATIVE = -1
     FAILED_EXTENT = -2
@@ -82,8 +101,10 @@ _FAILURES = {
 
 ctypedef struct KernelParams:
     int pt_dim
-    int unit         # dof == 1: (1 + r^2)^-2, evaluated with one divide
-    double quad[2]   # {c, a} of H2Pack's quadratic kernel (1 + c r^2)^a
+    int kind         # KERNEL_FORCE: K; KERNEL_DOF_GRAD: M
+    int unit         # dof == 1, where a divide stands in for pow() or exp()
+    double dof
+    double quad[2]   # {c, a} of H2Pack's quadratic kernel (1 + c r^2)^a, which is K
 
 
 ctypedef struct PPEntry:
@@ -93,21 +114,62 @@ ctypedef struct PPEntry:
     H2P_dense_mat_p *pp
 
 
+cdef inline double _kval(const KernelParams *p, double r2) noexcept nogil:
+    cdef double d = 1.0 + p.quad[0] * r2
+    if p.unit:
+        return 1.0 / (d * d)
+    return pow(d, p.quad[1])
+
+
+cdef inline double _mval(const KernelParams *p, double r2) noexcept nogil:
+    """M = q g at squared distance r2: q = (1 + x)^-dof and g = log(1 + x) - x / (1 + x)
+    with x = r2 / dof, as `dof_grad_g` of `_tsne.pyx` has it. M(0) = 0."""
+    cdef double x = r2 * p.quad[0]
+    cdef double t = log1p(x), g
+    if x < 1e-3:
+        # g is the difference of two terms of size x that leaves x²/2
+        g = x * x * (0.5 - x * (2.0 / 3.0 - x * (0.75 - x * 0.8)))
+    else:
+        g = t - x / (1.0 + x)
+    if p.unit:
+        return g / (1.0 + x)
+    return exp(-p.dof * t) * g
+
+
 cdef void _kernel_eval(
     const double *coord0, const int ld0, const int n0,
     const double *coord1, const int ld1, const int n1,
     const void *krnl_param, double *mat, const int ldm,
 ) noexcept nogil:
-    """K(coord0, coord1) into mat (n0 x n1); coordinates are dimension-major."""
+    """The kernel on (coord0, coord1) into mat (n0 x n1); coordinates are dimension-major."""
     cdef const KernelParams *p = <const KernelParams *> krnl_param
     cdef const double *x0 = coord0
     cdef const double *y0 = coord0 + ld0
     cdef const double *x1 = coord1
     cdef const double *y1 = coord1 + ld1
+    cdef const double *z0 = coord0 + 2 * ld0
+    cdef const double *z1 = coord1 + 2 * ld1
     cdef double *row
-    cdef double x0_i, y0_i, dx, dy, d
+    cdef double x0_i, y0_i, z0_i, dx, dy, dz, d
     cdef int i, j
-    if p.pt_dim == 2 and p.unit:
+    if p.kind == KERNEL_DOF_GRAD:
+        for i in range(n0):
+            row = mat + <size_t> i * ldm
+            x0_i = x0[i]
+            y0_i = y0[i]
+            if p.pt_dim == 2:
+                for j in range(n1):
+                    dx = x0_i - x1[j]
+                    dy = y0_i - y1[j]
+                    row[j] = _mval(p, dx * dx + dy * dy)
+            else:
+                z0_i = z0[i]
+                for j in range(n1):
+                    dx = x0_i - x1[j]
+                    dy = y0_i - y1[j]
+                    dz = z0_i - z1[j]
+                    row[j] = _mval(p, dx * dx + dy * dy + dz * dz)
+    elif p.pt_dim == 2 and p.unit:
         # (1 + r^2)^-2 by one divide: H2Pack's quadratic kernel goes through pow(),
         # which on NEON without SLEEF is a scalar log/exp per entry
         for i in range(n0):
@@ -142,22 +204,17 @@ cdef void _kernel_bimv(
                                         x_in_0, x_in_1, x_out_0, x_out_1)
 
 
-cdef inline double _kval(const KernelParams *p, double r2) noexcept nogil:
-    cdef double d = 1.0 + p.quad[0] * r2
-    if p.unit:
-        return 1.0 / (d * d)
-    return pow(d, p.quad[1])
-
-
 cdef inline void _direct_row(const KernelParams *p, const double *points, int d, int n, int i,
-                             double *s, double *g, double *kr2) noexcept nogil:
+                             double *s, double *g, double *kr2, double *m) noexcept nogil:
     """s_i = sum_{j != i} K_ij, g_i = sum_{j != i} K_ij (y_i - y_j) and
-    kr2_i = sum_{j != i} K_ij r_ij², term by term: nothing cancels. Unlike the rest of
-    this module, `points` holds one point after the other."""
+    kr2_i = sum_{j != i} K_ij r_ij², term by term: nothing cancels. With m, also
+    m_i = sum_{j != i} M_ij. Unlike the rest of this module, `points` holds one point
+    after the other."""
     cdef int j
     cdef const double *y_i = points + <size_t> i * d
     cdef const double *y_j
     cdef double r2, w, dx, dy, dz = 0, acc_s = 0, acc_r = 0, acc_g0 = 0, acc_g1 = 0, acc_g2 = 0
+    cdef double acc_m = 0
     for j in range(n):
         if j == i:
             continue
@@ -174,6 +231,10 @@ cdef inline void _direct_row(const KernelParams *p, const double *points, int d,
         acc_g0 = acc_g0 + w * dx
         acc_g1 = acc_g1 + w * dy
         acc_g2 = acc_g2 + w * dz
+        if m != NULL:
+            acc_m = acc_m + _mval(p, r2)
+    if m != NULL:
+        m[i] = acc_m
     s[i] = acc_s
     kr2[i] = acc_r
     g[i] = acc_g0
@@ -256,40 +317,38 @@ cdef void _pp_free(H2P_dense_mat_p *pp, int max_level) noexcept nogil:
     free(pp)
 
 
-@lru_cache(maxsize=4)
+cdef double _proxy_dof(double dof) noexcept nogil:
+    """The degrees of freedom on the proxy-point grid nearest to dof."""
+    return exp(round(log(dof) / PROXY_DOF_STEP) * PROXY_DOF_STEP)
+
+
+@lru_cache(maxsize=8)
 def _initial_proxies(n_dim, dof, tolerance):
     # Cache only immutable bytes. H2Pack rewrites its input on every cache miss.
-    cdef H2Objective evaluator = H2Objective(n_dim, dof, tolerance)
+    cdef _Kernel kernel = _Kernel(n_dim, KERNEL_FORCE, dof, tolerance)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "proxy"
-        evaluator._generate_proxy_file(os.fsencode(path), tolerance)
+        kernel._generate_proxy_file(os.fsencode(path), tolerance)
         return path.read_bytes()
 
 
-cdef class H2Objective:
-    """One optimization call owns the proxy file and its in-memory index."""
+cdef class _Kernel:
+    """One of the two kernels: its parameters, the file of proxy points that its H2
+    matrices are compressed against, and the in-memory index of that file."""
     cdef KernelParams kp
-    cdef readonly double tolerance, dof
+    cdef double tolerance, proxy_dof
     cdef int n_dim, _next_evict
     cdef object _directory
     cdef bytes _pp_path
     cdef const char *_pp_c
     cdef PPEntry _pp_cache[PP_CACHE_SLOTS]
 
-    def __cinit__(self, int n_dim, double dof=1, double tolerance=1e-3):
-        if n_dim not in (2, 3):
-            raise ValueError("H2 requires a 2-D or 3-D embedding.")
-        if not isfinite(dof) or dof <= 0:
-            raise ValueError("H2 requires finite, positive degrees of freedom.")
-        if not 0 < tolerance < 1:
-            raise ValueError("H2 tolerance must be between 0 and 1.")
+    def __cinit__(self, int n_dim, int kind, double dof, double tolerance):
         self.n_dim = n_dim
         self.tolerance = tolerance
-        self.dof = dof
         self.kp.pt_dim = n_dim
-        self.kp.unit = dof == 1
-        self.kp.quad[0] = 1.0 / dof
-        self.kp.quad[1] = -(dof + 1.0)
+        self.kp.kind = kind
+        self.set_dof(dof, dof)
 
     def __dealloc__(self):
         cdef int i
@@ -301,9 +360,27 @@ cdef class H2Objective:
         if self._directory is not None:
             self._directory.cleanup()
 
+    cdef void set_dof(self, double dof, double proxy_dof) except *:
+        """Evaluate the kernel at dof from now on, with the proxy points of proxy_dof."""
+        cdef int i
+        self.kp.unit = dof == 1
+        self.kp.dof = dof
+        self.kp.quad[0] = 1.0 / dof
+        self.kp.quad[1] = -(dof + 1.0)
+        if proxy_dof != self.proxy_dof:
+            for i in range(PP_CACHE_SLOTS):
+                _pp_free(self._pp_cache[i].pp, self._pp_cache[i].max_level)
+                self._pp_cache[i].pp = NULL
+            if self._directory is not None:
+                self._directory.cleanup()
+            self._directory = None
+            self._pp_path = None
+            self._pp_c = NULL
+            self.proxy_dof = proxy_dof
+
     cdef void _prepare_proxies(self) except *:
         if self._pp_path is None:
-            data = _initial_proxies(self.n_dim, self.dof, min(max(self.tolerance, 1e-6), 1e-2))
+            data = _initial_proxies(self.n_dim, self.proxy_dof, min(max(self.tolerance, 1e-6), 1e-2))
             self._directory = tempfile.TemporaryDirectory()
             path = Path(self._directory.name) / "proxy"
             path.write_bytes(data)
@@ -401,8 +478,8 @@ cdef class H2Objective:
         return pp
 
     cdef int _build(self, const double *Y, int n, H2Pack_p *out) noexcept nogil:
-        """The H2 matrix of K on Y, or NULL in out where the sums are to be direct.
-        Returns 0, or a negative number on failure."""
+        """The H2 matrix of the kernel on Y, or NULL in out where the sums are to be
+        direct. Returns 0, or a negative number on failure."""
         cdef H2Pack_p h2 = NULL
         cdef double tol = self.tolerance
         cdef int i, node
@@ -458,45 +535,94 @@ cdef class H2Objective:
         out[0] = h2
         return 0
 
-    cdef int _evaluate(self, const double *Y, const double *points, int n, int threads,
-                       double *s, double *g, double *kr2, const double *ones, double *sums,
-                       int *used_h2) noexcept nogil:
-        """s_i = sum_{j != i} K_ij and g_i = sum_{j != i} K_ij (y_i - y_j), and the sums of
-        `_sums`. Y holds the centered coordinates one dimension after the other, `points`
-        the embedding as given. Returns 0, or a negative number on failure."""
-        cdef int d = self.n_dim, i, k, status
-        cdef H2Pack_p h2 = NULL
-        cdef void *scratch = NULL
-        cdef const double *inputs[4]
-        cdef double *outputs[4]
-        status = self._build(Y, n, &h2)
+
+cdef int _evaluate(_Kernel force, _Kernel dof_grad, const double *Y, const double *points, int n,
+                   int threads, double *s, double *g, double *kr2, double *m, const double *ones,
+                   double *sums, int *used_h2) noexcept nogil:
+    """s_i = sum_{j != i} K_ij and g_i = sum_{j != i} K_ij (y_i - y_j), the sums of `_sums`
+    and, where m is given, m_i = sum_{j != i} M_ij. Y holds the centered coordinates one
+    dimension after the other, `points` the embedding as given. Returns 0, or a negative
+    number on failure."""
+    cdef int d = force.n_dim, i, k, status
+    cdef H2Pack_p h2 = NULL
+    cdef void *scratch = NULL
+    cdef const double *inputs[4]
+    cdef double *outputs[4]
+    status = force._build(Y, n, &h2)
+    if status != 0:
+        return status
+    used_h2[0] = h2 != NULL
+    if h2 == NULL:
+        # On the embedding as given: differences of the original coordinates are
+        # exact, those of centered ones are not
+        for i in prange(n, schedule="static", num_threads=threads):
+            _direct_row(&force.kp, points, d, n, i, s, g, kr2, m)
+    else:
+        inputs[0] = ones
+        outputs[0] = s
+        for k in range(d):
+            inputs[k + 1] = Y + <size_t> k * n
+            outputs[k + 1] = g + <size_t> k * n
+        # Without the diagonal: next to K_ii = 1, the rest of a row of a spread-out
+        # embedding is below rounding
+        status = tsne_h2_matmul(h2, d + 1, inputs, outputs, 1, &scratch)
+        tsne_h2_matmul_free(&scratch)
+        H2P_destroy(&h2)
         if status != 0:
-            return status
-        used_h2[0] = h2 != NULL
-        if h2 == NULL:
-            # On the embedding as given: differences of the original coordinates are
-            # exact, those of centered ones are not
-            for i in prange(n, schedule="static", num_threads=threads):
-                _direct_row(&self.kp, points, d, n, i, s, g, kr2)
-        else:
+            return FAILED_NATIVE
+        if m != NULL:
+            # The same points and the same rules, so the same tree
+            status = dof_grad._build(Y, n, &h2)
+            if status != 0:
+                return status
+            if h2 == NULL:
+                return FAILED_NATIVE
             inputs[0] = ones
-            outputs[0] = s
-            for k in range(d):
-                inputs[k + 1] = Y + <size_t> k * n
-                outputs[k + 1] = g + <size_t> k * n
-            # Without the diagonal: next to K_ii = 1, the rest of a row of a spread-out
-            # embedding is below rounding
-            status = tsne_h2_matmul(h2, d + 1, inputs, outputs, 1, &scratch)
+            outputs[0] = m
+            status = tsne_h2_matmul(h2, 1, inputs, outputs, 1, &scratch)
             tsne_h2_matmul_free(&scratch)
             H2P_destroy(&h2)
             if status != 0:
                 return FAILED_NATIVE
-        _sums(Y, s, g, kr2, d, n, threads, not used_h2[0], sums)
-        return 0
+    _sums(Y, s, g, kr2, d, n, threads, not used_h2[0], sums)
+    return 0
 
-    def repulsion(self, const double[:, ::1] embedding not None, int n_jobs=1):
-        """Return the repulsion on each point divided by Z, Z, the sums
-        s_i = sum_{j != i} K_ij, and whether they came from an H2 matrix."""
+
+cdef class H2Objective:
+    """The repulsion of t-SNE, and the repulsive term of the gradient of the degrees of
+    freedom, from H2 matrices. One optimization call owns one objective."""
+    cdef readonly double tolerance, dof
+    cdef int n_dim
+    cdef _Kernel _force, _dof_grad
+
+    def __cinit__(self, int n_dim, double dof=1, double tolerance=1e-3):
+        if n_dim not in (2, 3):
+            raise ValueError("H2 requires a 2-D or 3-D embedding.")
+        if not isfinite(dof) or dof <= 0:
+            raise ValueError("H2 requires finite, positive degrees of freedom.")
+        if not 0 < tolerance < 1:
+            raise ValueError("H2 tolerance must be between 0 and 1.")
+        self.n_dim = n_dim
+        self.tolerance = tolerance
+        self.dof = dof
+        self._force = _Kernel(n_dim, KERNEL_FORCE, dof, tolerance)
+        self._force.set_dof(dof, _proxy_dof(dof))
+
+    def _set_dof(self, double dof, proxy_dof=None):
+        """Evaluate at dof from now on. The proxy points are those of the grid value
+        nearest to dof, unless proxy_dof names other degrees of freedom to take them
+        from (to measure what the grid costs)."""
+        if not isfinite(dof) or dof <= 0:
+            raise ValueError("H2 requires finite, positive degrees of freedom.")
+        if proxy_dof is None:
+            proxy_dof = _proxy_dof(dof)
+        with _native_lock:
+            self.dof = dof
+            self._force.set_dof(dof, proxy_dof)
+            if self._dof_grad is not None:
+                self._dof_grad.set_dof(dof, proxy_dof)
+
+    cdef tuple _run(self, const double[:, ::1] embedding, int n_jobs, bint dof_grad):
         cdef int d = self.n_dim, previous, dynamic, threads, status, used_h2 = 0
         if embedding.shape[0] > 2147483647 // d:
             raise OverflowError("Embedding exceeds H2Pack's integer index range.")
@@ -512,12 +638,19 @@ cdef class H2Objective:
         cdef double[:, ::1] g = np.empty((d, n))
         cdef double[::1] kr2 = np.empty(n)
         cdef double[::1] ones = np.ones(n)
+        cdef double[::1] m = np.zeros(n if dof_grad else 1)
         cdef double[:, ::1] force = np.empty((n, d))
         cdef double sums[N_SUMS]
-        cdef double z, inv_z
+        cdef double z, inv_z, sum_m = 0
         cdef bint accurate
         cdef int i, k
+        cdef _Kernel force_kernel, dof_kernel
         with _native_lock:
+            if dof_grad and self._dof_grad is None:
+                self._dof_grad = _Kernel(d, KERNEL_DOF_GRAD, self.dof, self.tolerance)
+                self._dof_grad.set_dof(self.dof, self._force.proxy_dof)
+            force_kernel = self._force
+            dof_kernel = self._dof_grad
             previous = openmp.omp_get_max_threads()
             dynamic = openmp.omp_get_dynamic()
             try:
@@ -528,10 +661,13 @@ cdef class H2Objective:
                 threads = granted_threads(n_jobs)
                 openmp.omp_set_num_threads(threads)
                 if n >= MIN_H2_POINTS:
-                    self._prepare_proxies()
+                    force_kernel._prepare_proxies()
+                    if dof_grad:
+                        dof_kernel._prepare_proxies()
                 with nogil:
-                    status = self._evaluate(&y[0, 0], &embedding[0, 0], n, threads, &s[0], &g[0, 0],
-                                            &kr2[0], &ones[0], sums, &used_h2)
+                    status = _evaluate(force_kernel, dof_kernel, &y[0, 0], &embedding[0, 0], n,
+                                       threads, &s[0], &g[0, 0], &kr2[0], &m[0] if dof_grad else NULL,
+                                       &ones[0], sums, &used_h2)
             finally:
                 openmp.omp_set_num_threads(previous)
                 openmp.omp_set_dynamic(dynamic)
@@ -559,18 +695,34 @@ cdef class H2Objective:
         for i in prange(n, nogil=True, schedule="static", num_threads=threads):
             for k in range(d):
                 force[i, k] = g[k, i] * inv_z
-        return np.asarray(force), z, np.asarray(s), bool(used_h2)
+        if dof_grad:
+            # Terms that are all positive, added in the order of the points
+            for i in range(n):
+                sum_m = sum_m + m[i]
+        return np.asarray(force), z, np.asarray(s), bool(used_h2), sum_m * inv_z
 
-    def __call__(self, embedding, P, dof, n_jobs=1, should_eval_error=False, **_):
+    def repulsion(self, const double[:, ::1] embedding not None, int n_jobs=1):
+        """Return the repulsion on each point divided by Z, Z, the sums
+        s_i = sum_{j != i} K_ij, and whether they came from an H2 matrix."""
+        return self._run(embedding, n_jobs, False)[:4]
+
+    def dof_gradient(self, const double[:, ::1] embedding not None, int n_jobs=1):
+        """Return the repulsive term of the gradient of the degrees of freedom,
+        (1/Z) sum_ij M_ij."""
+        return self._run(embedding, n_jobs, True)[4]
+
+    def __call__(self, embedding, P, dof, n_jobs=1, should_eval_error=False,
+                 compute_dof_grad=False, **_):
         if dof != self.dof:
-            # The kernel of the repulsion is fixed when the objective is built
-            raise ValueError("This H2 objective has %g degrees of freedom, not %g." % (self.dof, dof))
-        gradient, sum_Q = self.repulsion(embedding, n_jobs)[:2]
+            self._set_dof(dof)
+        gradient, sum_Q, _, _, alpha_grad_neg = self._run(embedding, n_jobs, compute_dof_grad)
         gradient *= -1
-        sum_P, error, _ = _tsne.estimate_positive_gradient_nn(
+        sum_P, error, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
             P.indices, P.indptr, P.data, embedding, embedding, gradient, dof,
             num_threads=n_jobs, should_eval_error=should_eval_error,
+            compute_dof_grad=compute_dof_grad,
         )
         if should_eval_error:
             error += sum_P * np.log(sum_Q + EPSILON)
-        return GradientResult(error=error, gradient=gradient, dof_grad=0.0)
+        dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
+        return GradientResult(error=error, gradient=gradient, dof_grad=dof_grad)
