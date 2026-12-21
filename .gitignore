@@ -10,3 +10,4 @@ dist/
 *.cpp
 *.pyd
 *.obj
+openTSNE/_h2.c
