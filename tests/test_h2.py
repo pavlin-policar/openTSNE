@@ -208,8 +208,7 @@ class TestH2(unittest.TestCase):
             self.assertEqual(objective(a, p, dof).dof_grad, 0)
 
     def test_evaluations_do_not_depend_on_earlier_dof(self):
-        # Proxy points belong to a grid of dof; a kernel that has moved across the
-        # grid and back evaluates as one that never moved
+        # An objective that has been at other dof evaluates as one that never moved
         y = np.random.default_rng(42).normal(size=(2100, 2)) * 5
         moved = _h2.H2Objective(2, 1)
         first = moved.repulsion(y), moved.dof_gradient(y)

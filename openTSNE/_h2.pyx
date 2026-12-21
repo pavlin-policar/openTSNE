@@ -21,9 +21,8 @@ logarithm that K's power takes anyway. In the near field that is exact; in the f
 field M is taken in the bases that compress K.
 
 The far field of an H2 matrix is compressed against proxy points, which H2Pack
-selects for one kernel and takes seconds over. Learned degrees of freedom change at
-every iteration, so proxy points are generated on a coarse grid of degrees of
-freedom, and the kernel uses those of the nearest grid value.
+selects for one kernel and takes seconds over. They are generated for dof 1 and used
+at every dof: the errors are those of proxy points generated for the dof at hand.
 """
 import os
 import tempfile
@@ -35,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from libc.stdlib cimport malloc, free
-from libc.math cimport log, log1p, exp, log2, ceil, pow, fabs, sqrt, isfinite, round
+from libc.math cimport log, log1p, exp, log2, ceil, pow, fabs, sqrt, isfinite
 from libc.stdio cimport FILE, fopen, fclose, fscanf
 from cython.parallel cimport prange
 cimport openmp
@@ -207,11 +206,11 @@ cdef int MAX_LEAF_POINTS = 2048
 # Rounding error of the differences behind g_i and Z, relative to the size of their
 # terms. Measured: 1 to 3 units of double precision (2.2e-16)
 cdef double ROUNDING = 8 * 2.220446049250313e-16
-# Proxy points are generated at the degrees of freedom exp(k PROXY_DOF_STEP), k an
-# integer, and the kernel uses those nearest to its own. Measured at tolerances 1e-3 and
-# 1e-4 for dof 0.4 to 1.6: proxy points from a dof up to e times larger or smaller leave
-# the errors of the force and of Z where they are with proxy points of that dof
-cdef double PROXY_DOF_STEP = 1
+# The degrees of freedom whose proxy points every dof uses. Measured at tolerances 1e-3
+# and 1e-4 for dof 0.1 to 30: they leave the errors of the force, of Z and of the sum of
+# M where proxy points generated for that dof have them, and take a third of the time to
+# generate, since the kernel at dof 1 needs no power
+cdef double PROXY_DOF = 1
 cdef enum:
     FAILED_NATIVE = -1
     FAILED_EXTENT = -2
@@ -445,11 +444,6 @@ cdef void _pp_free(H2P_dense_mat_p *pp, int max_level) noexcept nogil:
     for i in range(max_level + 1):
         H2P_dense_mat_destroy(&pp[i])
     free(pp)
-
-
-cdef double _proxy_dof(double dof) noexcept nogil:
-    """The degrees of freedom on the proxy-point grid nearest to dof."""
-    return exp(round(log(dof) / PROXY_DOF_STEP) * PROXY_DOF_STEP)
 
 
 @lru_cache(maxsize=8)
@@ -731,16 +725,16 @@ cdef class H2Objective:
         self.tolerance = tolerance
         self.dof = dof
         self._kernel = _Kernel(n_dim, dof, tolerance)
-        self._kernel.set_dof(dof, _proxy_dof(dof))
+        self._kernel.set_dof(dof, PROXY_DOF)
 
     def _set_dof(self, double dof, proxy_dof=None):
-        """Evaluate at dof from now on. The proxy points are those of the grid value
-        nearest to dof, unless proxy_dof names other degrees of freedom to take them
-        from (to measure what the grid costs)."""
+        """Evaluate at dof from now on. The proxy points stay those of PROXY_DOF, unless
+        proxy_dof names other degrees of freedom to take them from (to measure what
+        sharing them costs)."""
         if not isfinite(dof) or dof <= 0:
             raise ValueError("H2 requires finite, positive degrees of freedom.")
         if proxy_dof is None:
-            proxy_dof = _proxy_dof(dof)
+            proxy_dof = PROXY_DOF
         with _native_lock:
             self.dof = dof
             self._kernel.set_dof(dof, proxy_dof)
