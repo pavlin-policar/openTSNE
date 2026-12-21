@@ -71,7 +71,7 @@ class TestSelection(unittest.TestCase):
 class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
         # On these normal layouts, relative force and Z errors were below
-        # 0.007. Leave room for different proxy selections across BLAS builds.
+        # 0.0006. Leave room for different proxy selections across BLAS builds.
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
             objective = _h2.H2Objective(d, dof)
             for n in (1999, 2100):
@@ -80,7 +80,7 @@ class TestH2(unittest.TestCase):
                     expected, z = exact(y, dof)
                     force, actual_z, _, compressed = objective.repulsion(y)
                     self.assertEqual(compressed, n >= 2000)
-                    limit = 0.02 if compressed else 1e-11
+                    limit = 0.005 if compressed else 1e-11
                     self.assertLess(abs(actual_z / z - 1), limit)
                     self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), limit)
 
@@ -153,6 +153,20 @@ class TestH2(unittest.TestCase):
                 _h2.H2Objective(2).repulsion(y)
         with self.assertRaisesRegex(ValueError, "degrees of freedom"):
             _h2.H2Objective(2, 1)(np.zeros((8, 2)), None, 0.8)
+
+    def test_h2_tol_reaches_the_objective(self):
+        from openTSNE.tsne import _handle_nice_params
+        y = embedding()
+        for given, expected in [({}, 1e-3), ({"h2_tol": 1e-5}, 1e-5)]:
+            params = dict(negative_gradient_method="h2", **given)
+            _handle_nice_params(y, params)
+            self.assertEqual(params["objective_function"].tolerance, expected)
+        tsne = TSNE(negative_gradient_method="h2", h2_tol=1e-4, neighbors="exact")
+        initial = tsne.prepare_initial(np.random.default_rng(42).normal(size=(100, 5)))
+        self.assertEqual(initial.gradient_descent_params["h2_tol"], 1e-4)
+        for h2_tol in (0, 1, -1e-3):
+            with self.assertRaisesRegex(ValueError, "tolerance"):
+                y.optimize(1, h2_tol=h2_tol)
 
     def test_objective_removes_its_proxy_files(self):
         objective = _h2.H2Objective(2)

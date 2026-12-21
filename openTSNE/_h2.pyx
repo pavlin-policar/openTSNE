@@ -269,20 +269,18 @@ def _initial_proxies(n_dim, dof, tolerance):
 cdef class H2Objective:
     """One optimization call owns the proxy file and its in-memory index."""
     cdef KernelParams kp
-    cdef double tolerance, dof
+    cdef readonly double tolerance, dof
     cdef int n_dim, _next_evict
     cdef object _directory
     cdef bytes _pp_path
     cdef const char *_pp_c
     cdef PPEntry _pp_cache[PP_CACHE_SLOTS]
 
-    def __cinit__(self, int n_dim, double dof=1, tolerance=None):
+    def __cinit__(self, int n_dim, double dof=1, double tolerance=1e-3):
         if n_dim not in (2, 3):
             raise ValueError("H2 requires a 2-D or 3-D embedding.")
         if not isfinite(dof) or dof <= 0:
             raise ValueError("H2 requires finite, positive degrees of freedom.")
-        if tolerance is None:
-            tolerance = 0.01 if n_dim == 2 else 0.03
         if not 0 < tolerance < 1:
             raise ValueError("H2 tolerance must be between 0 and 1.")
         self.n_dim = n_dim

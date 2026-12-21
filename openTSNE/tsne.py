@@ -240,7 +240,9 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
                 "This build of openTSNE lacks H2. Build with OpenMP and Accelerate "
                 "or OpenBLAS on a Unix platform, or select `bh` or `fft`."
             ) from e
-        negative_gradient_method = H2Objective(embedding.shape[1], dof)
+        negative_gradient_method = H2Objective(
+            embedding.shape[1], dof, optim_params.get("h2_tol", 1e-3)
+        )
     else:
         raise ValueError(
             "Unrecognized gradient method. Please choose one of "
@@ -792,6 +794,13 @@ class TSNEEmbedding(_EmbeddingArray):
         indicates that no approximation is to be made and produces exact results
         also producing longer runtime.
 
+    h2_tol: float
+        Only used when ``negative_gradient_method="h2"``. The relative accuracy
+        to which the hierarchical matrix is compressed, between 0 and 1. Lower
+        values provide more accurate gradient estimations at the cost of
+        longer runtime. It is not a bound on the error of the gradient, which
+        at the default 0.001 is a few tenths of a percent.
+
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
         The number of interpolation points to use within each grid cell for
@@ -1013,6 +1022,13 @@ class TSNEEmbedding(_EmbeddingArray):
             tree approximation method. Typical values range from 0.2 to 0.8. The
             value 0 indicates that no approximation is to be made and produces
             exact results also producing longer runtime.
+
+        h2_tol: float
+            Only used when ``negative_gradient_method="h2"``. The relative accuracy
+            to which the hierarchical matrix is compressed, between 0 and 1. Lower
+            values provide more accurate gradient estimations at the cost of
+            longer runtime. It is not a bound on the error of the gradient, which
+            at the default 0.001 is a few tenths of a percent.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -1628,6 +1644,13 @@ class TSNE(BaseEstimator):
         indicates that no approximation is to be made and produces exact results
         also producing longer runtime. Default is 0.5.
 
+    h2_tol: float
+        Only used when ``negative_gradient_method="h2"``. The relative accuracy
+        to which the hierarchical matrix is compressed, between 0 and 1. Lower
+        values provide more accurate gradient estimations at the cost of
+        longer runtime. It is not a bound on the error of the gradient, which
+        at the default 0.001 is a few tenths of a percent.
+
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
         The number of interpolation points to use within each grid cell for
@@ -1769,6 +1792,7 @@ class TSNE(BaseEstimator):
         callbacks_every_iters=50,
         random_state=None,
         verbose=False,
+        h2_tol=1e-3,
     ):
         self.n_components = n_components
         self.perplexity = perplexity
@@ -1790,6 +1814,7 @@ class TSNE(BaseEstimator):
         self.min_num_intervals = min_num_intervals
         self.ints_in_interval = ints_in_interval
         self.max_num_intervals = max_num_intervals
+        self.h2_tol = h2_tol
 
         # Check if the number of components match the initialization dimension
         if isinstance(initialization, np.ndarray):
@@ -2058,6 +2083,8 @@ class TSNE(BaseEstimator):
             "min_num_intervals": self.min_num_intervals,
             "ints_in_interval": self.ints_in_interval,
             "max_num_intervals": self.max_num_intervals,
+            # H2 params
+            "h2_tol": self.h2_tol,
             "max_grad_norm": self.max_grad_norm,
             "max_step_norm": self.max_step_norm,
             "n_jobs": self.n_jobs,
@@ -2299,6 +2326,7 @@ class gradient_descent:
         min_num_intervals=50,
         ints_in_interval=1,
         max_num_intervals=1000,
+        h2_tol=1e-3,
         reference_embedding=None,
         n_jobs=1,
         use_callbacks=False,
@@ -2386,6 +2414,13 @@ class gradient_descent:
             tree approximation method. Typical values range from 0.2 to 0.8. The
             value 0 indicates that no approximation is to be made and produces
             exact results also producing longer runtime.
+
+        h2_tol: float
+            Only used when ``negative_gradient_method="h2"``. The relative accuracy
+            to which the hierarchical matrix is compressed, between 0 and 1. Lower
+            values provide more accurate gradient estimations at the cost of
+            longer runtime. It is not a bound on the error of the gradient, which
+            at the default 0.001 is a few tenths of a percent.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
