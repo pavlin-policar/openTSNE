@@ -14,6 +14,7 @@ from scipy.sparse import csr_matrix
 from sklearn.datasets import load_digits
 
 from openTSNE import TSNE, TSNEEmbedding, affinity
+from openTSNE.callbacks import VerifyExaggerationError
 from openTSNE.tsne import kl_divergence_bh, kl_divergence_h2
 
 
@@ -263,6 +264,18 @@ class TestH2(unittest.TestCase):
             _h2._shared_repulsion.cache_clear()
             gc.collect()
         self.assertEqual([str(w.message) for w in caught], [])
+
+    def test_exaggeration_correction_of_the_error(self):
+        # 3,000 points, so that the repulsion comes from an H2 matrix. The callback
+        # raises if the corrected KL divergence differs from the one recomputed
+        rng = np.random.RandomState(0)
+        x = np.vstack((rng.normal(+1, 1, (1500, 4)), rng.normal(-1, 1, (1500, 4))))
+        for dof in (1, "auto"):
+            with self.subTest(dof=dof):
+                y = TSNE(neighbors="exact", negative_gradient_method="h2", dof=dof,
+                         n_jobs=2).prepare_initial(x)
+                y.optimize(10, exaggeration=5, inplace=True, callbacks_every_iters=1,
+                           callbacks=[VerifyExaggerationError(y)])
 
     def test_guarded_layouts_in_subprocess(self):
         # Keep a regression in the native partitioner from taking down pytest.

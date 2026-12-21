@@ -5,7 +5,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 
 from openTSNE import kl_divergence
-from openTSNE.tsne import IterationState, TSNEEmbedding
+from openTSNE.tsne import _H2_METHODS, IterationState, TSNEEmbedding, kl_divergence_h2
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +66,16 @@ class VerifyExaggerationError(Callback):
                 theta=params["theta"],
                 dof=state.dof,
             )
+        elif method in _H2_METHODS:
+            def f(indices, indptr, data, embedding):
+                P = csr_matrix((data, indices, indptr), shape=(len(embedding),) * 2)
+                return kl_divergence_h2(
+                    embedding,
+                    P,
+                    dof=state.dof,
+                    h2_params={"tolerance": params.get("h2_tol", 1e-3)},
+                    should_eval_error=True,
+                ).error
         else:
             raise ValueError(
                 "`VerifyExaggerationError` supports only the built-in negative "
