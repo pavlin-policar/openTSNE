@@ -1,0 +1,160 @@
+"""Independent checks of the optional H2 gradient and the optimizer boundary."""
+from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
+import subprocess
+import sys
+import unittest
+
+import numpy as np
+from scipy.sparse import csr_matrix
+from sklearn.datasets import load_digits
+
+from openTSNE import TSNE, TSNEEmbedding, affinity
+
+
+has_h2 = find_spec("openTSNE._h2") is not None
+if has_h2:
+    from openTSNE import _h2
+
+
+def exact(y, dof=1):
+    """Sum pair differences directly, without the H2 normalization identity."""
+    z = 0.0
+    force = np.empty_like(y)
+    for i in range(0, len(y), 128):
+        rows = np.arange(i, min(i + 128, len(y)))
+        diff = y[rows, None, :] - y[None, :, :]
+        base = 1 + np.einsum('ijk,ijk->ij', diff, diff) / dof
+        q = base ** -dof
+        q[rows - i, rows] = 0
+        z += q.sum()
+        force[rows] = np.einsum('ij,ijk->ik', q / base, diff)
+    return force / z, z
+
+
+def embedding(n=80, d=2):
+    rng = np.random.default_rng(42)
+    p = rng.random((n, n))
+    np.fill_diagonal(p, 0)
+    return TSNEEmbedding(rng.normal(size=(n, d)), affinity.PrecomputedAffinities(
+        csr_matrix(p + p.T)), negative_gradient_method="h2")
+
+
+class TestSelection(unittest.TestCase):
+    def test_explicit_selection(self):
+        y = embedding()
+        if has_h2:
+            self.assertTrue(np.isfinite(y.optimize(2)).all())
+        else:
+            with self.assertRaisesRegex(RuntimeError, "lacks H2"):
+                y.optimize(2)
+        self.assertTrue(np.isfinite(y.optimize(2, negative_gradient_method="auto")).all())
+
+    def test_unsupported_modes_leave_inputs_unchanged(self):
+        y = embedding()
+        coords = np.array(y)
+        p = y.affinities.P.data.copy()
+        with self.assertRaisesRegex(ValueError, "fixed"):
+            y.optimize(2, dof="auto", exaggeration=12, inplace=True)
+        with self.assertRaisesRegex(ValueError, "transform"):
+            y.transform(np.zeros((1, 2)))
+        with self.assertRaisesRegex(ValueError, "fixed"):
+            TSNE(negative_gradient_method="H2", dof="auto").fit(np.eye(100))
+        np.testing.assert_array_equal(y, coords)
+        np.testing.assert_array_equal(y.affinities.P.data, p)
+
+
+@unittest.skipUnless(has_h2, "openTSNE built without H2")
+class TestH2(unittest.TestCase):
+    def test_direct_and_compressed_forces(self):
+        # On these normal layouts, relative force and Z errors were below
+        # 0.007. Leave room for different proxy selections across BLAS builds.
+        for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
+            objective = _h2.H2Objective(d, dof)
+            for n in (1999, 2100):
+                with self.subTest(d=d, dof=dof, n=n):
+                    y = np.random.default_rng(42).normal(size=(n, d))
+                    expected, z = exact(y, dof)
+                    force, actual_z, _, _, compressed = objective.repulsion(y)
+                    self.assertEqual(compressed, n >= 2000)
+                    limit = 0.02 if compressed else 1e-11
+                    self.assertLess(abs(actual_z / z - 1), limit)
+                    self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), limit)
+
+    def test_gradient_and_kl_at_fixed_coordinates(self):
+        y = embedding()
+        a = np.asarray(y)
+        p = y.affinities.P.toarray()
+        diff = a[:, None] - a[None, :]
+        for dof in (1, 0.8):
+            base = 1 + (diff**2).sum(axis=-1) / dof
+            force, z = exact(a, dof)
+            grad = np.einsum('ij,ijk->ik', p / base, diff) - force
+            mask = p > 0
+            kl = np.sum(p[mask] * np.log(p[mask] * z * base[mask]**dof))
+            results = []
+            y.optimize(1, dof=dof, negative_gradient_method="H2", callbacks_every_iters=1,
+                       callbacks=lambda state: results.append(state))
+            self.assertEqual(len(results), 1)
+            np.testing.assert_allclose(results[0].gradient, grad, rtol=1e-11, atol=1e-15)
+            self.assertAlmostEqual(results[0].error, kl, places=11)
+
+    def test_invalid_inputs(self):
+        for d in (1, 4):
+            with self.assertRaisesRegex(ValueError, "2-D or 3-D"):
+                embedding(d=d).optimize(1)
+        for dof in (0, -1, np.nan, np.inf):
+            with self.assertRaises(ValueError):
+                _h2.H2Objective(2, dof)
+        for n in (8, 2000):
+            y = np.zeros((n, 2))
+            y[0, 0] = np.nan
+            with self.assertRaisesRegex(ValueError, "finite"):
+                _h2.H2Objective(2).repulsion(y)
+
+    def test_guarded_layouts_in_subprocess(self):
+        # Keep a regression in the native partitioner from taking down pytest.
+        subprocess.run([sys.executable, "-c", """
+import numpy as np
+from openTSNE import _h2
+from tests.test_h2 import exact
+
+h = _h2.H2Objective(2)
+rng = np.random.default_rng(42)
+rng.normal(size=(2000, 6))
+y = rng.normal(size=(2000, 2))
+dup = y.copy()
+dup[:101] = 0
+for coords in (dup, y * 1e-12 / np.ptp(y, axis=0).max(), np.zeros_like(y), y * 1e-11):
+    expected, z = exact(coords)
+    for i in range(3):
+        f, actual, *_ = h.repulsion(coords)
+        np.testing.assert_allclose(actual, z, rtol=0.02)
+        if np.linalg.norm(f - expected) > 0.02 * np.linalg.norm(expected):
+            raise AssertionError('bad force on guarded layout')
+        np.testing.assert_equal(np.isfinite(f).all(), True)
+"""], check=True, timeout=90)
+
+    def test_threaded_repeated_evaluations(self):
+        h = _h2.H2Objective(2)
+        y = np.random.default_rng(42).normal(size=(2100, 2))
+        cases = [y, y * 2048, y, y * 1e-4]
+        serial = [h.repulsion(a)[:2] for a in cases]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(h.repulsion, a, 2) for a in cases]
+            for future, (expected, z) in zip(futures, serial):
+                f, actual, *_ = future.result(timeout=60)
+                self.assertLess(np.linalg.norm(f - expected) / np.linalg.norm(expected), 1e-8)
+                self.assertLess(abs(actual / z - 1), 1e-8)
+
+    def test_fit_and_partial_optimization(self):
+        x = load_digits().data
+        x = np.concatenate([x, x[:300]])
+        y = TSNE(negative_gradient_method="H2", n_jobs=2, neighbors="exact",
+                 early_exaggeration_iter=3, n_iter=3, random_state=42).fit(x)
+        self.assertTrue(np.isfinite(y.kl_divergence_))
+        self.assertTrue(np.isfinite(y).all())
+        partial = y.prepare_partial(x[:5])
+        with self.assertRaisesRegex(ValueError, "partial"):
+            partial.optimize(1)
+        self.assertTrue(np.isfinite(partial.optimize(1, negative_gradient_method="bh")).all())

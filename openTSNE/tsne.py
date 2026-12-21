@@ -23,6 +23,7 @@ from openTSNE.quad_tree import QuadTree
 
 
 EPSILON = np.finfo(np.float64).eps
+_H2_METHODS = ("h2", "H2")
 
 log = logging.getLogger(__name__)
 
@@ -224,6 +225,22 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
         negative_gradient_method = kl_divergence_bh
     elif negative_gradient_method in {"fft", "FFT", "interpolation"}:
         negative_gradient_method = kl_divergence_fft
+    elif negative_gradient_method in _H2_METHODS:
+        if isinstance(embedding, PartialTSNEEmbedding):
+            raise ValueError("H2 does not support partial embeddings. Use `bh` or `fft`.")
+        dof = optim_params.get("dof", 1)
+        if dof == "auto":
+            raise ValueError("H2 requires a fixed `dof`.")
+        try:
+            from openTSNE._h2 import H2Objective
+        except ModuleNotFoundError as e:
+            if e.name != "openTSNE._h2":
+                raise
+            raise RuntimeError(
+                "This build of openTSNE lacks H2. Build with OpenMP and Accelerate "
+                "or OpenBLAS on a Unix platform, or select `bh` or `fft`."
+            ) from e
+        negative_gradient_method = H2Objective(embedding.shape[1], dof)
     else:
         raise ValueError(
             "Unrecognized gradient method. Please choose one of "
@@ -765,8 +782,9 @@ class TSNEEmbedding(_EmbeddingArray):
         using one of the following aliases: ``bh``, ``BH`` or ``barnes-hut``.
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
-        ``FFT`` or ``ìnterpolation``.A lternatively, you can use ``auto`` to
-        approximately select the faster method.
+        ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
+        ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
+        for full 2-D or 3-D embeddings with fixed ``dof``.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
@@ -984,14 +1002,11 @@ class TSNEEmbedding(_EmbeddingArray):
             resulting in faster convergence.
 
         negative_gradient_method: str
-            Specifies the negative gradient approximation method to use. For
-            smaller data sets, the Barnes-Hut approximation is appropriate and
-            can be set using one of the following aliases: ``bh``, ``BH`` or
-            ``barnes-hut``. For larger data sets, the FFT accelerated
-            interpolation method is more appropriate and can be set using one of
-            the following aliases: ``fft``, ``FFT`` or ``ìnterpolation``.
-            Alternatively, you can use ``auto`` to approximately select the
-            faster method.
+            ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
+            for full 2-D or 3-D embeddings with fixed ``dof``. ``auto`` never
+            selects H2. It chooses between Barnes-Hut (``bh``, ``BH``,
+            ``barnes-hut``) for smaller data sets and interpolation (``fft``,
+            ``FFT``, ``interpolation``) for larger ones.
 
         theta: float
             This is the trade-off parameter between speed and accuracy of the
@@ -1214,6 +1229,12 @@ class TSNEEmbedding(_EmbeddingArray):
             The positions of the new points in the embedding space.
 
         """
+
+        if self.gradient_descent_params.get("negative_gradient_method") in _H2_METHODS:
+            raise ValueError(
+                "H2 does not support transform. Use `prepare_partial` and "
+                "optimize with `bh` or `fft`."
+            )
 
         # Since the standard usage of t-SNE uses perplexities, check if the
         # currently used affinity class supports either the `perplexity` or
@@ -1691,8 +1712,14 @@ class TSNE(BaseEstimator):
         using one of the following aliases: ``bh``, ``BH`` or ``barnes-hut``.
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
-        ``FFT`` or ``ìnterpolation``. Alternatively, you can use ``auto`` to
+        ``FFT`` or ``interpolation``. Alternatively, you can use ``auto`` to
         approximately select the faster method.
+
+        ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
+        for full 2-D or 3-D embeddings with fixed ``dof``. It requires a build
+        with OpenMP and either Accelerate or OpenBLAS. ``auto`` never selects
+        H2. To add points, use ``prepare_partial`` and optimize with ``bh`` or
+        ``fft`` instead of calling ``transform``.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -1832,6 +1859,8 @@ class TSNE(BaseEstimator):
         if self.verbose:
             print("-" * 80, repr(self), "-" * 80, sep="\n")
 
+        if self.dof == "auto" and self.negative_gradient_method in _H2_METHODS:
+            raise ValueError("H2 requires a fixed `dof`.")
         embedding = self.prepare_initial(X, affinities, initialization)
 
         # With `dof="auto"`, dof is held at 1 during early exaggeration, where
