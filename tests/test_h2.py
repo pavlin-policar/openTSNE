@@ -1,5 +1,6 @@
 """Independent checks of the optional H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
+import gc
 from importlib.util import find_spec
 import os
 import subprocess
@@ -150,6 +151,17 @@ class TestH2(unittest.TestCase):
             y[0, 0] = np.nan
             with self.assertRaisesRegex(ValueError, "finite"):
                 _h2.H2Objective(2).repulsion(y)
+        with self.assertRaisesRegex(ValueError, "degrees of freedom"):
+            _h2.H2Objective(2, 1)(np.zeros((8, 2)), None, 0.8)
+
+    def test_objective_removes_its_proxy_files(self):
+        objective = _h2.H2Objective(2)
+        objective.repulsion(np.random.default_rng(42).normal(size=(2000, 2)))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del objective
+            gc.collect()
+        self.assertEqual([str(w.message) for w in caught], [])
 
     def test_guarded_layouts_in_subprocess(self):
         # Keep a regression in the native partitioner from taking down pytest.

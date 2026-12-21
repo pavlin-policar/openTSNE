@@ -131,7 +131,8 @@ cdef void _kernel_bimv(
     const void *krnl_param, const double *x_in_0, const double *x_in_1,
     double *x_out_0, double *x_out_1,
 ) noexcept nogil:
-    """Only H2P_matvec uses this, as the fallback of the fused product."""
+    """H2P_build asks for one. Nothing calls it: only H2P_matvec would, and the fused
+    product stands in for that."""
     cdef const KernelParams *p = <const KernelParams *> krnl_param
     if p.pt_dim == 2:
         Quadratic_2D_krnl_bimv_intrin_t(coord0, ld0, n0, coord1, ld1, n1, <const void *> p.quad,
@@ -296,6 +297,11 @@ cdef class H2Objective:
         cdef int i
         for i in range(PP_CACHE_SLOTS):
             _pp_free(self._pp_cache[i].pp, self._pp_cache[i].max_level)
+
+    def __del__(self):
+        # Not left to the directory's own finalizer, which warns
+        if self._directory is not None:
+            self._directory.cleanup()
 
     cdef void _prepare_proxies(self) except *:
         if self._pp_path is None:
@@ -558,6 +564,9 @@ cdef class H2Objective:
         return np.asarray(force), z, np.asarray(s), bool(used_h2)
 
     def __call__(self, embedding, P, dof, n_jobs=1, should_eval_error=False, **_):
+        if dof != self.dof:
+            # The kernel of the repulsion is fixed when the objective is built
+            raise ValueError("This H2 objective has %g degrees of freedom, not %g." % (self.dof, dof))
         gradient, sum_Q = self.repulsion(embedding, n_jobs)[:2]
         gradient *= -1
         sum_P, error, _ = _tsne.estimate_positive_gradient_nn(
