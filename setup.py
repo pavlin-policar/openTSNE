@@ -228,9 +228,7 @@ def get_openmp_prefixes():
     """Installation prefixes to search for an OpenMP runtime.
 
     Apple's compiler ships without one, and every way of installing `libomp`
-    on macOS puts it somewhere the compiler does not look by default. Without
-    this search the build falls back to a single-threaded extension on a
-    machine that is perfectly capable of running the parallel one.
+    on macOS puts it somewhere the compiler does not look by default.
     """
     if platform.system() != "Darwin":
         return []
@@ -252,6 +250,20 @@ def get_openmp_prefixes():
         "/opt/local",  # MacPorts
     ]
     return [p for p in prefixes if p and isdir(join(p, "include"))]
+
+
+NO_OPENMP_MESSAGE = {
+    "Darwin": (
+        "openTSNE requires OpenMP, which Apple's compiler comes without. Install it with "
+        "`brew install libomp` and try again. If it is installed, it may lack one of the "
+        "architectures that your Python builds for: set ARCHFLAGS=\"-arch arm64\", or "
+        "\"-arch x86_64\" on an Intel Mac."
+    ),
+    "Linux": (
+        "openTSNE requires OpenMP. It comes with gcc; for clang, install the package "
+        "libomp-dev or its equivalent."
+    ),
+}
 
 
 class CythonBuildExt(build_ext):
@@ -310,8 +322,8 @@ class CythonBuildExt(build_ext):
                     extra_compile_args += [flag]
                     break
 
-        # We will disable openmp flags if the compiler doesn't support it. This
-        # is only really an issue with OSX clang
+        # The H2 extension divides its work between OpenMP threads and is part of every
+        # build, so a compiler without OpenMP cannot build openTSNE
         omp_compile_args, omp_link_args = [], []
         if compiler == "msvc":
             omp_compile_args, omp_link_args = ["/openmp"], ["/openmp"]
@@ -344,31 +356,23 @@ class CythonBuildExt(build_ext):
                 "omp", libraries=["gomp"], extra_postargs=omp_compile_args
             ) or has_c_library("omp", extra_postargs=omp_compile_args)
 
-        if found_openmp:
-            print("Found openmp. Compiling with openmp flags...")
-            extra_compile_args += omp_compile_args
-            extra_link_args += omp_link_args
-        else:
-            warnings.warn(
-                "You appear to be using a compiler which does not support "
-                "openMP, meaning that the library will not be able to run on "
-                "multiple cores. Please install/enable openMP to use multiple "
-                "cores."
-            )
-
-        h2 = next((e for e in self.extensions if e.name == "openTSNE._h2"), None)
-        if h2 is not None:
-            if not found_openmp or compiler != "unix":
-                warnings.warn("Building without H2. It requires OpenMP and a Unix C compiler.")
-                self.extensions.remove(h2)
-            else:
-                h2.extra_compile_args.append("-std=gnu11")
+        if not found_openmp:
+            raise CompileError(NO_OPENMP_MESSAGE.get(
+                platform.system(), "openTSNE requires a C compiler with OpenMP."))
 
         for extension in self.extensions:
+            is_h2 = extension.name == "openTSNE._h2"
             extension.extra_compile_args += extra_compile_args
-            extension.extra_link_args += extra_link_args
-            if extension is h2:
-                extension.extra_compile_args += ["-fno-fast-math", "-ffp-contract=off"]
+            extension.extra_link_args += extra_link_args + omp_link_args
+            if compiler == "msvc" and is_h2:
+                # The same OpenMP runtime as /openmp, and `omp simd` besides
+                extension.extra_compile_args += [
+                    "/openmp:experimental", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS"]
+            else:
+                extension.extra_compile_args += omp_compile_args
+            if compiler == "unix" and is_h2:
+                extension.extra_compile_args += [
+                    "-std=gnu11", "-fno-fast-math", "-ffp-contract=off"]
 
         # Add numpy and system include directories
         for extension in self.extensions:
@@ -427,25 +431,17 @@ else:
     extensions.append(extension_)
 
 
-def h2_extension():
-    if os.name != "posix" or os.environ.get("OPENTSNE_NO_H2"):
-        return None
-    root = Path("openTSNE/dependencies/h2pack")
-    return Extension(
-        "openTSNE._h2",
-        ["openTSNE/_h2.pyx", *sorted(str(path) for path in root.rglob("*.c"))],
-        depends=["openTSNE/_h2_kernels.h", *sorted(str(path) for path in root.rglob("*.h"))],
-        include_dirs=["openTSNE", str(root)],
-        libraries=["m"] if os.name == "posix" else [],
-        # Array versions of log and exp, part of macOS
-        extra_link_args=["-framework", "Accelerate"] if platform.system() == "Darwin" else [],
-        language="c",
-    )
-
-
-h2 = h2_extension()
-if h2 is not None:
-    extensions.append(h2)
+h2_path = Path("openTSNE/dependencies/h2pack")
+extensions.append(Extension(
+    "openTSNE._h2",
+    ["openTSNE/_h2.pyx", *sorted(str(path) for path in h2_path.rglob("*.c"))],
+    depends=["openTSNE/_h2_kernels.h", *sorted(str(path) for path in h2_path.rglob("*.h"))],
+    include_dirs=["openTSNE", str(h2_path)],
+    libraries=["m"] if os.name == "posix" else [],
+    # Array versions of log and exp, part of macOS
+    extra_link_args=["-framework", "Accelerate"] if platform.system() == "Darwin" else [],
+    language="c",
+))
 
 
 def readme():

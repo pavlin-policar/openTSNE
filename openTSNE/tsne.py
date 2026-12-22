@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 from sklearn.base import BaseEstimator
 
-from openTSNE import _tsne, utils
+from openTSNE import _h2, _tsne, utils
 from openTSNE import initialization as initialization_scheme
 from openTSNE.affinity import Affinities, MultiscaleMixture
 from openTSNE.optimizer import (
@@ -228,7 +228,7 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     elif negative_gradient_method in _H2_METHODS:
         # Check the dimension and tolerance, and that this build has H2, before the
         # optimization starts and exaggerates P: getting the evaluator does all three
-        _import_h2()._shared_repulsion(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
+        _h2._shared_repulsion(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
         negative_gradient_method = kl_divergence_h2
     else:
         raise ValueError(
@@ -1253,11 +1253,6 @@ class TSNEEmbedding(_EmbeddingArray):
                 f"`prepare_partial` and `optimize` to add points to the embedding."
             )
 
-        # A saved embedding may be loaded by a build without H2. Check before
-        # centering changes its coordinates in place.
-        if self.gradient_descent_params.get("negative_gradient_method") in _H2_METHODS:
-            _import_h2()
-
         # Center the current embedding
         self -= (np.max(self, axis=0) + np.min(self, axis=0)) / 2
 
@@ -1729,10 +1724,9 @@ class TSNE(BaseEstimator):
         ``FFT`` or ``interpolation``. Alternatively, you can use ``auto`` to
         approximately select the faster method.
 
-        ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for 2-D or 3-D embeddings. It requires a build with OpenMP and
-        either Accelerate or OpenBLAS. ``auto`` never selects H2. During
-        ``transform``, the hierarchy is built only on the fitted points.
+        ``h2`` or ``H2`` selects the hierarchical matrix approximation for 2-D
+        or 3-D embeddings. ``auto`` never selects H2. During ``transform``, the
+        hierarchy is built only on the fitted points.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -2268,25 +2262,12 @@ def kl_divergence_fft(
     )
 
 
-def _import_h2():
-    try:
-        import openTSNE._h2 as _h2
-    except ModuleNotFoundError as e:
-        if e.name != "openTSNE._h2":
-            raise
-        raise RuntimeError(
-            "This build of openTSNE lacks H2. Build with OpenMP and Accelerate "
-            "or OpenBLAS on a Unix platform, or select `bh` or `fft`."
-        ) from e
-    return _h2
-
-
 def _get_h2_reference(reference_embedding, dof, tolerance, n_jobs):
     """The H2 tree of a reference embedding, kept on the embedding and built
     again only if its coordinates, the dof or the tolerance have changed."""
     reference = getattr(reference_embedding, "_h2_reference", None)
     if reference is None or not reference.matches(reference_embedding, dof, tolerance):
-        reference = _import_h2().H2Reference(
+        reference = _h2.H2Reference(
             reference_embedding, dof, tolerance=tolerance, num_threads=n_jobs
         )
         # A plain array cannot hold attributes
@@ -2310,7 +2291,7 @@ def kl_divergence_h2(
 
     if reference_embedding is None:
         reference_embedding = embedding
-        sum_Q, alpha_grad_neg = _import_h2().estimate_negative_gradient_h2(
+        sum_Q, alpha_grad_neg = _h2.estimate_negative_gradient_h2(
             embedding,
             gradient,
             dof=dof,
@@ -2328,7 +2309,7 @@ def kl_divergence_h2(
             raise ValueError("Expected one affinity per query and reference point pair.")
         reference = h2_params.get("reference")
         if reference is None:
-            reference = _import_h2().H2Reference(
+            reference = _h2.H2Reference(
                 reference_embedding, dof, num_threads=n_jobs, **h2_params
             )
         sum_Q = reference.subtract(embedding, gradient, n_jobs)

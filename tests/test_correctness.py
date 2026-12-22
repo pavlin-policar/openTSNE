@@ -1,6 +1,5 @@
 import unittest
 from functools import partial
-from importlib.util import find_spec
 
 from scipy.spatial.distance import pdist, squareform
 
@@ -63,10 +62,7 @@ class TestTSNECorrectness(unittest.TestCase):
         )
 
     def test_error_exaggeration_correction_with_learned_dof(self):
-        methods = ["bh", "fft", "auto"]
-        if find_spec("openTSNE._h2") is not None:
-            methods.append("h2")
-        for method in methods:
+        for method in ["bh", "fft", "auto", "h2"]:
             with self.subTest(method=method):
                 tsne = openTSNE.TSNE(
                     neighbors="exact", negative_gradient_method=method, dof="auto"

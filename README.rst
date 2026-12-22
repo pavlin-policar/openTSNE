@@ -57,10 +57,8 @@ in the root directory to install the appropriate dependencies and compile the ne
 
 Please note that openTSNE requires a C/C++ compiler to be available on the system.
 
-In order for openTSNE to utilize multiple threads, the C/C++ compiler
-must support ``OpenMP``. In practice, almost all compilers
-implement this with the exception of older version of ``clang`` on OSX
-systems.
+The compiler must support ``OpenMP``. GCC and Visual Studio do; on macOS,
+install it for Apple's compiler with ``brew install libomp``.
 
 To squeeze the most out of openTSNE, you may also consider installing
 FFTW3 prior to installation. FFTW3 implements the Fast Fourier

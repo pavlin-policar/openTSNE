@@ -1,13 +1,15 @@
 """Compare a built openTSNE with a recursive tsne-h2pack-python checkout.
 
 Run `python benchmarks/h2/compare.py PATH_TO_CHECKOUT` with openTSNE installed.
-The reference runs in a separate process with the same BLAS and strict floating
-point arithmetic. The comparison covers fresh forces, not optimizer schedules.
+The reference needs a BLAS, Accelerate or OpenBLAS, and runs in a separate process with
+strict floating point arithmetic. The comparison covers fresh forces, not optimizer
+schedules.
 
-Run it from the root of the openTSNE checkout, or with openTSNE installed. The two
-agree to rounding, not bit for bit: openTSNE leaves the self term out of its sums
-and centers the coordinates, where the reference adds the self term and subtracts
-it again. Up to that change (openTSNE 3cbe428) every value was identical.
+Run it from the root of the openTSNE checkout, or with openTSNE installed. Where
+both sum over all pairs, they agree to rounding. Through an H2 matrix they agree to 3 times
+its tolerance, as two approximations that each keep to it: openTSNE draws the candidates for the proxy points from a generator of its own,
+which selects other proxy points. Up to that change (openTSNE 42966fb) the two agreed to
+rounding there as well.
 """
 import ctypes as ct
 import os
@@ -22,10 +24,24 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 PIN = "4afb89c281bef048f1452b943c07ed4cc43ab374"
 REPEATS = 3
-# Largest relative difference from the reference that still counts as rounding. Z and
-# the force get more room: on the spread-out case the reference's own Z is 5e-7 from
-# the sum over all pairs, having subtracted two nearly equal sums.
-TOLERANCE = {'s': 1e-9, 'z': 1e-6, 'force': 1e-6}
+# Largest relative difference from the reference without an H2 matrix. Z and the force get
+# more room: the reference subtracts two nearly equal sums.
+ROUNDING = {'s': 1e-9, 'z': 1e-6, 'force': 1e-6}
+
+
+# In place of H2Pack's own wrapper, which knows neither Accelerate nor a BLAS of which the
+# thread count is left alone
+BLAS_ADAPTER = """
+#ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
+typedef enum CBLAS_TRANSPOSE CBLAS_TRANSPOSE;
+typedef enum CBLAS_ORDER CBLAS_LAYOUT;
+#else
+#include <cblas.h>
+#endif
+#define BLAS_SET_NUM_THREADS(n) ((void)(n))
+#define sparse_matrix_destroy tsne_sparse_matrix_destroy
+"""
 
 
 def build(root, library):
@@ -35,17 +51,15 @@ def build(root, library):
     if git('rev-parse', 'HEAD') != PIN or git('status', '--porcelain', '-uno'):
         raise ValueError(f'Expected an unmodified recursive checkout of {PIN}')
     h2 = root / 'H2Pack/src'
-    vendor = HERE.parents[1] / 'openTSNE/dependencies/h2pack'
-    sources = [h2 / p.name for p in sorted(vendor.glob('*.c'))]
-    # The reference also links a one-column fallback for unsupported kernels.
-    if h2 / 'H2Pack_matvec.c' not in sources:
-        sources.append(h2 / 'H2Pack_matvec.c')
+    sources = [h2 / (name + '.c') for name in (
+        'DAG_task_queue', 'H2Pack_ID_compress', 'H2Pack_aux_structs', 'H2Pack_build',
+        'H2Pack_gen_proxy_point', 'H2Pack_matvec', 'H2Pack_partition', 'H2Pack_typedef',
+        'H2Pack_utils', 'utils')]
     sources += [root / 'src' / (name + '.c') for name in (
         'tsne_h2_matmul', 'tsne_kernels', 'tsne_utils', 'tsne_reorder')]
     # Accelerate and tsne_utils.c both declare sparse_matrix_destroy.
     adapter = library.with_suffix('.h')
-    adapter.write_text('#include "' + str(vendor / 'linalg_lib_wrapper.h') + '"\n'
-                       '#define sparse_matrix_destroy tsne_sparse_matrix_destroy\n')
+    adapter.write_text(BLAS_ADAPTER)
     flags = ['-std=gnu11', '-O3', '-fno-fast-math', '-ffp-contract=off', '-fPIC',
              '-I' + str(root / 'include'), '-I' + str(root / 'src'), '-I' + str(h2),
              '-D__LINALG_LIB_WRAPPER_H__', '-include', str(adapter)]
@@ -110,7 +124,7 @@ def compare(directory):
                     if not np.isfinite(actual).all() or np.shape(actual) != expected.shape:
                         raise AssertionError((name, key))
                     difference = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
-                    if not difference <= TOLERANCE[key]:
+                    if not difference <= (3 * tol if used else ROUNDING[key]):
                         print(name, i, key, 'relative difference', difference)
                         failures += 1
                     worst = max(worst, difference)

@@ -1,8 +1,7 @@
-"""Independent checks of the optional H2 gradient and the optimizer boundary."""
+"""Independent checks of the H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import gc
-from importlib.util import find_spec
 import os
 import pickle
 import subprocess
@@ -15,14 +14,9 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from sklearn.datasets import load_digits
 
-from openTSNE import TSNE, TSNEEmbedding, affinity
+from openTSNE import TSNE, TSNEEmbedding, _h2, affinity
 from openTSNE.callbacks import VerifyExaggerationError
 from openTSNE.tsne import kl_divergence_bh, kl_divergence_h2
-
-
-has_h2 = find_spec("openTSNE._h2") is not None
-if has_h2:
-    from openTSNE import _h2
 
 
 def exact(y, dof=1):
@@ -66,25 +60,10 @@ def embedding(n=80, d=2):
 class TestSelection(unittest.TestCase):
     def test_explicit_selection(self):
         y = embedding()
-        if has_h2:
-            self.assertTrue(np.isfinite(y.optimize(2)).all())
-        else:
-            with self.assertRaisesRegex(RuntimeError, "lacks H2"):
-                y.optimize(2)
+        self.assertTrue(np.isfinite(y.optimize(2)).all())
         self.assertTrue(np.isfinite(y.optimize(2, negative_gradient_method="auto")).all())
 
-    @unittest.skipIf(has_h2, "requires a build without H2")
-    def test_transform_without_h2_does_not_recenter_reference(self):
-        x = np.random.default_rng(42).normal(size=(120, 4))
-        y = TSNE(neighbors="exact", negative_gradient_method="h2").prepare_initial(x)
-        y += 1
-        before = np.array(y)
-        with self.assertRaisesRegex(RuntimeError, "lacks H2"):
-            y.transform(x[:1], n_iter=1)
-        np.testing.assert_array_equal(y, before)
 
-
-@unittest.skipUnless(has_h2, "openTSNE built without H2")
 class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
         # On these normal layouts, relative force and Z errors were below
