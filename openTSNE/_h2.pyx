@@ -606,8 +606,9 @@ cdef class _Kernel:
         entry.n_seen = entry.n_seen + 1
         return pp
 
-    cdef int _build(self, const double *Y, int n, H2Pack_p *out) noexcept nogil:
-        """The H2 matrix of K on Y, or NULL in out where the sums are to be direct.
+    cdef int _build(self, const double *Y, int n, bint product, H2Pack_p *out) noexcept nogil:
+        """The H2 matrix of K on Y, or NULL in out where the sums are to be direct: with
+        `product`, also where a leaf is too large for the dense block of a matrix product.
         Returns 0, or a negative number on failure."""
         cdef H2Pack_p h2 = NULL
         cdef double tol = self.tolerance
@@ -646,7 +647,7 @@ cdef class _Kernel:
             return 0
         # A stopped leaf can exceed the normal 100-point limit. Bound the
         # dense scratch block per thread rather than allocating N².
-        for i in range(h2.n_leaf_node):
+        for i in range(h2.n_leaf_node if product else 0):
             node = h2.height_nodes[i]
             # pt_cluster holds the first and the last point of a node
             if h2.pt_cluster[2 * node + 1] - h2.pt_cluster[2 * node] + 1 > MAX_LEAF_POINTS:
@@ -679,7 +680,7 @@ cdef int _evaluate(_Kernel kernel, const double *Y, const double *points, int n,
     cdef double *outputs[4]
     cdef double total = 0
     cdef tsne_h2_second_fptr second = NULL
-    status = kernel._build(Y, n, &h2)
+    status = kernel._build(Y, n, True, &h2)
     if status != 0:
         return status
     used_h2[0] = h2 != NULL
@@ -864,7 +865,7 @@ cdef class H2Reference:
         with _h2_threads(num_threads):
             self.kernel._prepare_proxies()
             with nogil:
-                status = self.kernel._build(&y[0, 0], n, &self.tree)
+                status = self.kernel._build(&y[0, 0], n, False, &self.tree)
         if status != 0:
             raise RuntimeError(_FAILURES[status])
         if self.tree == NULL:
@@ -887,6 +888,11 @@ cdef class H2Reference:
 
     def __deepcopy__(self, memo):
         return self
+
+    @property
+    def compressed(self):
+        """Whether the far field comes from an H2 matrix, rather than direct sums."""
+        return self.tree != NULL
 
     def matches(self, const double[:, ::1] reference not None, double dof, double tolerance):
         """Whether this was built from exactly these coordinates and settings."""
@@ -1036,8 +1042,9 @@ cdef class H2Reference:
             mass[i] = self._visit(root, &embedding[i, 0], &force[i, 0])
         cdef double total = 0
         for i in range(n):
-            if not isfinite(mass[i]) or mass[i] <= 0:
-                raise RuntimeError("H2 requires positive, finite query normalizations.")
+            # A query so far out that every kernel value underflows has no mass and no force
+            if not isfinite(mass[i]) or mass[i] < 0:
+                raise RuntimeError("H2 requires non-negative, finite query normalizations.")
             total += mass[i]
             for k in range(d):
                 gradient[i, k] -= force[i, k] / (mass[i] + DBL_EPSILON)

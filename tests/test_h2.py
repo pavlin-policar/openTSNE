@@ -116,6 +116,23 @@ class TestH2(unittest.TestCase):
                 self.assertLess(abs(actual_z / z - 1), 0.02)
                 self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.02)
 
+    def test_kernel_values_that_underflow_when_squared(self):
+        # At high dof the far field of a wide layout is below 1e-162, whose square is 0
+        y = np.random.default_rng(42).normal(size=(2100, 2)) * 60
+        for dof in (30, 100, 300):
+            with self.subTest(dof=dof):
+                expected, z = exact(y, dof)
+                force, actual_z, _, compressed = _h2.H2Repulsion(2).repulsion(y, dof=dof)
+                self.assertTrue(compressed)
+                self.assertLess(abs(actual_z / z - 1), 0.005)
+                self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.005)
+
+        # A query whose kernel values all underflow has no force, rather than no result
+        for ref in (y[:100], y):
+            gradient = np.ones((1, 2))
+            self.assertEqual(_h2.H2Reference(ref, 100).subtract(np.full((1, 2), 1e5), gradient), 0)
+            np.testing.assert_array_equal(gradient, 1)
+
     def test_rounding_loss_raises(self):
         # Two tight groups a billion apart: the differences behind the force and Z
         # have no digits left, and a wrong result must not pass for a right one
@@ -213,6 +230,21 @@ class TestH2(unittest.TestCase):
                     tree = _h2.H2Reference(ref, dof)
                     masses = [tree.subtract(row[None], np.zeros((1, d))) for row in query]
                     np.testing.assert_allclose(masses, q.sum(axis=1), rtol=limit)
+
+    def test_transform_with_many_coincident_reference_points(self):
+        # A product needs a dense block per leaf and gives up on these; queries do not
+        rng = np.random.default_rng(42)
+        ref = rng.normal(size=(6000, 2)) * 3
+        ref[:3000] = ref[0]
+        query = np.vstack([ref[:1], rng.normal(size=(20, 2)) * 3])
+        diff = query[:, None] - ref[None, :]
+        q = 1 / (1 + (diff**2).sum(axis=2))
+        expected = -np.einsum('ij,ijk->ik', q**2, diff) / q.sum(axis=1)[:, None]
+        reference = _h2.H2Reference(ref, 1)
+        self.assertTrue(reference.compressed)
+        gradient = np.zeros_like(query)
+        reference.subtract(query, gradient)
+        self.assertLess(np.linalg.norm(gradient - expected) / np.linalg.norm(expected), 0.005)
 
     def test_partial_tolerance_controls_compression(self):
         rng = np.random.default_rng(42)

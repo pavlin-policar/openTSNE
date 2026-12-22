@@ -193,6 +193,18 @@ void H2P_build_H2_UJ_proxy(H2Pack_p h2pack)
             }
             #endif
 
+            // The interpolative decomposition does not depend on the scale of the block, but
+            // its column norms do: they square the entries, and the square of a kernel value
+            // below 1e-162 is 0. Scale the largest entry to 1. A block whose entries are all
+            // 0 carries nothing; any basis serves it.
+            {
+                const size_t A_size = (size_t) A_block->nrow * A_block->ncol;
+                DTYPE A_max = 0.0;
+                for (size_t k = 0; k < A_size; k++) A_max = MAX(A_max, DABS(A_block->data[k]));
+                if (A_max > 0.0) for (size_t k = 0; k < A_size; k++) A_block->data[k] /= A_max;
+                else for (size_t k = 0; k < A_size; k++) A_block->data[k] = 1.0;
+            }
+
             // (5) ID compress
             // Note: A is transposed in ID compress, be careful when calculating the buffer size
             if (krnl_dim == 1)
