@@ -246,6 +246,41 @@ class TestH2(unittest.TestCase):
         reference.subtract(query, gradient)
         self.assertLess(np.linalg.norm(gradient - expected) / np.linalg.norm(expected), 0.005)
 
+    def test_transform_far_field_expansions(self):
+        # Queries take the distant part of the reference from polynomials over the boxes of
+        # the tree. The forces must keep to the tolerance and not depend on the batch
+        rng = np.random.default_rng(42)
+        normal = rng.normal(size=(6000, 2)) * 20
+        solid = rng.normal(size=(6000, 3)) * 15
+        # No reference points where the queries are, so that no leaf holds them
+        corner = rng.uniform(-60, 60, size=(9000, 2))
+        corner = corner[(corner < 0).any(axis=1)]
+        for name, ref, query, dof, tolerance, expanded in [
+            ("normal", normal, normal[:150] + 0.3, 1, 1e-3, True),
+            ("low dof", normal, normal[:150] + 0.3, 0.3, 1e-3, True),
+            ("strict", normal, normal[:150] + 0.3, 1, 1e-5, True),
+            ("3-D", solid, solid[:150] + 0.3, 0.8, 1e-3, True),
+            ("empty corner", corner, rng.uniform(1, 59, size=(150, 2)), 1, 1e-3, True),
+            ("outside", normal, normal[:150] + 300, 1, 1e-3, True),
+            # The kernel falls too fast across a box for a polynomial
+            ("high dof", normal, normal[:150] + 0.3, 10, 1e-3, False),
+        ]:
+            with self.subTest(name):
+                diff = query[:, None] - ref[None, :]
+                q = (1 + (diff**2).sum(axis=2) / dof) ** -dof
+                expected = -np.einsum("ij,ijk->ik", q ** (1 + 1 / dof), diff) / q.sum(axis=1)[:, None]
+                reference = _h2.H2Reference(ref, dof, tolerance)
+                self.assertEqual(reference.order > 0, expanded)
+                batch = np.zeros_like(query)
+                mass = reference.subtract(query, batch, 2)
+                self.assertLess(abs(mass / q.sum() - 1), 10 * tolerance)
+                self.assertLess(np.linalg.norm(batch - expected) / np.linalg.norm(expected),
+                                10 * tolerance)
+                single = np.zeros_like(query[:5])
+                for i in range(5):
+                    reference.subtract(query[i:i + 1], single[i:i + 1])
+                np.testing.assert_array_equal(single, batch[:5])
+
     def test_partial_tolerance_controls_compression(self):
         rng = np.random.default_rng(42)
         ref = rng.normal(size=(3100, 2)) * 3

@@ -31,6 +31,7 @@ import threading
 import warnings
 from contextlib import contextmanager
 from functools import lru_cache
+from itertools import chain, product
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +69,14 @@ cdef extern from "_h2_kernels.h" nogil:
     double h2_kernel_rows_with_dof(const double *coord0, int ld0, int n0, const double *coord1,
                                    int ld1, int n1, int dim, bint unit, double c, double a,
                                    double *mat, int ldm, const double *w0, const double *w1)
+    double h2_direct(const double *y, Py_ssize_t ld, Py_ssize_t n, const double *p, int dim,
+                     bint unit, double c, double a, double *g)
+    double h2_far(const double *y, const double *w, Py_ssize_t ld, int n, const double *p,
+                  const double *delta, int dim, bint unit, double c, double a, double *g)
+    enum: H2_MAX_ORDER
+    void h2_chebyshev(double t, int order, double *T)
+    double h2_expansion(const double *coef, int order, int dim, double (*T)[H2_MAX_ORDER])
+    void h2_expansion_fit(double *v, double *tmp, int order, int dim, const double *C)
 
 # Box widths covered by the proxy-point file, and the number of proxy-point sets an
 # evaluator keeps in memory, as in the reference
@@ -659,16 +668,75 @@ cdef class H2Repulsion:
         return self._run(embedding, n_jobs, True, dof)[4]
 
 
+def _chebyshev(int order):
+    """The Chebyshev nodes in [-1, 1], and the matrix from values there to coefficients."""
+    angles = np.pi * (np.arange(order) + 0.5) / order
+    matrix = 2.0 / order * np.cos(np.arange(order)[:, None] * angles)
+    matrix[0] /= 2
+    return np.cos(angles), matrix
+
+
+@lru_cache(maxsize=64)
+def _expansion_order(int n_dim, double dof, double tolerance, double width):
+    """The order at which a polynomial over a box of this width has the force and the row
+    mass of a point one width away to the tolerance, relative to their size where the
+    polynomial is evaluated. 0 if no order up to H2_MAX_ORDER has: at high dof the kernel
+    falls by orders of magnitude across a box."""
+    cdef int order, k
+    test = np.linspace(-1, 1, 9)
+    # The nearest sources lie at 3 half widths from the center of the box
+    sources = [(3.0,) + rest for rest in product((0.0, 0.5, 1.0, 2.0, 3.0), repeat=n_dim - 1)]
+
+    def fields(axis, source):
+        delta = np.stack(np.meshgrid(*[axis] * n_dim, indexing="ij"))
+        delta = (delta - np.reshape(source, (n_dim,) + (1,) * n_dim)) * (width / 2)
+        r2 = (delta**2).sum(axis=0)
+        log_q = -dof * np.log1p(r2 / dof)
+        # Relative to the largest mass over the box, which keeps clear of underflow
+        q = np.exp(log_q - log_q.max())
+        kernel = q / (1 + r2 / dof)
+        return np.concatenate([q[None], kernel * delta]), q, kernel * np.sqrt(r2), log_q.max()
+
+    for order in range(3, H2_MAX_ORDER + 1):
+        nodes, matrix = _chebyshev(order)
+        interpolate = np.cos(np.arccos(test)[:, None] * np.arange(order)) @ matrix
+        error = 0.0
+        for source in sources:
+            values, _, _, scale = fields(nodes, source)
+            expected, mass, force, expected_scale = fields(test, source)
+            values = values * np.exp(scale - expected_scale)
+            for k in range(1, n_dim + 1):
+                values = np.moveaxis(np.tensordot(interpolate, values, (1, k)), 0, k)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                relative = np.abs(values - expected) / np.stack([mass] + [force] * n_dim)
+            error = max(error, relative.max())
+            if not error <= tolerance:
+                break
+        else:
+            return order
+    return 0
+
+
 cdef class H2Reference:
     """The fixed source side of a rectangular H2 product. It holds its own copy of the
     reference and never changes, so that evaluations, threads and copies of an embedding
-    can share it."""
+    can share it.
+
+    A query sums over the few nodes near it and takes the rest of the reference from a
+    polynomial: every node of the tree has one for the field, in its box, of all that lies
+    at least a box width away. The field does not depend on the queries, so it is expanded
+    once, and a query is evaluated by itself whatever else is in its batch."""
     cdef H2Pack_p tree
     cdef _Kernel kernel
-    cdef const double[:, ::1] points
+    cdef const double[:, ::1] points      # (d, n), in tree order once there is a tree
     cdef double[::1] center
     cdef Py_ssize_t[::1] offsets
-    cdef double[:, ::1] weights
+    cdef double[:, ::1] skeleton          # (d, sum of ranks)
+    cdef double[:, ::1] weights           # (d + 2, sum of ranks)
+    # Local expansions of the row mass and of the force: (node, 1 + d, order^d)
+    cdef readonly int order               # 0 without expansions
+    cdef double[:, :, ::1] expansions
+    cdef int[::1] near_ptr, near
 
     def __cinit__(self, const double[:, ::1] reference not None, double dof,
                   double tolerance=1e-3, int num_threads=1):
@@ -682,7 +750,7 @@ cdef class H2Reference:
             raise OverflowError("Reference exceeds H2Pack's integer index range.")
         if not np.isfinite(reference).all():
             raise ValueError("H2 requires finite reference coordinates.")
-        self.points = np.array(reference)
+        self.points = np.array(np.asarray(reference).T, order="C")
         if n < MIN_H2_POINTS:
             return
         self.center = np.asarray(reference).mean(axis=0)
@@ -697,15 +765,18 @@ cdef class H2Reference:
             return
         # Keep the original coordinates in tree order: subtracting two centered
         # points can lose a small separation in an otherwise wide layout.
-        self.points = np.asarray(reference)[np.asarray(<int[:n]>self.tree.coord_idx)]
+        self.points = np.ascontiguousarray(
+            np.asarray(reference)[np.asarray(<int[:n]>self.tree.coord_idx)].T)
         self.offsets = np.empty(self.tree.n_node, dtype=np.intp)
         for node in range(self.tree.n_node):
             self.offsets[node] = size
             size += self.tree.U[node].ncol
-        self.weights = np.zeros((size, d + 2))
+        self.weights = np.zeros((d + 2, max(size, 1)))
+        self.skeleton = np.empty((d, max(size, 1)))
         with nogil:
             for node in range(self.tree.n_node):
                 self._project(node)
+        self._expand(num_threads)
 
     def __dealloc__(self):
         if self.tree != NULL:
@@ -721,7 +792,7 @@ cdef class H2Reference:
 
     def matches(self, const double[:, ::1] reference not None, double dof, double tolerance):
         """Whether this was built from exactly these coordinates and settings."""
-        cdef Py_ssize_t i, j, n = self.points.shape[0]
+        cdef Py_ssize_t i, j, n = self.points.shape[1]
         cdef int k, d = self.kernel.n_dim
         if (reference.shape[0] != n or reference.shape[1] != d or dof != self.kernel.kp.dof
                 or tolerance != self.kernel.tolerance):
@@ -729,7 +800,7 @@ cdef class H2Reference:
         for i in range(n):
             j = i if self.tree == NULL else self.tree.coord_idx[i]
             for k in range(d):
-                if self.points[i, k] != reference[j, k]:
+                if self.points[k, i] != reference[j, k]:
                     return False
         return True
 
@@ -741,8 +812,7 @@ cdef class H2Reference:
         cdef int c, child, i, j, k, row = 0, count
         cdef double a[5]
         cdef double shift, scale
-        cdef const double *src
-        cdef double *dst
+        cdef Py_ssize_t src, dst
         if u.ncol == 0:
             self.offsets[node] = -1
             return
@@ -759,94 +829,221 @@ cdef class H2Reference:
                 count = u.nrow
             for i in range(count):
                 if t.n_child[node]:
-                    src = &self.weights[self.offsets[child] + i, 0]
-                    a[0] = src[0]
-                    a[d + 1] = src[d + 1]
+                    src = self.offsets[child] + i
+                    a[0] = self.weights[0, src]
+                    a[d + 1] = self.weights[d + 1, src]
                     for k in range(d):
-                        shift = self.points[t.pt_cluster[2 * child], k] - self.points[start, k]
-                        a[k + 1] = src[k + 1] + shift * a[0]
-                        a[d + 1] += shift * (src[k + 1] + a[k + 1])
+                        shift = self.points[k, t.pt_cluster[2 * child]] - self.points[k, start]
+                        a[k + 1] = self.weights[k + 1, src] + shift * a[0]
+                        a[d + 1] += shift * (self.weights[k + 1, src] + a[k + 1])
                 else:
                     a[0] = 1
                     a[d + 1] = 0
                     for k in range(d):
-                        shift = self.points[start + i, k] - self.points[start, k]
+                        shift = self.points[k, start + i] - self.points[k, start]
                         a[k + 1] = shift
                         a[d + 1] += shift * shift
                 for j in range(u.ncol):
                     scale = u.data[<size_t> row * u.ld + j]
-                    dst = &self.weights[self.offsets[node] + j, 0]
+                    dst = self.offsets[node] + j
                     for k in range(d + 2):
-                        dst[k] += scale * a[k]
+                        self.weights[k, dst] += scale * a[k]
                 row += 1
+        for j in range(u.ncol):
+            for k in range(d):
+                self.skeleton[k, self.offsets[node] + j] = self.points[k, t.J[node].data[j]]
 
     cdef double _far(self, int node, const double *x, double *g) noexcept nogil:
         """Use the projected moments to sum K(x,y)(x-y) and K(x,y)(1+|x-y|²/dof)."""
         cdef H2Pack_p t = self.tree
         cdef KernelParams *p = &self.kernel.kp
-        cdef int d = p.pt_dim, start = t.pt_cluster[2 * node], i, j, k
+        cdef int start = t.pt_cluster[2 * node], k
         cdef double delta[3]
-        cdef double r2, dx, w, z = 0, norm = 0, cross
-        cdef const double *a
-        for k in range(d):
-            delta[k] = x[k] - self.points[start, k]
-            norm += delta[k] * delta[k]
-        for j in range(t.U[node].ncol):
-            i = t.J[node].data[j]
-            r2 = 0
-            for k in range(d):
-                dx = x[k] - self.points[i, k]
-                r2 += dx * dx
-            w = _kval(p, r2)
-            a = &self.weights[self.offsets[node] + j, 0]
-            cross = 0
-            for k in range(d):
-                g[k] += w * (delta[k] * a[0] - a[k + 1])
-                cross += delta[k] * a[k + 1]
-            z += w * (a[0] + (norm * a[0] - 2 * cross + a[d + 1]) * p.quad[0])
-        return z
+        for k in range(p.pt_dim):
+            delta[k] = x[k] - self.points[k, start]
+        return h2_far(&self.skeleton[0, self.offsets[node]], &self.weights[0, self.offsets[node]],
+                      self.weights.shape[1], t.U[node].ncol, x, delta, p.pt_dim, p.unit,
+                      p.quad[0], p.quad[1], g)
 
     cdef double _direct(self, int start, int end, const double *x, double *g) noexcept nogil:
         cdef KernelParams *p = &self.kernel.kp
-        cdef int i, k, d = p.pt_dim
-        cdef double delta[3]
-        cdef double r2, w, z = 0
-        for i in range(start, end):
-            r2 = 0
+        return h2_direct(&self.points[0, start], self.points.shape[1], end - start, x, p.pt_dim,
+                         p.unit, p.quad[0], p.quad[1], g)
+
+    cdef bint _is_compressed(self, int node) noexcept nogil:
+        """Whether the node has a skeleton of fewer points than it holds."""
+        cdef H2Pack_p t = self.tree
+        return (self.offsets[node] >= 0
+                and t.U[node].ncol <= t.pt_cluster[2 * node + 1] - t.pt_cluster[2 * node])
+
+    def _expand(self, int num_threads):
+        """Expand the far field of every node: that of its parent, and the nodes that the
+        parent's near list still held and that lie a box width from this one."""
+        cdef H2Pack_p t = self.tree
+        cdef int d = t.pt_dim, root = t.root_idx, n_node = t.n_node, node, parent, child
+        cdef int i, j, k, c, first, last, source, size, order
+        cdef double gap, width, other
+        cdef const double *box
+        cdef const double *source_box
+        # Two levels down is the largest box that has anything a width away
+        width = t.enbox[<size_t> root * 2 * d + d] / 4
+        order = _expansion_order(d, self.kernel.kp.dof, self.kernel.tolerance, width)
+        if order == 0:
+            return
+
+        # Parents before children, a level at a time
+        cdef int[::1] parents = np.full(n_node, -1, dtype=np.intc)
+        cdef int[::1] nodes = np.empty(n_node, dtype=np.intc)
+        levels = [0, 1]
+        nodes[0] = root
+        first, last = 0, 1
+        while first < last:
+            size = last
+            for i in range(first, last):
+                node = nodes[i]
+                for j in range(t.n_child[node]):
+                    child = t.children[node * t.max_child + j]
+                    parents[child] = node
+                    nodes[size] = child
+                    size += 1
+            first, last = last, size
+            if first < last:
+                levels.append(last)
+
+        near = [None] * n_node
+        far = [None] * n_node
+        near[root], far[root] = [root], []
+        for i in range(1, n_node):
+            node = nodes[i]
+            box = t.enbox + <size_t> node * 2 * d
+            near_node, far_node = [], []
+            for source in near[parents[node]]:
+                # A leaf stays whole. Other nodes of the parent's level give their children
+                for j in range(max(1, t.n_child[source])):
+                    child = t.children[source * t.max_child + j] if t.n_child[source] else source
+                    source_box = t.enbox + <size_t> child * 2 * d
+                    gap = 0
+                    for k in range(d):
+                        gap = max(gap, source_box[k] - box[k] - box[d + k],
+                                  box[k] - source_box[k] - source_box[d + k])
+                    other = max(box[d], source_box[d])
+                    # Boxes of a level have a width that rounding may differ in
+                    if gap >= other * (1 - 1e-6):
+                        far_node.append(child)
+                    else:
+                        near_node.append(child)
+            near[node], far[node] = near_node, far_node
+
+        def pack(lists):
+            pointers = np.zeros(n_node + 1, dtype=np.intc)
+            np.cumsum([len(nodes_) for nodes_ in lists], out=pointers[1:])
+            return pointers, np.fromiter(chain.from_iterable(lists), dtype=np.intc,
+                                         count=pointers[n_node])
+
+        self.near_ptr, self.near = pack(near)
+        far_ptr, far = pack(far)
+        # One more entry than there are, for the address of the first
+        far = np.append(far, np.intc(0))
+        cdef int[::1] far_ptr_ = far_ptr, far_ = far
+        cheb_nodes, matrix = _chebyshev(order)
+        cdef double[::1] cheb = cheb_nodes
+        cdef double[:, ::1] fit = np.ascontiguousarray(matrix)
+        self.expansions = np.zeros((n_node, d + 1) + (order,) * d).reshape(n_node, d + 1, -1)
+        self.order = order
+        for i_level in range(2, len(levels)):
+            first, last = levels[i_level - 1], levels[i_level]
+            for i in prange(first, last, nogil=True, schedule="dynamic", num_threads=num_threads):
+                self._expand_node(nodes[i], parents[nodes[i]], &far_[far_ptr_[nodes[i]]],
+                                  far_ptr_[nodes[i] + 1] - far_ptr_[nodes[i]], &cheb[0], &fit[0, 0])
+
+    cdef void _expand_node(self, int node, int parent, const int *far, int n_far,
+                           const double *cheb, const double *fit) noexcept nogil:
+        cdef H2Pack_p t = self.tree
+        cdef int d = t.pt_dim, size = self.expansions.shape[2], i, j, k, rest
+        cdef const double *box = t.enbox + <size_t> node * 2 * d
+        cdef double x[3]
+        cdef double tmp[H2_MAX_ORDER * H2_MAX_ORDER * H2_MAX_ORDER]
+        cdef double g[3]
+        cdef double z
+        for i in range(size):
+            rest = i
+            for k in range(d - 1, -1, -1):
+                x[k] = self.center[k] + box[k] + 0.5 * box[d + k] * (1 + cheb[rest % self.order])
+                rest = rest // self.order
+                g[k] = 0
+            z = self._local(parent, x, g)
+            for j in range(n_far):
+                if self._is_compressed(far[j]):
+                    z += self._far(far[j], x, g)
+                else:
+                    z += self._direct(t.pt_cluster[2 * far[j]], t.pt_cluster[2 * far[j] + 1] + 1, x, g)
+            self.expansions[node, 0, i] = z
             for k in range(d):
-                delta[k] = x[k] - self.points[i, k]
-                r2 += delta[k] * delta[k]
-            w = _kval(p, r2)
-            for k in range(d):
-                g[k] += w * delta[k]
-            z += w * (1 + r2 * p.quad[0])
+                self.expansions[node, k + 1, i] = g[k]
+        for k in range(d + 1):
+            h2_expansion_fit(&self.expansions[node, k, 0], tmp, self.order, d, fit)
+
+    cdef double _local(self, int node, const double *x, double *g) noexcept nogil:
+        """The expansion of a node at a point of its box: adds to the force, returns the mass."""
+        cdef int d = self.tree.pt_dim, k
+        cdef const double *box = self.tree.enbox + <size_t> node * 2 * d
+        cdef double T[3][H2_MAX_ORDER]
+        for k in range(d):
+            h2_chebyshev(2 * (x[k] - self.center[k] - box[k]) / box[d + k] - 1, self.order, T[k])
+        for k in range(d):
+            g[k] += h2_expansion(&self.expansions[node, k + 1, 0], self.order, d, T)
+        return h2_expansion(&self.expansions[node, 0, 0], self.order, d, T)
+
+    cdef bint _contains(self, int node, const double *x) noexcept nogil:
+        cdef int d = self.tree.pt_dim, k
+        cdef const double *box = self.tree.enbox + <size_t> node * 2 * d
+        cdef double dx
+        for k in range(d):
+            dx = x[k] - self.center[k] - box[k]
+            if dx < 0 or dx > box[d + k]:
+                return False
+        return True
+
+    cdef double _query(self, const double *x, double *g) noexcept nogil:
+        """Add the force on x, the sum of K(x,y)(x-y), to g and return the row mass."""
+        cdef H2Pack_p t = self.tree
+        cdef int node, child, j
+        cdef double z
+        # Outside the reference box the coarsest bases can extrapolate beyond their
+        # proxy points and bias the entire row mass.
+        if t == NULL or not self._contains(t.root_idx, x):
+            return self._direct(0, self.points.shape[1], x, g)
+        node = t.root_idx
+        if self.order == 0:
+            return self._visit(node, x, g)
+        # The smallest box around x. A quadrant without reference points has none
+        j = 0
+        while j < t.n_child[node]:
+            child = t.children[node * t.max_child + j]
+            j += 1
+            if self._contains(child, x):
+                node = child
+                j = 0
+        z = self._local(node, x, g)
+        for j in range(self.near_ptr[node], self.near_ptr[node + 1]):
+            z += self._visit(self.near[j], x, g)
         return z
 
     cdef double _visit(self, int node, const double *x, double *g) noexcept nogil:
+        """The sums over the points of one node, from the largest nodes below it that are
+        far enough from x."""
         cdef H2Pack_p t = self.tree
-        cdef int d = self.kernel.n_dim, start, end, j, k
+        cdef int d = self.kernel.n_dim, j, k
         cdef double dx, z = 0
-        cdef const double *box
-        if t == NULL:
-            return self._direct(0, self.points.shape[0], x, g)
-        start = t.pt_cluster[2 * node]
-        end = t.pt_cluster[2 * node + 1] + 1
-        box = t.enbox + <size_t> node * 2 * d
-        if node == t.root_idx:
-            # Outside the reference box the coarsest bases can extrapolate
-            # beyond their proxy points and bias the entire row mass.
-            for k in range(d):
-                dx = x[k] - self.center[k] - box[k]
-                if dx < 0 or dx > box[d + k]:
-                    return self._direct(start, end, x, g)
-        elif self.offsets[node] >= 0 and t.U[node].ncol < end - start:
+        cdef const double *box = t.enbox + <size_t> node * 2 * d
+        if node != t.root_idx and self._is_compressed(node):
             # H2Pack's proxy surface starts one box width outside the box.
             for k in range(d):
                 dx = x[k] - self.center[k] - box[k]
                 if dx < -box[d + k] or dx > 2 * box[d + k]:
                     return self._far(node, x, g)
         if not t.n_child[node]:
-            return self._direct(start, end, x, g)
+            return self._direct(t.pt_cluster[2 * node], t.pt_cluster[2 * node + 1] + 1, x, g)
         for j in range(t.n_child[node]):
             z += self._visit(t.children[node * t.max_child + j], x, g)
         return z
@@ -854,7 +1051,7 @@ cdef class H2Reference:
     def subtract(self, const double[:, ::1] embedding not None, double[:, ::1] gradient not None,
                  int num_threads=1):
         """Normalize each query independently. Return the sum of row masses for KL."""
-        cdef int d = self.kernel.n_dim, k, root = self.tree.root_idx if self.tree != NULL else 0
+        cdef int d = self.kernel.n_dim, k
         cdef Py_ssize_t i, n = embedding.shape[0]
         if (embedding.shape[1] != d or gradient.shape[0] != n or gradient.shape[1] != d
                 or num_threads < 1):
@@ -864,7 +1061,7 @@ cdef class H2Reference:
         cdef double[::1] mass = np.empty(n)
         cdef double[:, ::1] force = np.zeros((n, d))
         for i in prange(n, nogil=True, schedule='static', num_threads=num_threads):
-            mass[i] = self._visit(root, &embedding[i, 0], &force[i, 0])
+            mass[i] = self._query(&embedding[i, 0], &force[i, 0])
         cdef double total = 0
         for i in range(n):
             # A query so far out that every kernel value underflows has no mass and no force

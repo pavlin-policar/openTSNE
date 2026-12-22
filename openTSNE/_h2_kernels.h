@@ -189,3 +189,110 @@ static double h2_kernel_rows_with_dof(const double *coord0, int ld0, int n0, con
     }
     return total;
 }
+
+/* The sums over n reference points y of K(x, y) (x - y), added to g, and of
+   K(x, y) (1 + c |x - y|²), returned. Points are dimension-major with leading dimension ld */
+static double h2_direct(const double *y, ptrdiff_t ld, ptrdiff_t n, const double *p, int dim, int unit,
+                        double c, double a, double *g) {
+    double x[H2_CHUNK], k[H2_CHUNK], z = 0;
+    int j, d;
+    for (ptrdiff_t j0 = 0; j0 < n; j0 += H2_CHUNK) {
+        const int m = n - j0 < H2_CHUNK ? (int) (n - j0) : H2_CHUNK;
+        h2_scaled_r2(p, 1, 0, y + j0, (int) ld, 0, m, dim, c, x);
+        h2_power_row(x, m, unit, a, k);
+        #pragma omp simd reduction(+:z)
+        for (j = 0; j < m; j++) z += k[j] * (1.0 + x[j]);
+        for (d = 0; d < dim; d++) {
+            const double *yd = y + d * ld + j0, pd = p[d];
+            double s = 0;
+            #pragma omp simd reduction(+:s)
+            for (j = 0; j < m; j++) s += k[j] * (pd - yd[j]);
+            g[d] += s;
+        }
+    }
+    return z;
+}
+
+/* The same sums over a node from its n skeleton points y and, in w, the moments
+   [1, y - o, |y - o|²] of the node projected onto them, both dimension-major with leading
+   dimension ld. o is the node's origin and delta = x - o */
+static double h2_far(const double *y, const double *w, ptrdiff_t ld, int n, const double *p,
+                     const double *delta, int dim, int unit, double c, double a, double *g) {
+    double x[H2_CHUNK], k[H2_CHUNK], z = 0, norm = 0;
+    int j, d;
+    for (d = 0; d < dim; d++) norm += delta[d] * delta[d];
+    for (int j0 = 0; j0 < n; j0 += H2_CHUNK) {
+        const int m = n - j0 < H2_CHUNK ? n - j0 : H2_CHUNK;
+        const double *w0 = w + j0, *w2 = w + (dim + 1) * ld + j0;
+        double s0 = 0, s2 = 0;
+        h2_scaled_r2(p, 1, 0, y + j0, (int) ld, 0, m, dim, c, x);
+        h2_power_row(x, m, unit, a, k);
+        #pragma omp simd reduction(+:s0,s2)
+        for (j = 0; j < m; j++) {
+            s0 += k[j] * w0[j];
+            s2 += k[j] * w2[j];
+        }
+        double r2 = norm * s0 + s2;
+        for (d = 0; d < dim; d++) {
+            const double *wd = w + (d + 1) * ld + j0;
+            double s = 0;
+            #pragma omp simd reduction(+:s)
+            for (j = 0; j < m; j++) s += k[j] * wd[j];
+            g[d] += delta[d] * s0 - s;
+            r2 -= 2 * delta[d] * s;
+        }
+        z += s0 + c * r2;
+    }
+    return z;
+}
+
+/* Local expansions: polynomials of degree below `order` in each of up to 3 dimensions, by
+   their coefficients in the Chebyshev basis, the last dimension running fastest */
+#define H2_MAX_ORDER 10
+
+/* T_0(t), ..., T_{order-1}(t) */
+static inline void h2_chebyshev(double t, int order, double *T) {
+    T[0] = 1;
+    if (order > 1) T[1] = t;
+    for (int k = 2; k < order; k++) T[k] = 2 * t * T[k - 1] - T[k - 2];
+}
+
+/* The value of the expansion where the basis functions of dimension d take the values T[d] */
+static inline double h2_expansion(const double *coef, int order, int dim, double T[3][H2_MAX_ORDER]) {
+    double row[H2_MAX_ORDER * H2_MAX_ORDER];
+    int size = 1, i, k;
+    for (i = 1; i < dim; i++) size *= order;
+    for (i = 0; i < size; i++) {
+        double s = 0;
+        #pragma omp simd reduction(+:s)
+        for (k = 0; k < order; k++) s += coef[i * order + k] * T[dim - 1][k];
+        row[i] = s;
+    }
+    for (int d = dim - 2; d >= 0; d--) {
+        size /= order;
+        for (i = 0; i < size; i++) {
+            double s = 0;
+            for (k = 0; k < order; k++) s += row[i * order + k] * T[d][k];
+            row[i] = s;
+        }
+    }
+    return row[0];
+}
+
+/* Values at the Chebyshev nodes, in v, to coefficients. C[k * order + j] is the weight of
+   node j in coefficient k; tmp has the size of v, order^dim */
+static inline void h2_expansion_fit(double *v, double *tmp, int order, int dim, const double *C) {
+    int size = 1, i, j, k;
+    for (i = 1; i < dim; i++) size *= order;
+    /* Transform the last dimension and make it the first: dim times restores the order */
+    for (int d = 0; d < dim; d++) {
+        for (k = 0; k < order; k++) {
+            for (i = 0; i < size; i++) {
+                double s = 0;
+                for (j = 0; j < order; j++) s += C[k * order + j] * v[i * order + j];
+                tmp[k * size + i] = s;
+            }
+        }
+        for (i = 0; i < size * order; i++) v[i] = tmp[i];
+    }
+}
