@@ -41,27 +41,3 @@ impl<const D: usize> Aabb<D> {
         })
     }
 }
-
-/// The cube centered on the mean of the points that holds them all, its half-width rounded
-/// up to `unit` times a power of two. Layouts of similar extent then have boxes of the
-/// same widths, and proxy points that belong to a width serve all of them.
-///
-/// The box has width 0 where all points coincide, and is not finite where a coordinate
-/// is not, or where the extent overflows.
-pub fn root_box<const D: usize>(points: [&[f64]; D], unit: f64) -> Aabb<D> {
-    let center = points.map(|x| x.iter().sum::<f64>() / x.len() as f64);
-    let mut radius = 0.0;
-    for (x, c) in points.iter().zip(center) {
-        for v in *x {
-            let distance = (v - c).abs();
-            // Unlike f64::max, keeps a NaN
-            if distance > radius || distance.is_nan() {
-                radius = distance;
-            }
-        }
-    }
-    if radius > 0.0 {
-        radius = unit * 2f64.powf((radius / unit).log2().ceil());
-    }
-    Aabb { corner: center.map(|c| c - radius), width: [2.0 * radius; D] }
-}

@@ -3,76 +3,25 @@
 
 use std::array;
 
-use crate::simd::{dispatch, mul_add};
-
-/// Entries of a row that are taken together.
-const LANES: usize = 4;
-
-/// `N` columns of equal length.
-#[inline(always)]
-fn columns<const N: usize>(values: &[f64]) -> [&[f64]; N] {
-    let length = values.len() / N;
-    array::from_fn(|c| &values[c * length..][..length])
-}
-
-#[inline(always)]
-fn columns_mut<const N: usize>(values: &mut [f64]) -> [&mut [f64]; N] {
-    let mut parts = values.chunks_exact_mut((values.len() / N).max(1));
-    array::from_fn(|_| parts.next().unwrap_or_default())
-}
+use crate::simd::{Simd, dispatch, mul_add};
 
 dispatch! {
     /// y += A x for the row-major A
     pub(crate) fn apply<const N: usize>(a: &[f64], x: &[f64], y: &mut [f64]) = apply_body
 }
 #[inline(always)]
-fn apply_body<const FUSED: bool, const N: usize>(a: &[f64], x: &[f64], y: &mut [f64]) {
-    let width = x.len() / N;
-    if width == 0 {
-        return;
-    }
-    let (x, mut y) = (columns::<N>(x), columns_mut::<N>(y));
-    let wide = x.map(|x| x.as_chunks::<LANES>());
-    for (i, row) in a.chunks_exact(width).enumerate() {
-        let (row, row_rest) = row.as_chunks::<LANES>();
-        let mut sums = [[0.0; LANES]; N];
-        for (j, a) in row.iter().enumerate() {
-            for c in 0..N {
-                let x = &wide[c].0[j];
-                for l in 0..LANES {
-                    sums[c][l] = mul_add::<FUSED>(a[l], x[l], sums[c][l]);
-                }
-            }
-        }
-        for c in 0..N {
-            let mut sum = sums[c].iter().sum::<f64>();
-            for (a, x) in row_rest.iter().zip(wide[c].1) {
-                sum = mul_add::<FUSED>(*a, *x, sum);
-            }
-            y[c][i] += sum;
-        }
-    }
+fn apply_body<S: Simd, const N: usize>(a: &[f64], x: &[f64], y: &mut [f64]) {
+    sweep::<S, N, true, false>(a, x, &[], y, &mut []);
 }
 
 dispatch! {
-    /// y += Aᵀ x for the row-major A
-    pub(crate) fn apply_transposed<const N: usize>(a: &[f64], x: &[f64], y: &mut [f64])
+    /// z += Aᵀ w for the row-major A
+    pub(crate) fn apply_transposed<const N: usize>(a: &[f64], w: &[f64], z: &mut [f64])
     = apply_transposed_body
 }
 #[inline(always)]
-fn apply_transposed_body<const FUSED: bool, const N: usize>(a: &[f64], x: &[f64], y: &mut [f64]) {
-    let width = y.len() / N;
-    if width == 0 {
-        return;
-    }
-    let (x, y) = (columns::<N>(x), columns_mut::<N>(y));
-    for (x, y) in x.into_iter().zip(y) {
-        for (row, x) in a.chunks_exact(width).zip(x) {
-            for (a, y) in row.iter().zip(&mut *y) {
-                *y = mul_add::<FUSED>(*a, *x, *y);
-            }
-        }
-    }
+fn apply_transposed_body<S: Simd, const N: usize>(a: &[f64], w: &[f64], z: &mut [f64]) {
+    sweep::<S, N, false, true>(a, &[], w, &mut [], z);
 }
 
 dispatch! {
@@ -81,69 +30,104 @@ dispatch! {
     = apply_both_body
 }
 #[inline(always)]
-fn apply_both_body<const FUSED: bool, const N: usize>(
+fn apply_both_body<S: Simd, const N: usize>(a: &[f64], x: &[f64], w: &[f64], y: &mut [f64], z: &mut [f64]) {
+    sweep::<S, N, true, true>(a, x, w, y, z);
+}
+
+/// y += A x if `ROWS`, and z += Aᵀ w if `COLUMNS`. The vectors of the other are not used.
+#[inline(always)]
+fn sweep<S: Simd, const N: usize, const ROWS: bool, const COLUMNS: bool>(
     a: &[f64],
     x: &[f64],
     w: &[f64],
     y: &mut [f64],
     z: &mut [f64],
 ) {
-    let width = x.len() / N;
-    if width == 0 {
-        return;
-    }
-    let (x, w) = (columns::<N>(x), columns::<N>(w));
-    let (mut y, mut z) = (columns_mut::<N>(y), columns_mut::<N>(z));
-    let rows = a.len() / width;
-    // Two rows at a time halve the loads and stores of z
+    let width = if ROWS { x.len() } else { z.len() } / N;
+    let rows = if ROWS { y.len() } else { w.len() } / N;
+    // What the pointers in `sweep_rows` rely on
+    assert_eq!(a.len(), rows * width);
+    assert!(!ROWS || (x.len() == N * width && y.len() == N * rows));
+    assert!(!COLUMNS || (z.len() == N * width && w.len() == N * rows));
+    // Two rows at a time halve the loads of x and the loads and stores of z
     for i in (0..rows / 2).map(|i| 2 * i) {
-        both_rows::<FUSED, N, 2>(a, width, i, &x, &w, &mut y, &mut z);
+        // SAFETY: the sizes are those checked above, and rows `i` and `i + 1` are among `rows`
+        unsafe { sweep_rows::<S, N, 2, ROWS, COLUMNS>(a, width, rows, i, x, w, y, z) };
     }
     if rows % 2 == 1 {
-        both_rows::<FUSED, N, 1>(a, width, rows - 1, &x, &w, &mut y, &mut z);
+        // SAFETY: as above
+        unsafe { sweep_rows::<S, N, 1, ROWS, COLUMNS>(a, width, rows, rows - 1, x, w, y, z) };
     }
 }
 
+/// `sweep` for the `R` rows of A from `i` on.
+///
+/// # Safety
+///
+/// `a` has to hold `rows` rows of `width` entries, with `i + R <= rows`. With `ROWS`, `x` and
+/// `y` have to hold `N` columns of `width` and of `rows` values, and with `COLUMNS` `z` and `w`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn both_rows<const FUSED: bool, const N: usize, const R: usize>(
+unsafe fn sweep_rows<S: Simd, const N: usize, const R: usize, const ROWS: bool, const COLUMNS: bool>(
     a: &[f64],
     width: usize,
+    rows: usize,
     i: usize,
-    x: &[&[f64]; N],
-    w: &[&[f64]; N],
-    y: &mut [&mut [f64]; N],
-    z: &mut [&mut [f64]; N],
+    x: &[f64],
+    w: &[f64],
+    y: &mut [f64],
+    z: &mut [f64],
 ) {
-    let rows: [&[f64]; R] = array::from_fn(|r| &a[(i + r) * width..][..width]);
-    let w: [[f64; R]; N] = array::from_fn(|c| array::from_fn(|r| w[c][i + r]));
-    let blocks = width / LANES;
-    let mut sums = [[[0.0; LANES]; R]; N];
-    {
-        let rows: [&[[f64; LANES]]; R] = rows.map(|a| &a.as_chunks().0[..blocks]);
-        let x: [&[[f64; LANES]]; N] = array::from_fn(|c| &x[c].as_chunks().0[..blocks]);
-        let mut z = z.each_mut().map(|z| &mut z.as_chunks_mut::<LANES>().0[..blocks]);
-        for j in 0..blocks {
+    // SAFETY: every place below is column `c < N`, row `i + r < rows` and entry `j < width`
+    unsafe {
+        let a: [*const f64; R] = array::from_fn(|r| a.as_ptr().add((i + r) * width));
+        let weight = |c: usize, r: usize| if COLUMNS { *w.as_ptr().add(c * rows + i + r) } else { 0.0 };
+        let weights: [[f64; R]; N] = array::from_fn(|c| array::from_fn(|r| weight(c, r)));
+        let wide_weights = weights.map(|w| w.map(S::splat));
+        let mut wide_sums = [[S::splat(0.0); R]; N];
+        let mut j = 0;
+        while j + S::LANES <= width {
+            let entries: [S; R] = array::from_fn(|r| S::load(a[r].add(j)));
             for c in 0..N {
-                let (x, z) = (&x[c][j], &mut z[c][j]);
+                if ROWS {
+                    let x = S::load(x.as_ptr().add(c * width + j));
+                    for r in 0..R {
+                        wide_sums[c][r] = entries[r].mul_add(x, wide_sums[c][r]);
+                    }
+                }
+                if COLUMNS {
+                    let to = z.as_mut_ptr().add(c * width + j);
+                    let mut value = S::load(to);
+                    for r in 0..R {
+                        value = entries[r].mul_add(wide_weights[c][r], value);
+                    }
+                    value.store(to);
+                }
+            }
+            j += S::LANES;
+        }
+        let mut sums = wide_sums.map(|sums| sums.map(S::sum));
+        while j < width {
+            for c in 0..N {
                 for r in 0..R {
-                    let a = &rows[r][j];
-                    for l in 0..LANES {
-                        sums[c][r][l] = mul_add::<FUSED>(a[l], x[l], sums[c][r][l]);
-                        z[l] = mul_add::<FUSED>(a[l], w[c][r], z[l]);
+                    let entry = *a[r].add(j);
+                    if ROWS {
+                        sums[c][r] = mul_add::<S>(entry, *x.as_ptr().add(c * width + j), sums[c][r]);
+                    }
+                    if COLUMNS {
+                        let to = z.as_mut_ptr().add(c * width + j);
+                        *to = mul_add::<S>(entry, weights[c][r], *to);
                     }
                 }
             }
+            j += 1;
         }
-    }
-    for c in 0..N {
-        for r in 0..R {
-            let mut sum = sums[c][r].iter().sum::<f64>();
-            for j in blocks * LANES..width {
-                sum = mul_add::<FUSED>(rows[r][j], x[c][j], sum);
-                z[c][j] = mul_add::<FUSED>(rows[r][j], w[c][r], z[c][j]);
+        if ROWS {
+            for c in 0..N {
+                for r in 0..R {
+                    *y.as_mut_ptr().add(c * rows + i + r) += sums[c][r];
+                }
             }
-            y[c][i + r] += sum;
         }
     }
 }

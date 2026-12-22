@@ -1,0 +1,170 @@
+//! The repulsion against sums over all pairs.
+use h2pack::{Error, Kernel, Reference, Repulsion, repulsion};
+
+mod common;
+use common::{Random, relative_error};
+
+fn points<const D: usize>(seed: u64, n: usize, extent: f64) -> Vec<[f64; D]> {
+    let values = Random(seed).clusters(n, D, 6, extent, extent / 3.0);
+    (0..n).map(|i| std::array::from_fn(|k| values[k * n + i])).collect()
+}
+
+/// The force, Z and the dof term, term by term.
+fn exact<const D: usize>(points: &[[f64; D]], dof: f64) -> Repulsion<D> {
+    let (mut z, mut dof_term) = (0.0, 0.0);
+    let mut force = Vec::new();
+    for (i, a) in points.iter().enumerate() {
+        let mut g = [0.0; D];
+        for (j, b) in points.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let x = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / dof;
+            let q = (-dof * x.ln_1p()).exp();
+            z += q;
+            // Of a small x, the difference leaves x² / 2
+            let term = if x < 1e-5 { x * x * (0.5 - x * 2.0 / 3.0) } else { x.ln_1p() - x / (1.0 + x) };
+            dof_term += q * term;
+            for k in 0..D {
+                g[k] += q / (1.0 + x) * (a[k] - b[k]);
+            }
+        }
+        force.push(g);
+    }
+    let force = force.into_iter().map(|g| g.map(|g| g / z)).collect();
+    Repulsion { force, z, dof_term: dof_term / z, compressed: false }
+}
+
+fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, compressed: bool, limit: f64) {
+    let actual = repulsion(points, Kernel::new(dof), tolerance, true).unwrap();
+    let alone = repulsion(points, Kernel::new(dof), tolerance, false).unwrap();
+    let expected = exact(points, dof);
+    assert_eq!((actual.compressed, alone.compressed, alone.dof_term), (compressed, compressed, 0.0));
+    let errors = [
+        relative_error(actual.force.as_flattened(), expected.force.as_flattened()),
+        relative_error(alone.force.as_flattened(), expected.force.as_flattened()),
+        (actual.z / expected.z - 1.0).abs(),
+        (alone.z / expected.z - 1.0).abs(),
+    ];
+    let dof_error = (actual.dof_term / expected.dof_term - 1.0).abs();
+    println!(
+        "{D}-D n {} dof {dof} at {tolerance:e}: {}, dof term {dof_error:.1e}",
+        points.len(),
+        errors.map(|e| format!("{e:.1e}")).join(" ")
+    );
+    assert!(errors.iter().all(|&e| e < limit) && dof_error < 10.0 * limit, "{errors:?} {dof_error}");
+}
+
+#[test]
+fn repulsions_are_those_of_all_pairs() {
+    for dof in [1.0, 0.6, 3.0] {
+        for (n, compressed) in [(1999, false), (4000, true)] {
+            let limit = if compressed { 1e-3 } else { 1e-11 };
+            check(&points::<2>(1, n, 20.0), dof, 1e-3, compressed, limit);
+            check(&points::<3>(2, n, 8.0), dof, 1e-3, compressed, limit);
+        }
+    }
+    check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, true, 1e-6);
+}
+
+#[test]
+fn layouts_of_any_extent() {
+    for extent in [1e-9, 1e-3, 1e3, 1e6, 1e12] {
+        check(&points::<2>(4, 2500, extent), 1.0, 1e-3, true, 5e-3);
+    }
+    // Too narrow to divide, and without any extent
+    check(&points::<2>(4, 2500, 1e-13), 1.0, 1e-3, false, 1e-11);
+    let one_place = repulsion(&[[2.5, -1.0]; 2500], Kernel::new(1.0), 1e-3, true).unwrap();
+    assert_eq!((one_place.z, one_place.dof_term, one_place.compressed), (2500.0 * 2499.0, 0.0, false));
+    // Far from the origin
+    let shifted: Vec<[f64; 2]> = points::<2>(4, 2500, 20.0).iter().map(|p| p.map(|v| v + 1e6)).collect();
+    check(&shifted, 1.0, 1e-3, true, 5e-3);
+}
+
+#[test]
+fn points_in_one_place() {
+    let mut layout = points::<2>(5, 4300, 20.0);
+    layout[..2048].fill([1.0, 2.0]);
+    check(&layout, 1.0, 1e-3, true, 1e-3);
+    layout[..2049].fill([1.0, 2.0]);
+    check(&layout, 1.0, 1e-3, false, 1e-11);
+}
+
+#[test]
+fn layouts_without_a_repulsion() {
+    let kernel = Kernel::new(1.0);
+    let run = |points: &[[f64; 2]]| repulsion(points, kernel, 1e-3, false).unwrap_err();
+    // Two tight groups a billion apart leave no digits
+    let mut apart = points::<2>(6, 2100, 1.0);
+    apart[..1050].iter_mut().for_each(|p| *p = p.map(|v| v + 1e9));
+    assert_eq!(run(&apart), Error::Rounding(1e-3));
+    assert_eq!(run(&[[0.0; 2], [1e200; 2]]), Error::Normalization);
+    let mut wide = points::<2>(6, 2100, 1.0);
+    (wide[0], wide[1]) = ([1.7e308; 2], [-1.7e308; 2]);
+    assert_eq!(run(&wide), Error::Extent);
+    assert_eq!(run(&[[1.7e308; 2]; 2100]), Error::Extent);
+}
+
+#[test]
+fn results_do_not_depend_on_the_number_of_threads() {
+    let layout = points::<2>(7, 30_000, 60.0);
+    let queries = points::<2>(8, 100, 60.0);
+    let run = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let kernel = Kernel::new(0.8);
+            let reference = Reference::new(&layout, kernel, 1e-3).unwrap();
+            (repulsion(&layout, kernel, 1e-3, true).unwrap(), reference.sums(&queries))
+        })
+    };
+    let one = run(1);
+    for threads in [2, 3, 8] {
+        assert!(run(threads) == one, "{threads}");
+    }
+}
+
+fn check_reference<const D: usize>(n: usize, dof: f64, tolerance: f64, limit: f64) {
+    let mut layout = points::<D>(9, n, 20.0);
+    layout[1] = layout[0];
+    let mut queries = points::<D>(10, 40, 20.0);
+    // On a point of the reference, and outside its box
+    queries[0] = layout[0];
+    queries[1] = queries[1].map(|v| 100.0 + v);
+    let kernel = Kernel::new(dof);
+    let reference = Reference::new(&layout, kernel, tolerance).unwrap();
+    let (mut worst_z, mut forces, mut expected) = (0.0f64, Vec::new(), Vec::new());
+    for (x, (z, g)) in queries.iter().zip(reference.sums(&queries)) {
+        let (mut exact_z, mut exact_g) = (0.0, [0.0; D]);
+        for y in &layout {
+            let r2 = x.iter().zip(y).map(|(x, y)| (x - y) * (x - y)).sum::<f64>() / dof;
+            let q = (1.0 + r2).powf(-dof);
+            exact_z += q;
+            for k in 0..D {
+                exact_g[k] += q / (1.0 + r2) * (x[k] - y[k]);
+            }
+        }
+        worst_z = worst_z.max((z / exact_z - 1.0).abs());
+        forces.extend(g.map(|g| g / z));
+        expected.extend(exact_g.map(|g| g / exact_z));
+    }
+    let error = relative_error(&forces, &expected);
+    println!("{D}-D n {n} dof {dof} at {tolerance:e}: force {error:.1e}, Z {worst_z:.1e}");
+    assert!(error < limit && worst_z < limit);
+
+    assert!(reference.matches(&layout, kernel, tolerance));
+    assert!(!reference.matches(&layout, Kernel::new(dof + 0.1), tolerance));
+    assert!(!reference.matches(&layout, kernel, 0.5 * tolerance));
+    assert!(!reference.matches(&layout[1..], kernel, tolerance));
+    layout[7][1] += 1e-9;
+    assert!(!reference.matches(&layout, kernel, tolerance));
+}
+
+#[test]
+fn a_reference_repels_other_points() {
+    for dof in [1.0, 0.6, 1.5] {
+        check_reference::<2>(120, dof, 1e-3, 1e-11);
+        check_reference::<2>(6000, dof, 1e-3, 5e-3);
+        check_reference::<3>(6000, dof, 1e-3, 5e-3);
+    }
+    check_reference::<2>(6000, 1.0, 1e-5, 5e-5);
+}

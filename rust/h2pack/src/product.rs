@@ -234,7 +234,7 @@ impl<'a, const D: usize> Layout<'a, D> {
     ) -> Part {
         let Scratch { place, block } = scratch;
         let mut part = Part { values: Vec::new(), places: Vec::new(), sum: 0.0 };
-        let mut evaluate = |rows: &Side<D>, columns: &Side<D>, block: &mut Vec<f64>| {
+        let evaluate = |rows: &Side<D>, columns: &Side<D>, block: &mut Vec<f64>| {
             let (m, n) = (rows.points[0].len(), columns.points[0].len());
             block.resize(m * n, 0.0);
             if with_dof {

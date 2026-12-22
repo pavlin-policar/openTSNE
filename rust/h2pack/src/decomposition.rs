@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use crate::simd::{dispatch, dot, mul_add};
+use crate::simd::{Simd, dispatch, dot, mul_add};
 
 /// Matrices of at least this many entries are reduced by several threads.
 const PARALLEL_ENTRIES: usize = 1 << 17;
@@ -116,8 +116,8 @@ dispatch! {
     fn norm<>(values: &[f64]) -> f64 = norm_body
 }
 #[inline(always)]
-fn norm_body<const FUSED: bool>(values: &[f64]) -> f64 {
-    dot::<FUSED>(values, values).sqrt()
+fn norm_body<S: Simd>(values: &[f64]) -> f64 {
+    dot::<S>(values, values).sqrt()
 }
 
 dispatch! {
@@ -128,7 +128,7 @@ dispatch! {
     = reflect_body
 }
 #[inline(always)]
-fn reflect_body<const FUSED: bool>(
+fn reflect_body<S: Simd>(
     h: &[f64],
     rows: &mut [f64],
     columns: usize,
@@ -138,16 +138,16 @@ fn reflect_body<const FUSED: bool>(
 ) {
     for (row, norm) in rows.chunks_exact_mut(columns).zip(norms) {
         let row = &mut row[start..];
-        let scale = -2.0 * dot::<FUSED>(h, row);
+        let scale = -2.0 * dot::<S>(h, row);
         for (v, h) in row.iter_mut().zip(h) {
-            *v = mul_add::<FUSED>(scale, *h, *v);
+            *v = mul_add::<S>(scale, *h, *v);
         }
         if *norm < smallest {
             *norm = 0.0;
             continue;
         }
         let left = *norm * *norm - row[0] * row[0];
-        *norm = if left <= SMALLEST_UPDATED { dot::<FUSED>(&row[1..], &row[1..]) } else { left }.sqrt();
+        *norm = if left <= SMALLEST_UPDATED { dot::<S>(&row[1..], &row[1..]) } else { left }.sqrt();
     }
 }
 
@@ -156,13 +156,13 @@ dispatch! {
     fn solve<>(triangle: &[f64], columns: usize, b: &mut [f64]) = solve_body
 }
 #[inline(always)]
-fn solve_body<const FUSED: bool>(triangle: &[f64], columns: usize, b: &mut [f64]) {
+fn solve_body<S: Simd>(triangle: &[f64], columns: usize, b: &mut [f64]) {
     for i in (0..b.len()).rev() {
         let column = &triangle[i * columns..][..=i];
         let x = b[i] / column[i];
         b[i] = x;
         for (b, r) in b[..i].iter_mut().zip(column) {
-            *b = mul_add::<FUSED>(-x, *r, *b);
+            *b = mul_add::<S>(-x, *r, *b);
         }
     }
 }

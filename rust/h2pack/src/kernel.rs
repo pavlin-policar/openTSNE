@@ -1,11 +1,13 @@
+use std::ops::Range;
+
 use crate::math::{exp, log1p};
-use crate::simd::{dispatch, dot};
+use crate::simd::{Simd, dispatch, dot};
 
 /// Points, one slice per dimension.
 pub type Points<'a, const D: usize> = [&'a [f64]; D];
 
-/// Entries of a row that are computed at a time.
-const CHUNK: usize = 256;
+/// Entries that are computed at a time, unless a row is longer.
+const CHUNK: usize = 1024;
 /// Scaled squared distances are cut here, so that nothing computed from them overflows. K
 /// and M are 0 or negligible long before.
 const LARGEST: f64 = 1e300;
@@ -92,7 +94,7 @@ fn squared_distances<const D: usize>(point: [f64; D], columns: Points<D>, scale:
 }
 
 #[inline(always)]
-fn unit_block_body<const FUSED: bool, const D: usize>(rows: Points<D>, columns: Points<D>, out: &mut [f64]) {
+fn unit_block_body<S: Simd, const D: usize>(rows: Points<D>, columns: Points<D>, out: &mut [f64]) {
     let n = columns[0].len();
     let columns = columns.map(|x| &x[..n]);
     for i in 0..rows[0].len() {
@@ -108,31 +110,53 @@ fn unit_block_body<const FUSED: bool, const D: usize>(rows: Points<D>, columns: 
     }
 }
 
+// Loops of their own, so that each has the registers for its constants
+dispatch! {
+    #[inline(never)]
+    fn log1p_all<>(values: &mut [f64]) = log1p_all_body
+}
 #[inline(always)]
-fn power_block_body<const FUSED: bool, const D: usize>(
-    dof: f64,
-    rows: Points<D>,
-    columns: Points<D>,
-    out: &mut [f64],
-) {
-    let n = columns[0].len();
-    for i in 0..rows[0].len() {
-        let point = rows.map(|x| x[i]);
-        for (c, out) in out[i * n..][..n].chunks_mut(CHUNK).enumerate() {
-            squared_distances(point, columns.map(|x| &x[c * CHUNK..]), 1.0 / dof, out);
-            // In two passes: together they hold more constants than there are registers
-            for v in &mut *out {
-                *v = log1p::<FUSED>(*v);
-            }
-            for v in out {
-                *v = exp::<FUSED>(-(dof + 1.0) * *v);
-            }
-        }
+fn log1p_all_body<S: Simd>(values: &mut [f64]) {
+    for v in values {
+        *v = log1p::<S>(*v);
+    }
+}
+dispatch! {
+    #[inline(never)]
+    fn exp_all<>(scale: f64, values: &mut [f64]) = exp_all_body
+}
+#[inline(always)]
+fn exp_all_body<S: Simd>(scale: f64, values: &mut [f64]) {
+    for v in values {
+        *v = exp::<S>(scale * *v);
+    }
+}
+
+/// Calls `f` with groups of consecutive rows of `n` entries each. A group has about `CHUNK` entries, or one row: enough of them for
+/// loops over a group to be worth their start, and few enough to stay in the cache.
+#[inline(always)]
+fn for_each_group(rows: usize, n: usize, mut f: impl FnMut(Range<usize>)) {
+    let group = (CHUNK / n.max(1)).max(1);
+    for start in (0..rows).step_by(group) {
+        f(start..(start + group).min(rows));
     }
 }
 
 #[inline(always)]
-fn dof_block_body<const FUSED: bool, const D: usize>(
+fn power_block_body<S: Simd, const D: usize>(dof: f64, rows: Points<D>, columns: Points<D>, out: &mut [f64]) {
+    let n = columns[0].len();
+    for_each_group(rows[0].len(), n, |group| {
+        let out = &mut out[group.start * n..group.end * n];
+        for (i, out) in group.zip(out.chunks_exact_mut(n.max(1))) {
+            squared_distances(rows.map(|x| x[i]), columns, 1.0 / dof, out);
+        }
+        log1p_all(out);
+        exp_all(-(dof + 1.0), out);
+    });
+}
+
+#[inline(always)]
+fn dof_block_body<S: Simd, const D: usize>(
     dof: f64,
     rows: Points<D>,
     columns: Points<D>,
@@ -141,41 +165,37 @@ fn dof_block_body<const FUSED: bool, const D: usize>(
     out: &mut [f64],
 ) -> f64 {
     let n = columns[0].len();
-    let mut distances = [0.0; CHUNK];
-    let mut terms = [0.0; CHUNK];
+    let mut distances = Vec::new();
+    let mut terms = Vec::new();
     let mut total = 0.0;
-    for i in 0..rows[0].len() {
-        let point = rows.map(|x| x[i]);
-        let mut row = 0.0;
-        for (c, out) in out[i * n..][..n].chunks_mut(CHUNK).enumerate() {
-            let x = &mut distances[..out.len()];
-            squared_distances(point, columns.map(|x| &x[c * CHUNK..]), 1.0 / dof, x);
-            let terms = &mut terms[..out.len()];
-            for ((&x, k), m) in x.iter().zip(&mut *out).zip(&mut *terms) {
-                let b = 1.0 + x;
-                let log = log1p::<FUSED>(x);
-                *k = log;
-                // The two terms of b log(b) - x cancel down to x² / 2: below 1e-3, the
-                // series of that difference
-                let series = b * x * x * (0.5 - x * (2.0 / 3.0 - x * (0.75 - x * 0.8)));
-                *m = if x < 1e-3 { series } else { b * log - x };
-            }
-            if dof == 1.0 {
-                for (&x, k) in x.iter().zip(&mut *out) {
-                    let b = 1.0 + x;
-                    *k = 1.0 / (b * b);
-                }
-            } else {
-                for k in &mut *out {
-                    *k = exp::<FUSED>(-(dof + 1.0) * *k);
-                }
-            }
-            for (k, m) in out.iter().zip(&mut *terms) {
-                *m *= k;
-            }
-            row += dot::<FUSED>(terms, &column_weights[c * CHUNK..][..terms.len()]);
+    for_each_group(rows[0].len(), n, |group| {
+        let out = &mut out[group.start * n..group.end * n];
+        distances.resize(out.len(), 0.0);
+        terms.resize(out.len(), 0.0);
+        for (i, x) in group.clone().zip(distances.chunks_exact_mut(n.max(1))) {
+            squared_distances(rows.map(|x| x[i]), columns, 1.0 / dof, x);
         }
-        total += row_weights[i] * row;
-    }
+        terms.copy_from_slice(&distances);
+        log1p_all(&mut terms);
+        if dof == 1.0 {
+            for (&x, k) in distances.iter().zip(&mut *out) {
+                let b = 1.0 + x;
+                *k = 1.0 / (b * b);
+            }
+        } else {
+            out.copy_from_slice(&terms);
+            exp_all(-(dof + 1.0), out);
+        }
+        for ((&x, k), m) in distances.iter().zip(&*out).zip(&mut terms) {
+            let b = 1.0 + x;
+            // The two terms of b log(b) - x cancel down to x² / 2: below 1e-3, the series of
+            // that difference
+            let series = b * x * x * (0.5 - x * (2.0 / 3.0 - x * (0.75 - x * 0.8)));
+            *m = k * if x < 1e-3 { series } else { b * *m - x };
+        }
+        for (weight, row) in row_weights[group].iter().zip(terms.chunks_exact(n.max(1))) {
+            total += weight * dot::<S>(row, column_weights);
+        }
+    });
     total
 }
