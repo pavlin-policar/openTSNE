@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import inspect
 import logging
 import multiprocessing
@@ -932,8 +933,21 @@ class TSNEEmbedding(_EmbeddingArray):
         builds one from the current positions."""
         self.interp_coeffs = None
         self.interp_dof = None
+        self.interp_positions_hash = None
         self.box_x_lower_bounds = None
         self.box_y_lower_bounds = None
+
+    def _positions_hash(self):
+        return hashlib.blake2b(np.ascontiguousarray(self)).digest()
+
+    def _drop_outdated_interpolation_grid(self):
+        """Drop the grid if the points have moved since it was built, whether by
+        in-place optimization or by hand."""
+        if (
+            self.interp_coeffs is not None
+            and self.interp_positions_hash != self._positions_hash()
+        ):
+            self._drop_interpolation_grid()
 
     def optimize(
         self,
@@ -1409,6 +1423,7 @@ class TSNEEmbedding(_EmbeddingArray):
             padding=padding,
         )
         self.interp_dof = dof
+        self.interp_positions_hash = self._positions_hash()
 
         if len(result) == 2:  # 1d case
             self.interp_coeffs, self.box_x_lower_bounds = result
@@ -1450,6 +1465,7 @@ class TSNEEmbedding(_EmbeddingArray):
             "kl_divergence_": self.kl_divergence_,
             "interp_coeffs": self.interp_coeffs,
             "interp_dof": self.interp_dof,
+            "interp_positions_hash": self.interp_positions_hash,
             "box_x_lower_bounds": self.box_x_lower_bounds,
             "box_y_lower_bounds": self.box_y_lower_bounds,
             "dof_": self.dof_,
@@ -1486,6 +1502,8 @@ class TSNEEmbedding(_EmbeddingArray):
         self.kl_divergence_ = payload["kl_divergence_"]
         self.interp_coeffs = payload["interp_coeffs"]
         self.interp_dof = payload["interp_dof"]
+        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        self.interp_positions_hash = payload.get("interp_positions_hash")
         self.box_x_lower_bounds = payload["box_x_lower_bounds"]
         self.box_y_lower_bounds = payload["box_y_lower_bounds"]
         self.dof_ = payload["dof_"]
@@ -1512,6 +1530,8 @@ class TSNEEmbedding(_EmbeddingArray):
         self.dof_ = dof if isinstance(dof, (int, float)) else None
         # A stored grid was built with the embedding's own, fixed dof
         self.interp_dof = self.dof_
+        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        self.interp_positions_hash = None
 
         if len(state) == 12:
             self.optimizer = gradient_descent()
@@ -2476,6 +2496,9 @@ class gradient_descent:
                 stacklevel=2,
             )
 
+        if reference_embedding is not None:
+            reference_embedding._drop_outdated_interpolation_grid()
+
         # The interpolation grid encodes the kernel the new points are optimized
         # with, so it is rebuilt whenever they use a different dof
         if (
@@ -2643,9 +2666,6 @@ class gradient_descent:
             )
             if max_step_norm is not None:
                 clip_step_norm(step, max_step_norm, inplace=True)
-            # A grid for new points describes the positions it was built from
-            if isinstance(embedding, TSNEEmbedding):
-                embedding._drop_interpolation_grid()
             embedding += step
 
             # Zero-mean the embedding only if we're not adding new data points,

@@ -1769,6 +1769,48 @@ class TestInterpolationGridFollowsReference(unittest.TestCase):
                 )
                 self.assert_grid_is_current(states[0].embedding)
 
+    def test_positions_changed_by_hand(self):
+        def shift(embedding):
+            embedding += 5
+
+        def move_one_point(embedding):
+            embedding[0] += 5
+
+        def scale_through_a_view(embedding):
+            view = np.asarray(embedding)
+            np.multiply(view, 1.5, out=view)
+
+        for n_components, change in itertools.product(
+            (1, 2), (shift, move_one_point, scale_through_a_view)
+        ):
+            with self.subTest(n_components=n_components, change=change.__name__):
+                reference = self.reference_with_grid(n_components)
+                change(reference)
+                self.assert_grid_is_current(reference)
+
+    def test_outdated_grid_does_not_limit_barnes_hut(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                reference += 1000
+                start = np.array(reference.prepare_partial(self.x_new))
+                partial = reference.prepare_partial(self.x_new).optimize(
+                    1, learning_rate=1e-4, negative_gradient_method="bh"
+                )
+                np.testing.assert_allclose(partial, start, atol=1e-2)
+
+    def test_pickled_grid_without_positions_hash_is_rebuilt(self):
+        """Pickles from before the hash was stored may hold an outdated grid."""
+        reference = self.reference_with_grid(2)
+        expected = self.first_gradient(reference)
+        constructor, args, state = reference.__reduce__()
+        payload = dict(state[-1])
+        payload.pop("interp_positions_hash", None)
+        payload["interp_coeffs"] = np.zeros_like(payload["interp_coeffs"])
+        loaded = constructor(*args)
+        loaded.__setstate__(state[:-1] + (payload,))
+        np.testing.assert_array_equal(self.first_gradient(loaded), expected)
+
     def test_repeated_transform_reuses_the_grid(self):
         for n_components in (1, 2):
             with self.subTest(n_components=n_components):
