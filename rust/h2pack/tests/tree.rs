@@ -19,7 +19,7 @@ fn check<const D: usize>(
     min_width: f64,
 ) -> (usize, usize, usize) {
     let n = points.len() / D;
-    let tree = Tree::<D>::new(split(points), root_box(points), max_points, min_width);
+    let tree = Tree::<D>::new(split(points).map(<[f64]>::to_vec), root_box(points), max_points, min_width);
 
     let mut order = tree.order().to_vec();
     let original = split::<D>(points);
@@ -121,9 +121,10 @@ fn trees_of_hard_layouts() {
 fn a_single_box_is_a_leaf_without_pairs() {
     let points = Random(5).clusters(100, 2, 1, 1.0, 1.0);
     let root = root_box::<2>(&points);
-    for tree in
-        [Tree::new(split(&points), root, 100, 1e-6), Tree::new(split(&points), root, 1, root.width[0])]
-    {
+    for tree in [
+        Tree::new(split(&points).map(<[f64]>::to_vec), root, 100, 1e-6),
+        Tree::new(split(&points).map(<[f64]>::to_vec), root, 1, root.width[0]),
+    ] {
         assert_eq!((tree.nodes.len(), &tree.leaves[..], tree.root()), (1, &[0][..], 0));
         assert_eq!((tree.nodes[0].points.clone(), tree.nodes[0].parent), (0..100, None));
         assert!(tree.far.is_empty() && tree.near.is_empty() && tree.min_far_level == 0);
@@ -137,7 +138,7 @@ fn trees_do_not_depend_on_the_number_of_threads() {
     let root = root_box::<2>(&points);
     let build = |threads| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| Tree::new(split::<2>(&points), root, 100, 1e-6))
+        pool.install(|| Tree::new(split::<2>(&points).map(<[f64]>::to_vec), root, 100, 1e-6))
     };
     let one = build(1);
     for threads in [2, 3, 8] {

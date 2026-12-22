@@ -22,6 +22,11 @@ const TASKS: usize = 128;
 /// The cost of a task at least, in pairs of points
 const TASK_COST: usize = 1 << 16;
 
+/// Going up and down, a subtree of no more than this part of the points, or of no more than so
+/// many, is up to one thread
+const SUBTREES: usize = 128;
+const SUBTREE_POINTS: usize = 512;
+
 /// The coordinates of the points of each leaf relative to the center of its box, as `Leaf`
 /// takes them.
 pub(crate) struct Local<T> {
@@ -78,17 +83,17 @@ pub(crate) fn by_leaf<'a, T, const D: usize>(
 /// going up the tree Σ 1 and Σ x, and going down Σ K and Σ K x. Here, too, x is relative to the center of the box
 /// of the node, since the sums over K (x - y) are differences of these: relative to anything
 /// far away, they would lose the accuracy of their terms.
-pub(crate) fn product<T: Real, const D: usize, const N: usize>(
+pub(crate) fn product<T: Real, const D: usize, const N: usize, R: Send>(
     tree: &Tree<D>,
     bases: &Bases<T, D>,
     kernel: Kernel,
     local: &Local<T>,
     flat_width: f64,
     with_dof: bool,
-) -> (Vec<T>, Totals) {
+    of_leaf: impl Fn(usize, &[T]) -> R + Sync,
+) -> (Vec<T>, Totals, Vec<R>) {
     assert_eq!(N, D + 1);
     let layout = Layout::<T, D, N>::new(tree, bases, kernel, local, flat_width, with_dof);
-    let up = layout.upward();
     let scratch = || Scratch {
         place: vec![usize::MAX; 3 * tree.nodes.len()],
         k: Vec::new(),
@@ -97,13 +102,15 @@ pub(crate) fn product<T: Real, const D: usize, const N: usize>(
         sums: Vec::new(),
         buffer: Box::default(),
     };
-    let task = |scratch: &mut Scratch<T>, task: &Task| layout.sweep(&up, task, scratch);
-    let tasks = layout.tasks();
-    let parts: Vec<Part<T>> = tasks.par_iter().with_max_len(1).map_init(scratch, task).collect();
-    let near = parts.iter().fold(Totals::default(), |sum, part| sum.plus(part.sum));
-    let (y, far) = layout.downward(&up, &parts);
+    let up = layout.upward();
+    let sweep = |scratch: &mut Scratch<T>, task: &Task| layout.sweep(&up, task, scratch);
+    let parts: Vec<Part<T>> = layout.tasks().par_iter().with_max_len(1).map_init(scratch, sweep).collect();
+    let (y, of_leaves) = layout.downward(&up, &Contributions::new(&parts, 3 * tree.nodes.len()), of_leaf);
+    let sum = parts.iter().fold(Totals::default(), |sum, part| sum.plus(part.sum));
+    let (far_sums, of_leaves): (Vec<f64>, Vec<R>) = of_leaves.into_iter().unzip();
     // So far, each pair has been counted once
-    (y, Totals { k: 2.0 * near.k + far, m: 2.0 * near.m })
+    let totals = Totals { k: 2.0 * sum.k + far_sums.iter().sum::<f64>(), m: 2.0 * sum.m };
+    (y, totals, of_leaves)
 }
 
 /// Consecutive pairs of one kind.
@@ -139,25 +146,123 @@ struct Part<T> {
     sum: Totals,
 }
 
-/// What stands for the nodes, by level.
+/// The parts that add to each slot.
+struct Contributions<'a, T> {
+    parts: &'a [Part<T>],
+    /// Where those of a slot start in `places`
+    first: Vec<usize>,
+    /// Parts, in their order, and places in their values
+    places: Vec<(usize, usize)>,
+}
+
+impl<'a, T: Real> Contributions<'a, T> {
+    fn new(parts: &'a [Part<T>], slots: usize) -> Self {
+        let mut first = vec![0; slots + 1];
+        for (slot, _) in parts.iter().flat_map(|part| &part.places) {
+            first[slot + 1] += 1;
+        }
+        for i in 0..slots {
+            first[i + 1] += first[i];
+        }
+        let mut next = first.clone();
+        let mut places = vec![(0, 0); first[slots]];
+        for (i, part) in parts.iter().enumerate() {
+            for &(slot, start) in &part.places {
+                places[next[slot]] = (i, start);
+                next[slot] += 1;
+            }
+        }
+        Self { parts, first, places }
+    }
+
+    fn of(&self, slot: usize) -> &[(usize, usize)] {
+        &self.places[self.first[slot]..self.first[slot + 1]]
+    }
+
+    fn add_up(&self, slot: usize, out: &mut [T]) {
+        for &(part, start) in self.of(slot) {
+            for (out, v) in out.iter_mut().zip(&self.parts[part].values[start..]) {
+                *out += *v;
+            }
+        }
+    }
+}
+
+/// What stands for the nodes.
 struct Coefficients<T> {
-    /// At the skeletons, of those nodes that need them
+    /// By level, at the skeletons of those nodes that need them
     skeletons: Vec<Vec<T>>,
-    /// Of the polynomials that nodes share with their level
+    /// By level, of the polynomials that nodes share with it
     polynomials: Vec<Vec<Columns<T>>>,
     /// Of the modes of all nodes. Not in use going down
     modes: Vec<T>,
 }
 
-impl<T> Coefficients<T> {
-    fn new(levels: usize) -> Self {
-        let new = || (0..levels).map(|_| Vec::new());
-        Self {
-            skeletons: new().collect(),
-            polynomials: (0..levels).map(|_| Vec::new()).collect(),
-            modes: Vec::new(),
-        }
+/// The coefficients of consecutive nodes, and the sums of their points.
+struct Section<'a, T> {
+    /// By level, those of its nodes that are among them
+    levels: Vec<Slices<'a, T>>,
+    modes: Slice<'a, T>,
+    sums: Slice<'a, T>,
+}
+
+#[derive(Default)]
+struct Slices<'a, T> {
+    skeletons: Slice<'a, T>,
+    polynomials: Slice<'a, Columns<T>>,
+}
+
+/// A part of a longer slice, by the places in that.
+struct Slice<'a, T> {
+    start: usize,
+    values: &'a mut [T],
+}
+
+impl<T> Default for Slice<'_, T> {
+    fn default() -> Self {
+        Self { start: 0, values: &mut [] }
     }
+}
+
+impl<T> Section<'_, T> {
+    fn reborrow(&mut self) -> Section<'_, T> {
+        let levels = self.levels.iter_mut().map(|slices| Slices {
+            skeletons: slices.skeletons.reborrow(),
+            polynomials: slices.polynomials.reborrow(),
+        });
+        Section { levels: levels.collect(), modes: self.modes.reborrow(), sums: self.sums.reborrow() }
+    }
+}
+
+impl<'a, T> Slice<'a, T> {
+    fn new(values: &'a mut [T]) -> Self {
+        Self { start: 0, values }
+    }
+
+    fn reborrow(&mut self) -> Slice<'_, T> {
+        Slice { start: self.start, values: self.values }
+    }
+
+    /// Split off the part with these places. `self` keeps what is after it.
+    fn take(&mut self, places: Range<usize>) -> Slice<'a, T> {
+        self.values.split_off_mut(..places.start - self.start).unwrap();
+        self.start = places.end;
+        Slice { start: places.start, values: self.values.split_off_mut(..places.len()).unwrap() }
+    }
+
+    fn at(&self, places: Range<usize>) -> &[T] {
+        &self.values[places.start - self.start..places.end - self.start]
+    }
+
+    fn at_mut(&mut self, places: Range<usize>) -> &mut [T] {
+        &mut self.values[places.start - self.start..places.end - self.start]
+    }
+}
+
+#[derive(Default)]
+struct Buffers<T> {
+    values: Vec<T>,
+    columns: Vec<Columns<T>>,
 }
 
 struct Scratch<T> {
@@ -189,6 +294,8 @@ struct Layout<'a, T, const D: usize, const N: usize> {
     skeletons: Vec<(usize, usize)>,
     /// The number of a node among those of its level
     number: Vec<usize>,
+    /// By level, the number of polynomials that its nodes share, if they do
+    polynomials: Vec<usize>,
     /// Where the coefficients of the modes of each node start, and how many modes there are
     modes: Vec<(usize, usize)>,
 }
@@ -215,6 +322,9 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
                 (start, modes)
             })
             .collect();
+        let polynomials =
+            |level: &Vec<usize>| bases.level(tree, level[0]).map_or(0, |level| products(D, level.order));
+        let polynomials = tree.levels.iter().map(polynomials).collect();
         let weight = if kernel.dof() == 1.0 && !with_dof { 1.0 } else { 5.0 };
         let (ways, skeletons) = (Vec::new(), Vec::new());
         let mut new = Self {
@@ -229,6 +339,7 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
             ways,
             skeletons,
             number,
+            polynomials,
             modes,
         };
         new.ways = new.ways();
@@ -271,28 +382,106 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         places
     }
 
-    fn skeleton<'b>(&self, levels: &'b [Vec<T>], node: usize) -> &'b [T] {
+    /// Where the coefficients of a node at its skeleton are among those of its level.
+    fn at_skeleton(&self, node: usize) -> Range<usize> {
         let (start, size) = self.skeletons[node];
-        &levels[self.tree.nodes[node].level][start..][..size]
+        start..start + size
     }
 
-    /// The coefficients of the nodes of a level at their skeletons, each a slice of its own.
-    fn skeletons_mut<'b>(&self, level: usize, mut values: &'b mut [T]) -> Vec<(usize, &'b mut [T])> {
-        let nodes = self.tree.levels[level].iter();
-        nodes
-            .map(|&i| (i, values.split_off_mut(..self.skeletons[i].1).unwrap()))
-            .filter(|(_, values)| !values.is_empty())
-            .collect()
+    /// Where the coefficients of `count` nodes in polynomials are among those of their level.
+    fn in_polynomials(&self, node: usize, count: usize) -> Range<usize> {
+        let (number, size) = (self.number[node], self.polynomials[self.tree.nodes[node].level]);
+        number * size..(number + count) * size
     }
 
-    fn new_skeletons(&self, level: usize) -> Vec<T> {
-        vec![T::ZERO; self.tree.levels[level].iter().map(|&i| self.skeletons[i].1).sum()]
+    fn in_modes(&self, node: usize) -> Range<usize> {
+        let (start, modes) = self.modes[node];
+        start..start + N * modes
     }
 
-    /// The coefficients of a node in polynomials of this order.
-    fn polynomials<'b>(&self, levels: &'b [Vec<Columns<T>>], node: usize, order: usize) -> &'b [Columns<T>] {
-        let size = products(D, order);
-        &levels[self.tree.nodes[node].level][self.number[node] * size..][..size]
+    /// Where the sums of the points of a leaf are.
+    fn of_points(&self, leaf: usize) -> Range<usize> {
+        let start = D * self.local.start[leaf];
+        start..start + D * padded(self.tree.nodes[leaf].points.len())
+    }
+
+    fn skeleton<'b>(&self, levels: &'b [Vec<T>], node: usize) -> &'b [T] {
+        &levels[self.tree.nodes[node].level][self.at_skeleton(node)]
+    }
+
+    fn new_coefficients(&self) -> Coefficients<T> {
+        let far = |level: usize| self.far_levels().contains(&level);
+        let levels = || (0..self.tree.levels.len()).map(|level| (level, &self.tree.levels[level]));
+        let skeletons = levels().map(|(level, nodes)| {
+            let size = nodes.last().filter(|_| far(level)).map_or(0, |&i| self.at_skeleton(i).end);
+            vec![T::ZERO; size]
+        });
+        let polynomials = levels().map(|(level, nodes)| {
+            vec![[T::ZERO; 4]; if far(level) { nodes.len() * self.polynomials[level] } else { 0 }]
+        });
+        Coefficients { skeletons: skeletons.collect(), polynomials: polynomials.collect(), modes: Vec::new() }
+    }
+
+    /// The nodes from the first one below a node to itself: they are numbered in post-order.
+    fn subtree(&self, node: usize) -> Range<usize> {
+        let mut first = node;
+        while let Some(&child) = self.tree.nodes[first].children.first() {
+            first = child;
+        }
+        first..node + 1
+    }
+
+    /// Whether one thread takes all nodes below this one. Threads then do not wait for each other at
+    /// each level, and find coefficients still in their caches when they need them again.
+    fn is_undivided(&self, node: usize) -> bool {
+        let largest = (self.tree.coords[0].len() / SUBTREES).max(SUBTREE_POINTS);
+        let node = &self.tree.nodes[node];
+        node.points.len() <= largest || node.children.is_empty()
+    }
+
+    fn whole<'b>(&self, coefficients: &'b mut Coefficients<T>, sums: &'b mut [T]) -> Section<'b, T> {
+        let Coefficients { skeletons, polynomials, modes } = coefficients;
+        let slices = |(skeletons, polynomials): (&'b mut Vec<T>, &'b mut Vec<Columns<T>>)| Slices {
+            skeletons: Slice::new(skeletons),
+            polynomials: Slice::new(polynomials),
+        };
+        Section {
+            levels: skeletons.iter_mut().zip(polynomials).map(slices).collect(),
+            modes: Slice::new(modes),
+            sums: Slice::new(sums),
+        }
+    }
+
+    /// The children of a node, and what the section has for the subtree of each.
+    fn divided<'b>(&self, node: usize, section: &'b mut Section<T>) -> Vec<(usize, Section<'b, T>)> {
+        let mut rest = section.reborrow();
+        let (has_modes, has_sums) = (!rest.modes.values.is_empty(), !rest.sums.values.is_empty());
+        let of_child = |&child: &usize| {
+            let nodes = self.subtree(child);
+            let of_level = |(slices, level): (&mut Slices<'b, T>, usize)| {
+                let all = &self.tree.levels[level];
+                let [first, end] = [nodes.start, nodes.end].map(|end| all.partition_point(|&i| i < end));
+                if first == end || level < self.tree.min_far_level {
+                    return Slices::default();
+                }
+                let skeletons = self.at_skeleton(all[first]).start..self.at_skeleton(all[end - 1]).end;
+                Slices {
+                    skeletons: slices.skeletons.take(skeletons),
+                    polynomials: slices.polynomials.take(self.in_polynomials(all[first], end - first)),
+                }
+            };
+            let leaves = &self.tree.leaves;
+            let last_leaf = leaves[leaves.partition_point(|&i| i < nodes.end) - 1];
+            let modes = self.in_modes(nodes.start).start..self.in_modes(nodes.end - 1).end;
+            let sums = self.of_points(nodes.start).start..self.of_points(last_leaf).end;
+            let section = Section {
+                levels: rest.levels.iter_mut().zip(0..).map(of_level).collect(),
+                modes: if has_modes { rest.modes.take(modes) } else { Slice::default() },
+                sums: if has_sums { rest.sums.take(sums) } else { Slice::default() },
+            };
+            (child, section)
+        };
+        self.tree.nodes[node].children.iter().map(of_child).collect()
     }
 
     fn leaf(&self, leaf: usize) -> Leaf<'a, T, D> {
@@ -308,106 +497,61 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
 
     /// The coefficients of all nodes.
     fn upward(&self) -> Coefficients<T> {
-        let mut up = Coefficients::new(self.tree.levels.len());
-        for level in self.far_levels().rev() {
-            let mut skeletons = self.new_skeletons(level);
-            let nodes = self.skeletons_mut(level, &mut skeletons).into_par_iter().with_min_len(16);
-            if let Some(shared) = self.bases.level(self.tree, self.tree.levels[level][0]) {
-                let polynomials = self.moments(shared, level, &up.polynomials);
-                up.polynomials[level] = polynomials;
-                nodes.for_each_init(Vec::new, |scratch, (i, out)| {
-                    let moments = self.polynomials(&up.polynomials, i, shared.order);
-                    shared.to_skeleton::<N>(moments, out, scratch);
-                });
-            } else {
-                nodes.for_each_init(Vec::new, |scratch, (i, out)| {
-                    let node = &self.tree.nodes[i];
-                    if node.children.is_empty() {
-                        self.bases.leaf_to_skeleton::<N>(i, self.leaf(i).points(), out, scratch);
-                    }
-                    for (number, &child) in node.children.iter().enumerate() {
-                        let step = self.bases.child(self.tree, i, number);
-                        let shift = shift(self.offset(child, i));
-                        step.up.add_product::<N>(self.skeleton(&up.skeletons, child), shift, out);
-                    }
-                });
-            }
-            up.skeletons[level] = skeletons;
-        }
-        up.modes = self.modes(&up.polynomials);
+        let mut up = self.new_coefficients();
+        up.modes = vec![T::ZERO; self.modes.last().map_or(0, |(start, modes)| start + N * modes)];
+        self.subtree_upward(self.tree.root(), &mut self.whole(&mut up, &mut []));
         up
     }
 
-    /// The moments of the nodes of a level from their points, or those of the next level.
-    fn moments(&self, shared: &Level<T, D>, level: usize, below: &[Vec<Columns<T>>]) -> Vec<Columns<T>> {
-        let nodes = &self.tree.levels[level];
-        let size = products(D, shared.order);
-        let mut moments = vec![[T::ZERO; 4]; nodes.len() * size];
-        let gather = |scratch: &mut Vec<Columns<T>>, (out, &i): (&mut [Columns<T>], &usize)| {
-            let node = &self.tree.nodes[i];
-            let Some(&first) = node.children.first() else {
-                let leaf = self.leaf(i);
-                add_points::<T, D>(leaf.places, leaf.n, shared.scale(), shared.order, out);
-                return;
-            };
+    fn subtree_upward(&self, i: usize, section: &mut Section<T>) {
+        let mut scratch = Buffers::default();
+        if self.is_undivided(i) {
+            return self.subtree(i).for_each(|i| self.node_upward(i, section, &mut scratch));
+        }
+        let children = self.divided(i, section).into_par_iter().with_max_len(1);
+        children.for_each(|(child, mut section)| self.subtree_upward(child, &mut section));
+        self.node_upward(i, section, &mut scratch);
+    }
+
+    /// The coefficients of a node from its points, or those of its children.
+    fn node_upward(&self, i: usize, section: &mut Section<T>, scratch: &mut Buffers<T>) {
+        let node = &self.tree.nodes[i];
+        if node.level < self.tree.min_far_level {
+            return;
+        }
+        let (own, below) = section.levels.split_at_mut(node.level + 1);
+        let own = &mut own[node.level];
+        let at_skeleton = own.skeletons.at_mut(self.at_skeleton(i));
+        let Some(shared) = self.bases.level(self.tree, i) else {
+            if node.children.is_empty() {
+                let points = self.leaf(i).points();
+                self.bases.leaf_to_skeleton::<N>(i, points, at_skeleton, &mut scratch.values);
+            }
+            for (number, &child) in node.children.iter().enumerate() {
+                let step = self.bases.child(self.tree, i, number);
+                let from = below[0].skeletons.at(self.at_skeleton(child));
+                step.up.add_product::<N>(from, shift(self.offset(child, i)), at_skeleton);
+            }
+            return;
+        };
+        let moments = own.polynomials.at_mut(self.in_polynomials(i, 1));
+        if let Some(&first) = node.children.first() {
             let next = self.bases.level(self.tree, first).expect("levels below a shared one are, too");
             let mut children = [None; 8];
             for &child in &node.children {
-                let moments = self.polynomials(below, child, next.order);
+                let of_child = below[0].polynomials.at(self.in_polynomials(child, 1));
                 children[node.bounds.part(&self.tree.nodes[child].bounds)] =
-                    Some((moments, shift(self.offset(child, i))));
+                    Some((of_child, shift(self.offset(child, i))));
             }
-            shared.family(next).gather(&children[..1 << D], out, scratch);
-        };
-        moments.par_chunks_exact_mut(size).zip(nodes).with_min_len(16).for_each_init(Vec::new, gather);
-        moments
-    }
-
-    /// The fields of the nodes of a level from those of their parents, where these have
-    /// polynomials.
-    fn fields(&self, shared: &Level<T, D>, level: usize, above: &[Vec<Columns<T>>]) -> Vec<Columns<T>> {
-        let size = products(D, shared.order);
-        let mut fields = vec![[T::ZERO; 4]; self.tree.levels[level].len() * size];
-        if level == self.tree.min_far_level {
-            return fields;
+            shared.family(next).gather(&children[..1 << D], moments, &mut scratch.columns);
+        } else {
+            let leaf = self.leaf(i);
+            add_points::<T, D>(leaf.places, leaf.n, shared.scale(), shared.order, moments);
         }
-        let parents = &self.tree.levels[level - 1];
-        let Some(parent) = self.bases.level(self.tree, parents[0]) else {
-            return fields;
-        };
-        // The children of a node are next to each other in their level
-        let mut rest = &mut fields[..];
-        let families: Vec<_> = parents
-            .iter()
-            .map(|&i| (i, rest.split_off_mut(..self.tree.nodes[i].children.len() * size).unwrap()))
-            .filter(|(_, fields)| !fields.is_empty())
-            .collect();
-        let spread = |scratch: &mut Vec<Columns<T>>, (i, fields): (usize, &mut [Columns<T>])| {
-            let node = &self.tree.nodes[i];
-            let mut children = [const { None }; 8];
-            for (&child, field) in node.children.iter().zip(fields.chunks_exact_mut(size)) {
-                children[node.bounds.part(&self.tree.nodes[child].bounds)] =
-                    Some((field, shift(self.offset(i, child))));
-            }
-            let field = self.polynomials(above, i, parent.order);
-            parent.family(shared).spread(field, &mut children[..1 << D], scratch);
-        };
-        families.into_par_iter().with_min_len(4).for_each_init(Vec::new, spread);
-        fields
-    }
-
-    /// The coefficients of the modes of all nodes.
-    fn modes(&self, polynomials: &[Vec<Columns<T>>]) -> Vec<T> {
-        let mut all = vec![T::ZERO; self.modes.last().map_or(0, |(start, modes)| start + N * modes)];
-        let mut values = &mut all[..];
-        let parts: Vec<_> =
-            self.modes.iter().map(|(_, modes)| values.split_off_mut(..N * modes).unwrap()).collect();
-        parts.into_par_iter().enumerate().with_min_len(16).for_each(|(node, out)| {
-            if let Some(level) = self.bases.level(self.tree, node).filter(|_| !out.is_empty()) {
-                level.modes.to_modes::<N>(self.polynomials(polynomials, node, level.order), out);
-            }
-        });
-        all
+        if !at_skeleton.is_empty() {
+            shared.to_skeleton::<N>(moments, at_skeleton, &mut scratch.values);
+        }
+        shared.modes.to_modes::<N>(moments, section.modes.at_mut(self.in_modes(i)));
     }
 
     /// Whether K is 1 between any points of the leaf, and to those of another such leaf next to
@@ -655,106 +799,124 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         transposed.add_product::<N>(from_a, shift(offset), z);
     }
 
-    /// Add up the parts, and take the coefficients down to the points. Returns also what these have
-    /// of Σ K.
-    fn downward(&self, up: &Coefficients<T>, parts: &[Part<T>]) -> (Vec<T>, f64) {
-        let n_nodes = self.tree.nodes.len();
-        // The parts that add to each slot, in the order of the tasks
-        let mut first = vec![0; 3 * n_nodes + 1];
-        for (slot, _) in parts.iter().flat_map(|part| &part.places) {
-            first[slot + 1] += 1;
-        }
-        for i in 0..3 * n_nodes {
-            first[i + 1] += first[i];
-        }
-        let mut next = first.clone();
-        let mut contributions = vec![(0, 0); first[3 * n_nodes]];
-        for (i, part) in parts.iter().enumerate() {
-            for &(slot, start) in &part.places {
-                contributions[next[slot]] = (i, start);
-                next[slot] += 1;
-            }
-        }
-        let add_up = |slot: usize, out: &mut [T]| {
-            for &(part, start) in &contributions[first[slot]..first[slot + 1]] {
-                for (out, v) in out.iter_mut().zip(&parts[part].values[start..]) {
-                    *out += *v;
-                }
-            }
-        };
+    /// Take what the parts add to the coefficients down to the points. Returns the sums of the points,
+    /// and for each leaf what the coefficients have of Σ K, and the result of `of_leaf` with its
+    /// sums.
+    fn downward<R: Send>(
+        &self,
+        up: &Coefficients<T>,
+        parts: &Contributions<T>,
+        of_leaf: impl Fn(usize, &[T]) -> R + Sync,
+    ) -> (Vec<T>, Vec<(f64, R)>) {
+        let mut down = self.new_coefficients();
+        let mut sums = vec![T::ZERO; self.local.values.len()];
+        let section = &mut self.whole(&mut down, &mut sums);
+        let of_leaves = self.subtree_downward(self.tree.root(), up, parts, section, &of_leaf);
+        (sums, of_leaves)
+    }
 
-        let mut down = Coefficients::new(self.tree.levels.len());
-        for level in self.far_levels() {
-            let has_parent = level > self.tree.min_far_level;
-            // What a parent with a basis of its own gives, and the parts
-            let at_skeleton = |i: usize, out: &mut [T]| {
-                let parent = self.tree.nodes[i].parent.filter(|_| has_parent);
-                if let Some(parent) = parent.filter(|&i| self.bases.level(self.tree, i).is_none()) {
-                    let siblings = &self.tree.nodes[parent].children;
-                    let number = siblings.iter().position(|&child| child == i).unwrap();
-                    let step = self.bases.child(self.tree, parent, number);
-                    let shift = shift(self.offset(parent, i));
-                    step.down.add_product::<N>(self.skeleton(&down.skeletons, parent), shift, out);
-                }
-                add_up(i, out);
+    fn subtree_downward<R: Send>(
+        &self,
+        i: usize,
+        up: &Coefficients<T>,
+        parts: &Contributions<T>,
+        section: &mut Section<T>,
+        of_leaf: &(impl Fn(usize, &[T]) -> R + Sync),
+    ) -> Vec<(f64, R)> {
+        let mut scratch = Buffers::default();
+        if self.is_undivided(i) {
+            let node = |i: usize| {
+                self.node_downward(i, parts, section, &mut scratch);
+                self.tree.nodes[i].children.is_empty().then(|| {
+                    let far = self.leaf_downward(i, up, parts, section, &mut scratch);
+                    (far, of_leaf(i, section.sums.at(self.of_points(i))))
+                })
             };
-            let nodes = &self.tree.levels[level];
-            let Some(shared) = self.bases.level(self.tree, nodes[0]) else {
-                let mut skeletons = self.new_skeletons(level);
-                self.skeletons_mut(level, &mut skeletons)
-                    .into_par_iter()
-                    .with_min_len(16)
-                    .for_each(|(i, out)| at_skeleton(i, out));
-                down.skeletons[level] = skeletons;
-                continue;
-            };
-            let size = products(D, shared.order);
-            let mut fields = self.fields(shared, level, &down.polynomials);
-            let spread = |[values, scratch]: &mut [Vec<T>; 2], (out, &i): (&mut [Columns<T>], &usize)| {
-                if self.skeletons[i].1 > 0 {
-                    values.clear();
-                    values.resize(self.skeletons[i].1, T::ZERO);
-                    at_skeleton(i, values);
-                    shared.add_skeleton::<N>(values, out, scratch);
-                }
-                let slot = 2 * n_nodes + i;
-                if first[slot] < first[slot + 1] {
-                    values.clear();
-                    values.resize(N * shared.modes.modes(), T::ZERO);
-                    add_up(slot, values);
-                    shared.modes.add_field::<N>(values, out);
-                }
-            };
-            fields
-                .par_chunks_exact_mut(size)
-                .zip(nodes)
-                .with_min_len(16)
-                .for_each_init(Default::default, spread);
-            down.polynomials[level] = fields;
+            return self.subtree(i).rev().filter_map(node).collect();
         }
+        self.node_downward(i, parts, section, &mut scratch);
+        let children = self.divided(i, section).into_par_iter().with_max_len(1);
+        let child = |(child, mut section)| self.subtree_downward(child, up, parts, &mut section, of_leaf);
+        children.map(child).collect::<Vec<_>>().into_iter().flatten().collect()
+    }
 
-        let mut y = vec![T::ZERO; self.local.values.len()];
-        let finish = |scratch: &mut Vec<T>, (i, out): (usize, &mut [T])| {
-            add_up(n_nodes + i, out);
-            let leaf = self.leaf(i);
-            if self.tree.nodes[i].level < self.tree.min_far_level {
-                0.0
-            } else if let Some(shared) = self.bases.level(self.tree, i) {
-                let [moments, field] = [up, &down].map(|c| self.polynomials(&c.polynomials, i, shared.order));
-                add_field::<T, D>(leaf.places, leaf.n, shared.scale(), shared.order, field, out);
-                moments.iter().zip(field).map(|(x, y)| x[0].wide() * y[0].wide()).sum()
-            } else {
-                let [x, y] = [up, &down].map(|c| self.skeleton(&c.skeletons, i));
-                self.bases.skeleton_to_leaf::<N>(i, leaf.points(), y, out, scratch);
-                x.iter().zip(y).take(self.rank[i]).map(|(x, y)| x.wide() * y.wide()).sum()
+    /// Complete the coefficients of a node, which have those of its parent, by what the parts add,
+    /// and add them to those of its children.
+    fn node_downward(
+        &self,
+        i: usize,
+        parts: &Contributions<T>,
+        section: &mut Section<T>,
+        scratch: &mut Buffers<T>,
+    ) {
+        let node = &self.tree.nodes[i];
+        if node.level < self.tree.min_far_level {
+            return;
+        }
+        let (own, below) = section.levels.split_at_mut(node.level + 1);
+        let own = &mut own[node.level];
+        let at_skeleton = own.skeletons.at_mut(self.at_skeleton(i));
+        parts.add_up(i, at_skeleton);
+        let Some(shared) = self.bases.level(self.tree, i) else {
+            for (number, &child) in node.children.iter().enumerate() {
+                let step = self.bases.child(self.tree, i, number);
+                let to = below[0].skeletons.at_mut(self.at_skeleton(child));
+                step.down.add_product::<N>(at_skeleton, shift(self.offset(i, child)), to);
             }
+            return;
         };
-        let sums: Vec<f64> = by_leaf(self.tree, D, padded, &mut y)
-            .into_par_iter()
-            .with_min_len(16)
-            .map_init(Vec::new, finish)
-            .collect();
-        (y, sums.iter().sum())
+        let field = own.polynomials.at_mut(self.in_polynomials(i, 1));
+        if !at_skeleton.is_empty() {
+            shared.add_skeleton::<N>(at_skeleton, field, &mut scratch.values);
+        }
+        let slot = 2 * self.tree.nodes.len() + i;
+        if !parts.of(slot).is_empty() {
+            scratch.values.clear();
+            scratch.values.resize(self.in_modes(i).len(), T::ZERO);
+            parts.add_up(slot, &mut scratch.values);
+            shared.modes.add_field::<N>(&scratch.values, field);
+        }
+        let Some(&first) = node.children.first() else { return };
+        let next = self.bases.level(self.tree, first).expect("levels below a shared one are, too");
+        // The children of a node are next to each other in their level
+        let places = self.in_polynomials(first, node.children.len());
+        let size = places.len() / node.children.len();
+        let mut children = [const { None }; 8];
+        for (&child, field) in
+            node.children.iter().zip(below[0].polynomials.at_mut(places).chunks_exact_mut(size))
+        {
+            children[node.bounds.part(&self.tree.nodes[child].bounds)] =
+                Some((field, shift(self.offset(i, child))));
+        }
+        shared.family(next).spread(field, &mut children[..1 << D], &mut scratch.columns);
+    }
+
+    /// The sums of the points of a leaf, from its coefficients and what the parts add. Returns what the
+    /// coefficients have of Σ K.
+    fn leaf_downward(
+        &self,
+        i: usize,
+        up: &Coefficients<T>,
+        parts: &Contributions<T>,
+        section: &mut Section<T>,
+        scratch: &mut Buffers<T>,
+    ) -> f64 {
+        let (leaf, level) = (self.leaf(i), self.tree.nodes[i].level);
+        let own = &section.levels[level];
+        let out = section.sums.at_mut(self.of_points(i));
+        parts.add_up(self.tree.nodes.len() + i, out);
+        if level < self.tree.min_far_level {
+            0.0
+        } else if let Some(shared) = self.bases.level(self.tree, i) {
+            let places = self.in_polynomials(i, 1);
+            let (moments, field) = (&up.polynomials[level][places.clone()], own.polynomials.at(places));
+            add_field::<T, D>(leaf.places, leaf.n, shared.scale(), shared.order, field, out);
+            moments.iter().zip(field).map(|(x, y)| x[0].wide() * y[0].wide()).sum()
+        } else {
+            let (x, y) = (self.skeleton(&up.skeletons, i), own.skeletons.at(self.at_skeleton(i)));
+            self.bases.skeleton_to_leaf::<N>(i, leaf.points(), y, out, &mut scratch.values);
+            x.iter().zip(y).take(self.rank[i]).map(|(x, y)| x.wide() * y.wide()).sum()
+        }
     }
 }
 

@@ -108,105 +108,134 @@ fn add_repulsion<const D: usize>(
 ) -> Result<Repulsion<D>, Error> {
     assert!(tolerance > 0.0 && tolerance < 1.0, "a tolerance between 0 and 1");
     assert_eq!(points.len(), out.len());
-    let compressed = points.len() >= MIN_COMPRESSED_POINTS;
-    let (tree, (forces, sums)) = if compressed {
-        let (_, coords) = center(points)?;
-        let tree = divide(&coords, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
-        level::begin();
-        // Single precision holds the kernel over the whole layout, and has digits to spare
-        let diameter = tree.nodes[tree.root()].bounds.width[0] * (D as f64).sqrt();
-        let mut summed = None;
-        if tolerance >= SINGLE && kernel.at(diameter * diameter) > 1e-30 {
-            let single = product_rows::<f32, D>(&tree, kernel, tolerance, with_dof);
-            summed = Some(single).filter(|(_, sums)| sums.is_accurate::<f32>(kernel, tolerance));
+    if points.len() < MIN_COMPRESSED_POINTS {
+        let (forces, sums) = direct(points, kernel, with_dof);
+        let z = sums.checked_z(kernel, tolerance)?;
+        for (out, force) in out.iter_mut().zip(&forces) {
+            *out = array::from_fn(|k| out[k] + factor / z * force[k]);
         }
-        let summed = summed.unwrap_or_else(|| product_rows::<f64, D>(&tree, kernel, tolerance, with_dof));
-        (Some(tree), summed)
-    } else {
-        (None, direct(points, kernel, with_dof))
-    };
-
-    let z = sums.z(kernel);
-    if !z.is_finite() || (z <= 0.0 && sums.z_terms == 0.0) {
-        return Err(Error::Normalization);
+        return Ok(Repulsion { force: Vec::new(), z, dof_term: sums.m / z, compressed: false });
     }
-    if !sums.is_accurate::<f64>(kernel, tolerance) {
+    let tree = divide(center(points)?, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
+    level::begin();
+    // Single precision holds the kernel over the whole layout, and has digits to spare
+    let diameter = tree.nodes[tree.root()].bounds.width[0] * (D as f64).sqrt();
+    let sums = if tolerance >= SINGLE && kernel.at(diameter * diameter) > 1e-30 {
+        add_forces::<f32, D>(&tree, kernel, tolerance, with_dof, factor, out).ok()
+    } else {
+        None
+    };
+    let (z, m) = match sums {
+        Some(sums) => sums,
+        None => add_forces::<f64, D>(&tree, kernel, tolerance, with_dof, factor, out)?,
+    };
+    Ok(Repulsion { force: Vec::new(), z, dof_term: m / z, compressed: true })
+}
+
+/// Add the forces times `factor` to `out`, unless rounding takes too much from Z. Returns Z and
+/// Σ_ij M_ij.
+fn add_forces<T: Real, const D: usize>(
+    tree: &Tree<D>,
+    kernel: Kernel,
+    tolerance: f64,
+    with_dof: bool,
+    factor: f64,
+    out: &mut [[f64; D]],
+) -> Result<(f64, f64), Error> {
+    let bases = Bases::<T, D>::new(tree, tree.min_far_level, kernel, tolerance, with_dof, true);
+    let width = kernel.flat_width(tolerance);
+    let local = Local::new(tree);
+    let of_leaf = |leaf: usize, y: &[T]| {
+        let mut sums = Sums::default();
+        let points = tree.nodes[leaf].points.clone();
+        for (x, y) in tree.coords.iter().zip(y.chunks_exact(padded(points.len()))) {
+            x[points.clone()].iter().zip(y).for_each(|(x, y)| sums.add_product(x * y.wide()));
+        }
+        sums
+    };
+    // A const expression cannot add 1 to D
+    let (mut y, totals, of_leaves) = match D {
+        2 => product::<T, D, 3, _>(tree, &bases, kernel, &local, width, with_dof, of_leaf),
+        3 => product::<T, D, 4, _>(tree, &bases, kernel, &local, width, with_dof, of_leaf),
+        _ => unreachable!("trees have 2 or 3 dimensions"),
+    };
+    let start = Sums { k: totals.k, m: totals.m, ..Sums::default() };
+    let sums = of_leaves.into_iter().fold(start, Sums::plus);
+    let z = sums.checked_z(kernel, tolerance)?;
+    if !sums.is_accurate::<T>(kernel, tolerance) {
         return Err(Error::Rounding(tolerance));
     }
+
     let scale = factor / z;
-    match tree {
-        None => {
-            for (out, force) in out.iter_mut().zip(&forces) {
-                *out = array::from_fn(|k| out[k] + scale * force[k]);
+    // Threads write to scattered places. As atomics these need no proof that they are
+    // different ones, and cost the same
+    let out = out.as_flattened_mut();
+    // SAFETY: both types have the same size and alignment on 64-bit machines, which is
+    // checked, and nothing else has access to `out` for as long
+    const { assert!(align_of::<AtomicU64>() == align_of::<f64>()) };
+    let out = unsafe { &*(out as *mut [f64] as *const [AtomicU64]) };
+    by_leaf(tree, D, padded, &mut y).into_par_iter().with_min_len(16).for_each(|(leaf, y)| {
+        let points = &tree.order()[tree.nodes[leaf].points.clone()];
+        let stride = padded(points.len());
+        for (j, &i) in points.iter().enumerate() {
+            for (k, out) in out[i as usize * D..][..D].iter().enumerate() {
+                let value = f64::from_bits(out.load(Ordering::Relaxed)) + scale * y[k * stride + j].wide();
+                out.store(value.to_bits(), Ordering::Relaxed);
             }
         }
-        Some(tree) => {
-            // Threads write to scattered places. As atomics these need no proof that they are
-            // different ones, and cost the same
-            let out = out.as_flattened_mut();
-            // SAFETY: both types have the same size and alignment on 64-bit machines, which is
-            // checked, and nothing else has access to `out` for as long
-            const { assert!(align_of::<AtomicU64>() == align_of::<f64>()) };
-            let out = unsafe { &*(out as *mut [f64] as *const [AtomicU64]) };
-            forces.par_iter().zip(tree.order()).with_min_len(CHUNK).for_each(|(force, &i)| {
-                for (out, g) in out[i as usize * D..][..D].iter().zip(force) {
-                    let value = f64::from_bits(out.load(Ordering::Relaxed)) + scale * g;
-                    out.store(value.to_bits(), Ordering::Relaxed);
-                }
-            });
-        }
-    }
-    Ok(Repulsion { force: Vec::new(), z, dof_term: sums.m / z, compressed })
+    });
+    Ok((z, sums.m))
 }
 
 /// Σ_j K_ij (y_i - y_j) for each point, and the sums over all pairs.
 type Summed<const D: usize> = (Vec<[f64; D]>, Sums);
 
-fn product_rows<T: Real, const D: usize>(
-    tree: &Tree<D>,
-    kernel: Kernel,
-    tolerance: f64,
-    with_dof: bool,
-) -> Summed<D> {
-    let bases = Bases::<T, D>::new(tree, tree.min_far_level, kernel, tolerance, with_dof, true);
-    let width = kernel.flat_width(tolerance); // A const expression cannot add 1 to D
-    match D {
-        2 => forces::<T, D, 3>(tree, &bases, kernel, width, with_dof),
-        3 => forces::<T, D, 4>(tree, &bases, kernel, width, with_dof),
-        _ => unreachable!("trees have 2 or 3 dimensions"),
-    }
+/// Coordinates relative to the mean of the points.
+pub(crate) struct Centered<const D: usize> {
+    pub(crate) center: [f64; D],
+    pub(crate) coords: [Vec<f64>; D],
+    /// The largest of them
+    radius: f64,
 }
 
-/// The mean of the points, and what is left of their coordinates without it.
-pub(crate) fn center<const D: usize>(points: &[[f64; D]]) -> Result<([f64; D], [Vec<f64>; D]), Error> {
-    let sum = |points: &[[f64; D]]| {
-        points.iter().fold([0.0; D], |sum: [f64; D], p| array::from_fn(|k| sum[k] + p[k]))
+pub(crate) fn center<const D: usize>(points: &[[f64; D]]) -> Result<Centered<D>, Error> {
+    // The sum, the smallest and the largest in each dimension
+    let start = [[0.0; D], [f64::INFINITY; D], [f64::NEG_INFINITY; D]];
+    let of_chunk = |points: &[[f64; D]]| {
+        points.iter().fold(start, |[sum, low, high], p| {
+            [
+                array::from_fn(|k| sum[k] + p[k]),
+                array::from_fn(|k| low[k].min(p[k])),
+                array::from_fn(|k| high[k].max(p[k])),
+            ]
+        })
     };
-    let sums: Vec<[f64; D]> = points.par_chunks(CHUNK).map(sum).collect();
-    let center = sum(&sums).map(|v| v / points.len() as f64);
-    if !center.iter().all(|v| v.is_finite()) {
+    let chunks: Vec<[[f64; D]; 3]> = points.par_chunks(CHUNK).map(of_chunk).collect();
+    let [sum, low, high] = chunks.iter().fold(start, |[sum, low, high], chunk| {
+        [
+            array::from_fn(|k| sum[k] + chunk[0][k]),
+            array::from_fn(|k| low[k].min(chunk[1][k])),
+            array::from_fn(|k| high[k].max(chunk[2][k])),
+        ]
+    });
+    let center = sum.map(|v| v / points.len() as f64);
+    let radius = (0..D).fold(0.0, |max: f64, k| max.max(high[k] - center[k]).max(center[k] - low[k]));
+    if !center.iter().all(|v| v.is_finite()) || !radius.is_finite() {
         return Err(Error::Extent);
     }
     let coords =
         array::from_fn(|k| points.par_iter().with_min_len(CHUNK).map(|p| p[k] - center[k]).collect());
-    Ok((center, coords))
+    Ok(Centered { center, coords, radius })
 }
 
-/// The tree of centered points, with at most `leaf_points` in a leaf.
+/// The tree of the points, with at most `leaf_points` in a leaf.
 pub(crate) fn divide<const D: usize>(
-    coords: &[Vec<f64>; D],
+    points: Centered<D>,
     kernel: Kernel,
     tolerance: f64,
     leaf_points: usize,
 ) -> Result<Tree<D>, Error> {
-    let largest = |x: &Vec<f64>| {
-        let largest = |x: &[f64]| x.iter().fold(0.0, |max: f64, v| max.max(v.abs()));
-        x.par_chunks(CHUNK).map(largest).reduce(|| 0.0, f64::max)
-    };
-    let radius = coords.iter().map(largest).fold(0.0, f64::max);
-    if !radius.is_finite() {
-        return Err(Error::Extent);
-    }
+    let Centered { coords, radius, .. } = points;
     // Boxes have a power of two for a width, so that layouts of any extent share the bases of
     // their levels. One is wide enough for points in one place, or almost
     let flat = kernel.flat_width(tolerance);
@@ -219,7 +248,6 @@ pub(crate) fn divide<const D: usize>(
         return Err(Error::Extent);
     }
     let root = Aabb { corner: [-0.5 * width; D], width: [width; D] };
-    let coords = coords.each_ref().map(Vec::as_slice);
     Ok(Tree::new(coords, root, leaf_points, flat))
 }
 
@@ -231,33 +259,6 @@ fn leaf_points<const D: usize>(kernel: Kernel, with_dof: bool) -> usize {
         (_, true) => 300,
         (_, false) => 130,
     }
-}
-
-fn forces<T: Real, const D: usize, const N: usize>(
-    tree: &Tree<D>,
-    bases: &Bases<T, D>,
-    kernel: Kernel,
-    flat_width: f64,
-    with_dof: bool,
-) -> Summed<D> {
-    let (mut y, totals) = product::<T, D, N>(tree, bases, kernel, &Local::new(tree), flat_width, with_dof);
-    let mut forces = vec![[0.0; D]; tree.coords[0].len()];
-    let sums: Vec<&mut [T]> = by_leaf(tree, D, padded, &mut y).into_iter().map(|(_, y)| y).collect();
-    let forces_of = by_leaf(tree, 1, |n| n, &mut forces);
-    let finish = |((leaf, forces), y): ((usize, &mut [[f64; D]]), &mut [T])| {
-        let mut sums = Sums::default();
-        for (k, y) in y.chunks_exact(padded(forces.len())).enumerate() {
-            let coords = &tree.coords[k][tree.nodes[leaf].points.clone()];
-            for ((force, y), x) in forces.iter_mut().zip(y).zip(coords) {
-                force[k] = y.wide();
-                sums.add_product(x * force[k]);
-            }
-        }
-        sums
-    };
-    let sums: Vec<Sums> = forces_of.into_par_iter().zip(sums).with_min_len(16).map(finish).collect();
-    let start = Sums { k: totals.k, m: totals.m, ..Sums::default() };
-    (forces, sums.into_iter().fold(start, Sums::plus))
 }
 
 /// Sums over all pairs of different points.
@@ -292,6 +293,18 @@ impl Sums {
 
     fn z(&self, kernel: Kernel) -> f64 {
         self.k + self.kr2 / kernel.dof()
+    }
+
+    /// Z, if it is a number that forces can be divided by and has enough digits.
+    fn checked_z(&self, kernel: Kernel, tolerance: f64) -> Result<f64, Error> {
+        let z = self.z(kernel);
+        if !z.is_finite() || (z <= 0.0 && self.z_terms == 0.0) {
+            return Err(Error::Normalization);
+        }
+        if !self.is_accurate::<f64>(kernel, tolerance) {
+            return Err(Error::Rounding(tolerance));
+        }
+        Ok(z)
     }
 
     /// Whether what rounding took from Z is within the tolerance. A Z that is not positive has

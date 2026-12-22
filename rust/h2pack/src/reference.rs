@@ -107,8 +107,9 @@ impl<const D: usize> Reference<D> {
         let (mut tree, mut bases) = (None, None);
         let mut coords: [Vec<f64>; D] = array::from_fn(|k| points.iter().map(|p| p[k]).collect());
         if points.len() >= MIN_COMPRESSED_POINTS {
-            let (center, centered) = center(points)?;
-            let divided = divide(&centered, kernel, tolerance, LEAF_POINTS[D - 2])?;
+            let centered = center(points)?;
+            let center = centered.center;
+            let divided = divide(centered, kernel, tolerance, LEAF_POINTS[D - 2])?;
             coords = array::from_fn(|k| divided.order().iter().map(|&i| points[i as usize][k]).collect());
             // Boxes that K does not change across have one from any distance
             let flat_width = kernel.flat_width(tolerance);

@@ -61,7 +61,7 @@ impl<const D: usize> Tree<D> {
     /// If `D` is not 2 or 3, there are no points or 2³² or more, the dimensions differ in
     /// length, `max_leaf_points` is 0, `min_leaf_width` is not positive, or the
     /// root box is not finite.
-    pub fn new(points: [&[f64]; D], root: Aabb<D>, max_leaf_points: usize, min_leaf_width: f64) -> Self {
+    pub fn new(points: [Vec<f64>; D], root: Aabb<D>, max_leaf_points: usize, min_leaf_width: f64) -> Self {
         const { assert!(D == 2 || D == 3) };
         let n = points[0].len();
         assert!(n > 0 && u32::try_from(n).is_ok(), "unsupported number of points: {n}");
@@ -70,8 +70,8 @@ impl<const D: usize> Tree<D> {
         assert!(min_leaf_width > 0.0, "points in one place cannot be divided");
         assert!(root.corner.iter().chain(&root.width).all(|v| v.is_finite()), "the root box is not finite");
 
-        let mut coords = points.map(<[f64]>::to_vec);
-        let mut order: Vec<u32> = (0..n as u32).collect();
+        let mut coords = points;
+        let mut order: Vec<u32> = (0..n as u32).into_par_iter().with_min_len(CHUNK_POINTS).collect();
         let mut spare_coords: [Vec<f64>; D] = array::from_fn(|_| vec![0.0; n]);
         let mut spare_order = vec![0; n];
         let mut part_of = vec![0; n];
@@ -93,11 +93,10 @@ impl<const D: usize> Tree<D> {
         }
         let leaves = (0..nodes.len()).filter(|&i| nodes[i].children.is_empty()).collect();
 
-        let mut blocks = Blocks { nodes: &nodes, far: Vec::new(), near: Vec::new() };
-        blocks.within(nodes.len() - 1);
-        let Blocks { far, near, .. } = blocks;
+        let [far, near] = blocks(&nodes);
         let deeper = |&[a, b]: &[usize; 2]| nodes[a].level.max(nodes[b].level);
-        let min_far_level = far.iter().map(deeper).min().unwrap_or(levels.len() - 1);
+        let min_far_level =
+            far.par_iter().with_min_len(CHUNK_POINTS).map(deeper).min().unwrap_or(levels.len() - 1);
         Self { nodes, coords, order, levels, leaves, far, near, min_far_level }
     }
 
@@ -347,16 +346,47 @@ fn sort_by_part<const D: usize>(
     array::from_fn(|part| counts.iter().map(|c| c[part]).sum())
 }
 
+/// The pairs of nodes whose blocks are compressed, and those whose blocks are dense.
+fn blocks<const D: usize>(nodes: &[Node<D>]) -> [Vec<[usize; 2]>; 2] {
+    let root = nodes.len() - 1;
+    let small = (nodes[root].points.len() / 64).max(TASK_POINTS);
+    let new = |small| Blocks { nodes, small, far: Vec::new(), near: Vec::new(), later: Vec::new() };
+    let mut top = new(small);
+    top.within(root);
+    let divide = |pairs: &[[usize; 2]]| {
+        let mut blocks = new(0);
+        for &[a, b] in pairs {
+            if a == b { blocks.within(a) } else { blocks.between(a, b) }
+        }
+        [blocks.far, blocks.near]
+    };
+    let mut parts = vec![[top.far, top.near]];
+    parts.par_extend(top.later.par_chunks(16).map(divide));
+    let all = |kind: usize| parts.iter().map(|part| &part[kind][..]).collect::<Vec<_>>().concat();
+    rayon::join(|| all(0), || all(1)).into()
+}
+
 /// Sorts the blocks of the matrix into compressed and dense ones.
 struct Blocks<'a, const D: usize> {
     nodes: &'a [Node<D>],
+    /// Blocks of fewer rows and columns than this are left for later
+    small: usize,
     far: Vec<[usize; 2]>,
     near: Vec<[usize; 2]>,
+    /// Pairs that are not divided any further yet, those of a node and itself for `within`
+    later: Vec<[usize; 2]>,
 }
 
 impl<const D: usize> Blocks<'_, D> {
+    fn is_small(&self, a: usize, b: usize) -> bool {
+        self.nodes[a].points.len() + self.nodes[b].points.len() < self.small
+    }
+
     /// The blocks between different nodes below `node`.
     fn within(&mut self, node: usize) {
+        if self.is_small(node, node) {
+            return self.later.push([node; 2]);
+        }
         let children = &self.nodes[node].children;
         for &child in children {
             self.within(child);
@@ -370,6 +400,9 @@ impl<const D: usize> Blocks<'_, D> {
 
     /// The blocks between `a` and `b`, or those of their children where the two are near.
     fn between(&mut self, a: usize, b: usize) {
+        if self.is_small(a, b) {
+            return self.later.push([a, b]);
+        }
         let (node_a, node_b) = (&self.nodes[a], &self.nodes[b]);
         if node_a.bounds.is_far_from(&node_b.bounds) {
             self.far.push([a, b]);
