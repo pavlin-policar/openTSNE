@@ -46,6 +46,7 @@ cpdef tuple estimate_negative_gradient_bh(
     Py_ssize_t num_threads=*,
     bint pairwise_normalization=*,
     bint compute_dof_grad=*,
+    double[::1] sum_Qi=*,
 )
 
 cpdef tuple estimate_negative_gradient_fft_1d(

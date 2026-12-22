@@ -623,6 +623,7 @@ cpdef tuple estimate_negative_gradient_bh(
     Py_ssize_t num_threads=1,
     bint pairwise_normalization=True,
     bint compute_dof_grad=False,
+    double[::1] sum_Qi=None,
 ):
     """Estimate the negative t-SNE gradient using the Barnes-Hut approximation.
 
@@ -639,17 +640,20 @@ cpdef tuple estimate_negative_gradient_bh(
     Changes the gradient inplace to avoid needless memory allocation. As
     such, this must be run before estimating the positive gradients, since
     the negative gradient must be normalized at the end with the sum of
-    q_{ij}s.
+    q_{ij}s. If ``sum_Qi`` is given, it is filled with the sum of the q_{ij}s
+    of each point.
     """
     cdef:
         Py_ssize_t i, j, num_points = embedding.shape[0]
         double sum_Q = 0.0
         double alpha_grad_neg = 0.0
-        double[::1] sum_Qi = np.zeros(num_points, dtype=float)
         double[::1] alpha_grad_neg_i = np.zeros(num_points, dtype=float)
 
     if num_threads < 1:
         num_threads = 1
+    if sum_Qi is None:
+        sum_Qi = np.empty(num_points, dtype=float)
+    sum_Qi[:] = 0
 
     # In order to run gradient estimation in parallel, we need to pass each
     # worker its own memory slot to write sum_Qs
@@ -1601,6 +1605,7 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
     Py_ssize_t n_interpolation_points,
     double dof,
     Py_ssize_t num_threads=1,
+    double[::1] sum_Qi=None,
 ):
     cdef:
         Py_ssize_t i, j, d, box_idx
@@ -1660,7 +1665,8 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
     PyMem_Free(point_box_idx)
 
     # Compute the normalization term Z or sum of q_{ij}s
-    cdef double[::1] sum_Qi = np.empty(n_samples, dtype=float)
+    if sum_Qi is None:
+        sum_Qi = np.empty(n_samples, dtype=float)
     if dof != 1:
         for i in range(n_samples):
             sum_Qi[i] = phi[i, 2]
@@ -2162,6 +2168,7 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
     Py_ssize_t n_interpolation_points,
     double dof,
     Py_ssize_t num_threads=1,
+    double[::1] sum_Qi=None,
 ):
     cdef:
         Py_ssize_t i, j, d, box_idx
@@ -2237,7 +2244,8 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
     PyMem_Free(point_box_idx)
 
     # Compute the normalization term Z or sum of q_{ij}s
-    cdef double[::1] sum_Qi = np.empty(n_samples, dtype=float)
+    if sum_Qi is None:
+        sum_Qi = np.empty(n_samples, dtype=float)
     cdef double y1, y2
     if dof != 1:
         for i in range(n_samples):

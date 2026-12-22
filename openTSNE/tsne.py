@@ -2148,6 +2148,14 @@ class TSNE(BaseEstimator):
         )
 
 
+def _log_normalization_term(P, sum_P, sum_Q, sum_Qi):
+    """The part of the KL divergence that comes from normalizing q_ij, either
+    by one sum over all pairs or, given ``sum_Qi``, by one sum per row."""
+    if sum_Qi is None:
+        return sum_P * np.log(sum_Q + EPSILON)
+    return np.asarray(P.sum(axis=1)).ravel() @ np.log(sum_Qi + EPSILON)
+
+
 def kl_divergence_bh(
     embedding,
     P,
@@ -2187,6 +2195,12 @@ def kl_divergence_bh(
             "with respect to itself, not against a reference embedding."
         )
 
+    # New points do not interact, so each one has its own normalization, which
+    # the error needs as much as the gradient does
+    sum_Qi = None
+    if should_eval_error and not pairwise_normalization:
+        sum_Qi = np.empty(len(embedding))
+
     # Compute negative gradient
     tree = QuadTree(reference_embedding)
     sum_Q, alpha_grad_neg = _tsne.estimate_negative_gradient_bh(
@@ -2198,6 +2212,7 @@ def kl_divergence_bh(
         num_threads=n_jobs,
         pairwise_normalization=pairwise_normalization,
         compute_dof_grad=compute_dof_grad,
+        sum_Qi=sum_Qi,
     )
     del tree
 
@@ -2218,7 +2233,7 @@ def kl_divergence_bh(
     # Computing positive gradients summed up only unnormalized q_ijs, so we
     # have to include normalziation term separately
     if should_eval_error:
-        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
+        kl_divergence_ += _log_normalization_term(P, sum_P, sum_Q, sum_Qi)
 
     dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
     return GradientResult(
@@ -2248,6 +2263,11 @@ def kl_divergence_fft(
         )
     alpha_grad_neg = 0.0
 
+    # As in `kl_divergence_bh`, new points are normalized one by one
+    sum_Qi = None
+    if should_eval_error and reference_embedding is not None:
+        sum_Qi = np.empty(len(embedding))
+
     # Compute negative gradient.
     if embedding.ndim == 1 or embedding.shape[1] == 1:
         if reference_embedding is not None:
@@ -2259,6 +2279,7 @@ def kl_divergence_fft(
                 fft_params["n_interpolation_points"],
                 dof=dof,
                 num_threads=n_jobs,
+                sum_Qi=sum_Qi,
             )
         else:
             sum_Q, alpha_grad_neg = _tsne.estimate_negative_gradient_fft_1d(
@@ -2280,6 +2301,7 @@ def kl_divergence_fft(
                 fft_params["n_interpolation_points"],
                 dof=dof,
                 num_threads=n_jobs,
+                sum_Qi=sum_Qi,
             )
         else:
             sum_Q, alpha_grad_neg = _tsne.estimate_negative_gradient_fft_2d(
@@ -2315,7 +2337,7 @@ def kl_divergence_fft(
     )
 
     if should_eval_error:
-        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
+        kl_divergence_ += _log_normalization_term(P, sum_P, sum_Q, sum_Qi)
 
     dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
     return GradientResult(
@@ -2608,6 +2630,8 @@ class gradient_descent:
         # rescaled in place only when the factor changes, and divided back
         # before returning.
         current_exaggeration = 1.0
+        # 1 for an embedding, the number of points for a partial embedding
+        P_sum = P.sum()
 
         # Notify the callbacks that the optimization is about to start
         if isinstance(callbacks, Iterable):
@@ -2700,8 +2724,8 @@ class gradient_descent:
 
             # Correct the KL divergence w.r.t. the exaggeration if needed
             if should_eval_error and current_exaggeration != 1:
-                error = (
-                    error / current_exaggeration - np.log(current_exaggeration)
+                error = error / current_exaggeration - P_sum * np.log(
+                    current_exaggeration
                 )
 
             if should_call_callback:
