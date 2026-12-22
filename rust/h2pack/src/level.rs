@@ -81,6 +81,43 @@ impl<T: Real> Step<T> {
     }
 }
 
+/// The offset between two boxes of a level in box widths, and a number for it below
+/// `OFFSETS`^D.
+fn offset_steps<const D: usize>(offset: [f64; D], width: f64) -> ([i32; D], usize) {
+    let steps = offset.map(|v| (v / width).round() as i32);
+    debug_assert!(steps.iter().all(|v| v.abs() <= LARGEST_OFFSET));
+    (steps, steps.iter().fold(0, |index, v| index * OFFSETS + (v + LARGEST_OFFSET) as usize))
+}
+
+/// K between places in one box and the skeleton of another one of its level, by offset.
+pub(crate) struct Transfers<'a, const D: usize> {
+    level: &'a Level<f64, D>,
+    /// Relative to the center of the box
+    pub(crate) places: [Vec<f64>; D],
+    blocks: Vec<OnceLock<Panels<f64>>>,
+}
+
+impl<'a, const D: usize> Transfers<'a, D> {
+    pub(crate) fn new(level: &'a Level<f64, D>, places: [Vec<f64>; D]) -> Self {
+        Self { level, places, blocks: (0..OFFSETS.pow(D as u32)).map(|_| OnceLock::new()).collect() }
+    }
+
+    /// One row for each of the places. `offset` is the center of their box less that of the other.
+    pub(crate) fn block(&self, offset: [f64; D]) -> &Panels<f64> {
+        let (steps, index) = offset_steps(offset, self.level.width);
+        // As for the blocks of a level, this must not use other threads
+        self.blocks[index].get_or_init(|| {
+            let (rows, columns) = (self.places[0].len(), self.level.rank());
+            let mut k = vec![0.0; rows * columns];
+            let [places, skeleton] =
+                [&self.places, &self.level.skeleton].map(|x| x.each_ref().map(Vec::as_slice));
+            let shift = steps.map(|v| f64::from(v) * self.level.width);
+            self.level.kernel.shifted_block(places, shift, skeleton, &mut k, &mut []);
+            Panels::new(rows, columns, &k)
+        })
+    }
+}
+
 type Key = (TypeId, usize, u64, u64, bool, i32);
 type Kept = Result<Arc<dyn Any + Send + Sync>, Arc<Vec<Vec<f64>>>>;
 /// How many layouts have asked for levels, and the levels, each with the last to use it
@@ -245,9 +282,7 @@ impl<T: Real, const D: usize> Level<T, D> {
     /// empty unless the level has it. `offset` is the center of the first box less that of the
     /// second.
     pub(crate) fn block(&self, offset: [f64; D]) -> &[Panels<T>; 2] {
-        let steps = offset.map(|v| (v / self.width).round() as i32);
-        debug_assert!(steps.iter().all(|v| v.abs() <= LARGEST_OFFSET));
-        let index = steps.iter().fold(0, |index, v| index * OFFSETS + (v + LARGEST_OFFSET) as usize);
+        let (steps, index) = offset_steps(offset, self.width);
         self.blocks[index].get_or_init(|| {
             let size = self.rank() * self.rank();
             let (mut k, mut m) = (vec![0.0; size], vec![0.0; if self.with_dof { size } else { 0 }]);

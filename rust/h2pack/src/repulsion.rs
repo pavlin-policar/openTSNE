@@ -111,7 +111,7 @@ fn add_repulsion<const D: usize>(
     let compressed = points.len() >= MIN_COMPRESSED_POINTS;
     let (order, (rows, sums, dof_sum)) = if compressed {
         let (_, coords) = center(points)?;
-        let tree = divide(&coords, kernel, tolerance, with_dof)?;
+        let tree = divide(&coords, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
         level::begin();
         // Single precision holds the kernel over the whole layout, and has digits to spare
         let diameter = tree.nodes[tree.root()].bounds.width[0] * (D as f64).sqrt();
@@ -196,12 +196,12 @@ pub(crate) fn center<const D: usize>(points: &[[f64; D]]) -> Result<([f64; D], [
     Ok((center, coords))
 }
 
-/// The tree of centered points.
+/// The tree of centered points, with at most `leaf_points` in a leaf.
 pub(crate) fn divide<const D: usize>(
     coords: &[Vec<f64>; D],
     kernel: Kernel,
     tolerance: f64,
-    with_dof: bool,
+    leaf_points: usize,
 ) -> Result<Tree<D>, Error> {
     let largest = |x: &Vec<f64>| {
         let largest = |x: &[f64]| x.iter().fold(0.0, |max: f64, v| max.max(v.abs()));
@@ -224,10 +224,10 @@ pub(crate) fn divide<const D: usize>(
     }
     let root = Aabb { corner: [-0.5 * width; D], width: [width; D] };
     let coords = coords.each_ref().map(Vec::as_slice);
-    Ok(Tree::new(coords, root, leaf_points::<D>(kernel, with_dof), flat))
+    Ok(Tree::new(coords, root, leaf_points, flat))
 }
 
-/// The number of points in a leaf at most, where a tree is fastest.
+/// The number of points in a leaf at most, where a product is fastest.
 fn leaf_points<const D: usize>(kernel: Kernel, with_dof: bool) -> usize {
     match (D, kernel.dof() == 1.0 && !with_dof) {
         (2, true) => 130,

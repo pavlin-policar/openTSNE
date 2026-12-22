@@ -7,20 +7,25 @@ use rayon::prelude::*;
 
 use crate::basis::Bases;
 use crate::expansion::{Expansion, FIELDS};
-use crate::geometry::{Aabb, SEPARATION};
+use crate::geometry::SEPARATION;
 use crate::kernel::{Kernel, Points};
-use crate::level;
+use crate::level::{self, Transfers};
 use crate::repulsion::{Error, MIN_COMPRESSED_POINTS, center, divide};
-use crate::simd::{Simd, dispatch, dot};
-use crate::tree::Tree;
+use crate::simd::{Simd, dispatch};
+use crate::tree::{Node, Tree};
 
 /// Kernel values that are computed at a time
 const CHUNK: usize = 256;
+/// Room for these. Clearing it for each block takes longer than most blocks do
+type Buffer = [f64; CHUNK];
 /// How far outside the root box points can be for the compressed far field, in its widths. The
 /// largest boxes with a basis are a quarter of the root wide, and their bases are made for
 /// points up to 15 of their widths away. This covers the range that openTSNE limits new points
 /// to.
 const MARGIN: f64 = 0.25;
+/// The number of points in a leaf at most, in 2-D and in 3-D. Fewer make for faster sums, but
+/// the fields take longer to expand. Optimizing new points takes hundreds of sums.
+const LEAF_POINTS: [usize; 2] = [80, 120];
 
 /// A layout that repels other points. It holds its own copy of the points and never changes.
 ///
@@ -52,7 +57,8 @@ struct Hierarchy<const D: usize> {
 /// The field of the layout in each box.
 #[derive(Debug)]
 struct Fields<const D: usize> {
-    expansion: Expansion<D>,
+    /// By level. The kernel changes less across smaller boxes, which most are
+    expansions: Vec<Expansion<D>>,
     /// By node, the coefficients of the sums over what lies a box width away
     coefficients: Vec<Vec<[f64; FIELDS]>>,
     /// By node, the nodes that hold everything else
@@ -98,23 +104,27 @@ impl<const D: usize> Reference<D> {
     pub fn new(points: &[[f64; D]], kernel: Kernel, tolerance: f64) -> Result<Self, Error> {
         assert!(!points.is_empty(), "a layout has points");
         assert!(tolerance > 0.0 && tolerance < 1.0, "a tolerance between 0 and 1");
-        let mut tree = None;
+        let (mut tree, mut bases) = (None, None);
         let mut coords: [Vec<f64>; D] = array::from_fn(|k| points.iter().map(|p| p[k]).collect());
         if points.len() >= MIN_COMPRESSED_POINTS {
             let (center, centered) = center(points)?;
-            let divided = divide(&centered, kernel, tolerance, false)?;
+            let divided = divide(&centered, kernel, tolerance, LEAF_POINTS[D - 2])?;
             coords = array::from_fn(|k| divided.order().iter().map(|&i| points[i as usize][k]).collect());
             // Boxes that K does not change across have one from any distance
             let flat_width = kernel.flat_width(tolerance);
             let is_flat = |level: &Vec<usize>| divided.nodes[level[0]].bounds.width[0] <= flat_width;
             let flat_level = divided.levels.iter().position(is_flat).unwrap_or(usize::MAX);
             level::begin();
-            let bases = Bases::new(&divided, divided.min_far_level.min(flat_level), kernel, tolerance, false);
-            let far = far_fields(&divided, &bases, &center, &coords);
+            let first = divided.min_far_level.min(flat_level);
+            let bases = bases.insert(Bases::new(&divided, first, kernel, tolerance, false));
+            let far = far_fields(&divided, bases, &center, &coords);
             tree = Some(Hierarchy { tree: divided, center, flat_width, far, fields: None });
         }
         let mut reference = Self { kernel, tolerance, coords, tree };
-        let fields = reference.tree.as_ref().and_then(|tree| reference.expand(tree));
+        let fields = reference.tree.as_ref().zip(bases.as_ref()).and_then(|(tree, bases)| match D {
+            2 => reference.expand::<4>(tree, bases),
+            _ => reference.expand::<5>(tree, bases),
+        });
         if let Some(tree) = &mut reference.tree {
             tree.fields = fields;
         }
@@ -126,10 +136,13 @@ impl<const D: usize> Reference<D> {
         self.tree.is_some()
     }
 
-    /// The order of the polynomials, or 0 where the kernel falls too fast across a box for
+    /// The largest order of the polynomials, or 0 where the kernel falls too fast across a box for
     /// any. Each point then walks the tree by itself.
     pub fn order(&self) -> usize {
-        self.tree.as_ref().and_then(|tree| tree.fields.as_ref()).map_or(0, |fields| fields.expansion.order)
+        self.tree
+            .as_ref()
+            .and_then(|tree| tree.fields.as_ref())
+            .map_or(0, |fields| fields.expansions[0].order)
     }
 
     /// Whether this is the reference of exactly these points and settings.
@@ -147,27 +160,27 @@ impl<const D: usize> Reference<D> {
     /// Σ_j q_ij and Σ_j q_ij (x_i - y_j) / (1 + r_ij² / a) for each of `points`, over the
     /// points y_j of the reference. Neither depends on the other points.
     pub fn sums(&self, points: &[[f64; D]]) -> Vec<(f64, [f64; D])> {
-        let sum = |x: &[f64; D]| {
+        let sum = |buffer: &mut Buffer, x: &[f64; D]| {
             let mut sum = Sum { z: 0.0, g: [0.0; D] };
             match &self.tree {
-                Some(tree) => self.query(tree, x, &mut sum),
-                None => self.near(0..self.coords[0].len(), x, &mut sum),
+                Some(tree) => self.query(tree, x, &mut sum, buffer),
+                None => self.near(0..self.coords[0].len(), x, &mut sum, buffer),
             }
             (sum.z, sum.g)
         };
-        points.par_iter().with_min_len(16).map(sum).collect()
+        points.par_iter().with_min_len(16).map_init(|| [0.0; CHUNK], sum).collect()
     }
 
-    fn query(&self, tree: &Hierarchy<D>, x: &[f64; D], sum: &mut Sum<D>) {
+    fn query(&self, tree: &Hierarchy<D>, x: &[f64; D], sum: &mut Sum<D>, buffer: &mut Buffer) {
         let nodes = &tree.tree.nodes;
         let mut node = tree.tree.root();
         let centered = tree.centered(x);
         if !nodes[node].bounds.contains(&centered, MARGIN) {
-            return self.near(0..self.coords[0].len(), x, sum);
+            return self.near(0..self.coords[0].len(), x, sum, buffer);
         }
         let Some(fields) = tree.fields.as_ref().filter(|_| nodes[node].bounds.contains(&centered, 0.0))
         else {
-            return self.visit(tree, node, x, &centered, sum);
+            return self.visit(tree, node, x, &centered, sum, buffer);
         };
         // The smallest box around x. Where there are no points of the reference there is none
         while let Some(&child) =
@@ -175,37 +188,50 @@ impl<const D: usize> Reference<D> {
         {
             node = child;
         }
-        fields.add(node, &nodes[node].bounds, &centered, sum);
+        fields.add(node, &nodes[node], &centered, sum);
         for &near in &fields.near[node] {
-            self.visit(tree, near, x, &centered, sum);
+            self.visit(tree, near, x, &centered, sum, buffer);
         }
     }
 
     /// Add the sums over the points of a node, from the largest nodes below it that are far
     /// enough from `x`.
-    fn visit(&self, tree: &Hierarchy<D>, i: usize, x: &[f64; D], centered: &[f64; D], sum: &mut Sum<D>) {
+    fn visit(
+        &self,
+        tree: &Hierarchy<D>,
+        i: usize,
+        x: &[f64; D],
+        centered: &[f64; D],
+        sum: &mut Sum<D>,
+        buffer: &mut Buffer,
+    ) {
         let node = &tree.tree.nodes[i];
         // Bases are for points from one width on
         if let Some(far) = tree.compressed(i)
             && (node.bounds.width[0] <= tree.flat_width || !node.bounds.contains(centered, 1.0))
         {
-            return self.far(far, x, sum);
+            return self.far(far, x, sum, buffer);
         }
         if node.children.is_empty() {
-            self.near(node.points.clone(), x, sum);
+            self.near(node.points.clone(), x, sum, buffer);
         }
         for &child in &node.children {
-            self.visit(tree, child, x, centered, sum);
+            self.visit(tree, child, x, centered, sum, buffer);
         }
     }
 
     /// The fields in all boxes, from the largest ones down: the field in a box is that in its
-    /// parent, and those of the nodes next to the parent that lie a width from the box.
-    fn expand(&self, tree: &Hierarchy<D>) -> Option<Fields<D>> {
+    /// parent, and those of the nodes next to the parent that lie a width from the box. `N` is
+    /// `D` + 2.
+    fn expand<const N: usize>(&self, tree: &Hierarchy<D>, bases: &Bases<f64, D>) -> Option<Fields<D>> {
         let (nodes, root) = (&tree.tree.nodes, tree.tree.root());
-        // Two levels down are the largest boxes that have anything a width away
-        let width = 0.25 * nodes[root].bounds.width[0];
-        let expansion = Expansion::for_box(width, self.kernel.dof(), self.tolerance)?;
+        let expansion = |level: usize| {
+            // Two levels down are the largest boxes that have anything a width away
+            let width = nodes[root].bounds.width[0] * 0.5f64.powi(level.max(2) as i32);
+            Expansion::for_box(width, self.kernel.dof(), self.tolerance)
+        };
+        let expansions =
+            (0..tree.tree.levels.len()).into_par_iter().map(expansion).collect::<Option<Vec<_>>>()?;
         let mut near = vec![Vec::new(); nodes.len()];
         let mut far = near.clone();
         near[root].push(root);
@@ -226,23 +252,55 @@ impl<const D: usize> Reference<D> {
             (near[i], far[i]) = (near_node, far_node);
         }
 
-        let mut fields = Fields { expansion, coefficients: vec![Vec::new(); nodes.len()], near };
-        fields.coefficients[root] = vec![[0.0; FIELDS]; fields.expansion.size()];
+        let mut fields = Fields { expansions, coefficients: vec![Vec::new(); nodes.len()], near };
+        fields.coefficients[root] = vec![[0.0; FIELDS]; fields.expansions[0].size()];
         for level in &tree.tree.levels[1..] {
+            let first = &nodes[level[0]];
+            let expansion = &fields.expansions[first.level];
+            let places: [Vec<f64>; D] = array::from_fn(|k| {
+                let place = |j| 0.5 * first.bounds.width[k] * expansion.node(j)[k];
+                (0..expansion.size()).map(place).collect()
+            });
+            let transfers = bases.level(&tree.tree, level[0]).map(|level| Transfers::new(level, places));
             let expand = |&i: &usize| {
                 let (node, parent) = (&nodes[i], nodes[i].parent.unwrap());
+                // Most of the sources are boxes of the same level
+                let transfer = |source: usize| {
+                    let far = tree.compressed(source).filter(|_| nodes[source].level == node.level)?;
+                    Some((source, far, transfers.as_ref()?))
+                };
+                let mut transferred = vec![Sum { z: 0.0, g: [0.0; D] }; expansion.size()];
+                let (mut moments, mut sums) = (Vec::new(), Vec::new());
+                for (source, far, transfers) in far[i].iter().filter_map(|&source| transfer(source)) {
+                    let (to, from) = (node.bounds.center(), nodes[source].bounds.center());
+                    let offset: [f64; D] = array::from_fn(|k| to[k] - from[k]);
+                    moments.clear();
+                    moments.extend_from_slice(&far.mass);
+                    moments.extend_from_slice(&far.second);
+                    far.first.iter().for_each(|first| moments.extend_from_slice(first));
+                    let size = expansion.size();
+                    sums.clear();
+                    sums.resize(N * size, 0.0);
+                    transfers.block(offset).add_product::<N>(&moments, [0.0; N], &mut sums);
+                    for (j, sum) in transferred.iter_mut().enumerate() {
+                        let delta = array::from_fn(|k| offset[k] + transfers.places[k][j]);
+                        let first = array::from_fn(|k| sums[(k + 2) * size + j]);
+                        sum.add_moments(delta, sums[j], first, sums[size + j], self.kernel.dof());
+                    }
+                }
+                let mut buffer = [0.0; CHUNK];
                 let value = |j: usize| {
-                    let place = fields.expansion.node(j);
+                    let place = expansion.node(j);
                     let centered: [f64; D] = array::from_fn(|k| {
                         node.bounds.corner[k] + 0.5 * node.bounds.width[k] * (1.0 + place[k])
                     });
                     let x = array::from_fn(|k| tree.center[k] + centered[k]);
-                    let mut sum = Sum { z: 0.0, g: [0.0; D] };
-                    fields.add(parent, &nodes[parent].bounds, &centered, &mut sum);
-                    for &source in &far[i] {
+                    let mut sum = transferred[j].clone();
+                    fields.add(parent, &nodes[parent], &centered, &mut sum);
+                    for &source in far[i].iter().filter(|&&source| transfer(source).is_none()) {
                         match tree.compressed(source) {
-                            Some(far) => self.far(far, &x, &mut sum),
-                            None => self.near(nodes[source].points.clone(), &x, &mut sum),
+                            Some(far) => self.far(far, &x, &mut sum, &mut buffer),
+                            None => self.near(nodes[source].points.clone(), &x, &mut sum, &mut buffer),
                         }
                     }
                     let mut values = [0.0; FIELDS];
@@ -250,8 +308,8 @@ impl<const D: usize> Reference<D> {
                     values[1..=D].copy_from_slice(&sum.g);
                     values
                 };
-                let mut values = (0..fields.expansion.size()).map(value).collect();
-                fields.expansion.fit(&mut values);
+                let mut values = (0..expansion.size()).map(value).collect();
+                expansion.fit(&mut values);
                 values
             };
             let expanded: Vec<_> = level.par_iter().map(expand).collect();
@@ -262,8 +320,8 @@ impl<const D: usize> Reference<D> {
         Some(fields)
     }
 
-    fn near(&self, points: Range<usize>, x: &[f64; D], sum: &mut Sum<D>) {
-        self.for_each_chunk(self.coords.each_ref().map(|p| &p[points.clone()]), x, |chunk, k| {
+    fn near(&self, points: Range<usize>, x: &[f64; D], sum: &mut Sum<D>, buffer: &mut Buffer) {
+        self.for_each_chunk(self.coords.each_ref().map(|p| &p[points.clone()]), x, buffer, |chunk, k| {
             let points = self.coords.each_ref().map(|p| &p[points.clone()][chunk.clone()]);
             let sums = near_sums(k, points, x);
             sum.z += sums.0 + sums.1 / self.kernel.dof();
@@ -271,28 +329,27 @@ impl<const D: usize> Reference<D> {
         });
     }
 
-    fn far(&self, far: &Far<D>, x: &[f64; D], sum: &mut Sum<D>) {
+    fn far(&self, far: &Far<D>, x: &[f64; D], sum: &mut Sum<D>, buffer: &mut Buffer) {
         let delta: [f64; D] = array::from_fn(|k| x[k] - far.center[k]);
-        self.for_each_chunk(far.coords.each_ref().map(Vec::as_slice), x, |chunk, k| {
-            let mass = product(k, &far.mass[chunk.clone()]);
-            let mut r2 =
-                delta.iter().map(|v| v * v).sum::<f64>() * mass + product(k, &far.second[chunk.clone()]);
-            for d in 0..D {
-                let first = product(k, &far.first[d][chunk.clone()]);
-                sum.g[d] += delta[d] * mass - first;
-                r2 -= 2.0 * delta[d] * first;
-            }
-            sum.z += mass + r2 / self.kernel.dof();
+        self.for_each_chunk(far.coords.each_ref().map(Vec::as_slice), x, buffer, |chunk, k| {
+            let first = far.first.each_ref().map(|v| &v[chunk.clone()]);
+            let (mass, first, second) = far_sums(k, &far.mass[chunk.clone()], first, &far.second[chunk]);
+            sum.add_moments(delta, mass, first, second, self.kernel.dof());
         });
     }
 
     /// Call `f` with ranges of the points and K between these and `x`.
-    fn for_each_chunk(&self, points: Points<D>, x: &[f64; D], mut f: impl FnMut(Range<usize>, &[f64])) {
-        let mut values = [0.0; CHUNK];
+    fn for_each_chunk(
+        &self,
+        points: Points<D>,
+        x: &[f64; D],
+        buffer: &mut Buffer,
+        mut f: impl FnMut(Range<usize>, &[f64]),
+    ) {
         let n = points[0].len();
         for start in (0..n).step_by(CHUNK) {
             let chunk = start..(start + CHUNK).min(n);
-            let values = &mut values[..chunk.len()];
+            let values = &mut buffer[..chunk.len()];
             let x = x.each_ref().map(|x| array::from_ref(x).as_slice());
             self.kernel.block(x, points.map(|p| &p[chunk.clone()]), values);
             f(chunk, values);
@@ -313,21 +370,70 @@ impl<const D: usize> Hierarchy<D> {
 
 impl<const D: usize> Fields<D> {
     /// Add the field of a node at a point in its box.
-    fn add(&self, node: usize, bounds: &Aabb<D>, centered: &[f64; D], sum: &mut Sum<D>) {
+    fn add(&self, i: usize, node: &Node<D>, centered: &[f64; D], sum: &mut Sum<D>) {
+        let bounds = &node.bounds;
         let place = array::from_fn(|k| 2.0 * (centered[k] - bounds.corner[k]) / bounds.width[k] - 1.0);
-        let values = self.expansion.evaluate(&self.coefficients[node], place);
+        let values = self.expansions[node.level].evaluate(&self.coefficients[i], place);
         sum.z += values[0];
         sum.g.iter_mut().zip(&values[1..]).for_each(|(g, v)| *g += v);
     }
 }
 
+#[derive(Clone, Debug)]
 struct Sum<const D: usize> {
     z: f64,
     g: [f64; D],
 }
 
+impl<const D: usize> Sum<D> {
+    /// Add the sums over points y next to a center: `mass` is Σ K, `first` Σ K y and `second`
+    /// Σ K |y|², with y relative to that, as is `delta` for the point that they repel.
+    fn add_moments(&mut self, delta: [f64; D], mass: f64, first: [f64; D], second: f64, dof: f64) {
+        let mut r2 = delta.iter().map(|v| v * v).sum::<f64>() * mass + second;
+        for d in 0..D {
+            self.g[d] += delta[d] * mass - first[d];
+            r2 -= 2.0 * delta[d] * first[d];
+        }
+        self.z += mass + r2 / dof;
+    }
+}
+
 dispatch! {
-    fn product<f64:>(a: &[f64], b: &[f64]) -> f64 = dot
+    /// Σ k m for the mass, the first moments and the second
+    fn far_sums<f64: const D: usize>(
+        k: &[f64], mass: &[f64], first: Points<D>, second: &[f64],
+    ) -> (f64, [f64; D], f64) = far_sums_body
+}
+#[inline(always)]
+fn far_sums_body<S: Simd<Real = f64>, const D: usize>(
+    k: &[f64],
+    mass: &[f64],
+    first: Points<D>,
+    second: &[f64],
+) -> (f64, [f64; D], f64) {
+    let n = k.len();
+    assert!(mass.len() == n && second.len() == n && first.iter().all(|m| m.len() == n));
+    let mut wide = (S::splat(0.0), [S::splat(0.0); D], S::splat(0.0));
+    let mut j = 0;
+    // SAFETY: all of these hold `n` values
+    while j + S::LANES <= n {
+        let weight = unsafe { S::load(k.as_ptr().add(j)) };
+        wide.0 = weight.mul_add(unsafe { S::load(mass.as_ptr().add(j)) }, wide.0);
+        for d in 0..D {
+            wide.1[d] = weight.mul_add(unsafe { S::load(first[d].as_ptr().add(j)) }, wide.1[d]);
+        }
+        wide.2 = weight.mul_add(unsafe { S::load(second.as_ptr().add(j)) }, wide.2);
+        j += S::LANES;
+    }
+    let mut sums = (wide.0.sum(), wide.1.map(S::sum), wide.2.sum());
+    for j in j..n {
+        sums.0 += k[j] * mass[j];
+        for d in 0..D {
+            sums.1[d] += k[j] * first[d][j];
+        }
+        sums.2 += k[j] * second[j];
+    }
+    sums
 }
 dispatch! {
     /// Σ k, Σ k r² and Σ k (x - y) over the points y, with r their distance to x
@@ -378,9 +484,9 @@ fn far_fields<const D: usize>(
     origin: &[f64; D],
     coords: &[Vec<f64>; D],
 ) -> Vec<Option<Far<D>>> {
-    let mut fields: Vec<Option<Far<D>>> = Vec::with_capacity(tree.nodes.len());
-    // Children come before their parents
-    for (i, node) in tree.nodes.iter().enumerate() {
+    let mut fields: Vec<Option<Far<D>>> = tree.nodes.iter().map(|_| None).collect();
+    let field = |fields: &[Option<Far<D>>], i: usize| {
+        let node = &tree.nodes[i];
         let places = bases.places(tree, i);
         let rank = places[0].len();
         let boxed = node.bounds.center();
@@ -415,13 +521,20 @@ fn far_fields<const D: usize>(
             let mut rows = (0..far.mass.len()).map(|i| far.moments(i).shifted(shift));
             gather(&mut rows, &bases.child(tree, i, number).entries());
         }
-        fields.push(complete.then(|| Far {
+        complete.then(|| Far {
             center,
             coords: array::from_fn(|k| places[k].iter().map(|x| x + center[k]).collect()),
             mass: moments.iter().map(|m| m.mass).collect(),
             first: array::from_fn(|k| moments.iter().map(|m| m.first[k]).collect()),
             second: moments.iter().map(|m| m.second).collect(),
-        }));
+        })
+    };
+    // Children come before their parents
+    for level in tree.levels.iter().rev() {
+        let of_level: Vec<_> = level.par_iter().map(|&i| field(&fields, i)).collect();
+        for (&i, far) in level.iter().zip(of_level) {
+            fields[i] = far;
+        }
     }
     fields
 }
