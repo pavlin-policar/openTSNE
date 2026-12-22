@@ -58,6 +58,7 @@ cdef extern from "math.h":
     double exp(double x) nogil
     double fabs(double x) nogil
     double fmax(double x, double y) nogil
+    double fmin(double x, double y) nogil
     double isinf(long double) nogil
     double INFINITY
     double NAN
@@ -1331,7 +1332,7 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     for i in range(n_samples):
         if embedding[i] < y_min:
             y_min = embedding[i]
-        elif embedding[i] > y_max:
+        if embedding[i] > y_max:
             y_max = embedding[i]
 
     cdef int n_boxes = <int>fmax(min_num_intervals, (y_max - y_min) / ints_in_interval)
@@ -1496,19 +1497,13 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_1d(
     for i in range(n_reference_samples):
         if reference_embedding[i] < y_min:
             y_min = reference_embedding[i]
-        elif reference_embedding[i] > y_max:
+        if reference_embedding[i] > y_max:
             y_max = reference_embedding[i]
 
-    # We assume here that the embedding is centered and we want to generate an
-    # equal grid in both negative and positive lines
-    if fabs(y_min) > fabs(y_max):
-        coord_max = -y_min
-    elif fabs(y_max) > fabs(y_min):
-        coord_min = -y_max
-
-    # Apply padding to the min/max coordinates
-    y_min *= 1 + padding
-    y_max *= 1 + padding
+    # Pad the grid on both sides, by a fraction of the embedding's half-width
+    cdef double pad = padding * (y_max - y_min) / 2
+    y_min -= pad
+    y_max += pad
 
     cdef int n_boxes = <int>fmax(min_num_intervals, (y_max - y_min) / ints_in_interval)
     cdef double box_width = (y_max - y_min) / n_boxes
@@ -1630,6 +1625,10 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
         # belong to the last box
         if box_idx >= n_boxes:
             box_idx = n_boxes - 1
+        # The optimizer keeps new points on the grid, but other callers may pass
+        # points below it, which would index before the start of the box arrays
+        elif box_idx < 0:
+            box_idx = 0
 
         point_box_idx[i] = box_idx
 
@@ -1823,14 +1822,8 @@ cpdef tuple estimate_negative_gradient_fft_2d(
 
     # Determine the min/max values of the embedding
     for i in range(n_samples):
-        if embedding[i, 0] < coord_min:
-            coord_min = embedding[i, 0]
-        elif embedding[i, 0] > coord_max:
-            coord_max = embedding[i, 0]
-        if embedding[i, 1] < coord_min:
-            coord_min = embedding[i, 1]
-        elif embedding[i, 1] > coord_max:
-            coord_max = embedding[i, 1]
+        coord_min = fmin(coord_min, fmin(embedding[i, 0], embedding[i, 1]))
+        coord_max = fmax(coord_max, fmax(embedding[i, 0], embedding[i, 1]))
 
     cdef int n_boxes_1d = <int>fmax(min_num_intervals, (coord_max - coord_min) / ints_in_interval)
     # At least 20 boxes, rounded up to a count the FFT handles well
@@ -2023,36 +2016,28 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(
         Py_ssize_t i, j, d, box_idx
         Py_ssize_t n_reference_samples = reference_embedding.shape[0]
 
-        double coord_max = -INFINITY, coord_min = INFINITY
+        double x_max = -INFINITY, x_min = INFINITY
+        double y_max = -INFINITY, y_min = INFINITY
     if num_threads < 1:
         num_threads = 1
 
-    # Determine the min/max values of the embedding
-    # First, check the existing embedding
+    # Determine the min/max values of the embedding along each axis
     for i in range(n_reference_samples):
-        if reference_embedding[i, 0] < coord_min:
-            coord_min = reference_embedding[i, 0]
-        elif reference_embedding[i, 0] > coord_max:
-            coord_max = reference_embedding[i, 0]
-        if reference_embedding[i, 1] < coord_min:
-            coord_min = reference_embedding[i, 1]
-        elif reference_embedding[i, 1] > coord_max:
-            coord_max = reference_embedding[i, 1]
+        x_min = fmin(x_min, reference_embedding[i, 0])
+        x_max = fmax(x_max, reference_embedding[i, 0])
+        y_min = fmin(y_min, reference_embedding[i, 1])
+        y_max = fmax(y_max, reference_embedding[i, 1])
 
-    # We assume here that the embedding is centered and we want to generate an
-    # equal grid in all quadrants
-    if fabs(coord_min) > fabs(coord_max):
-        coord_max = -coord_min
-    elif fabs(coord_max) > fabs(coord_min):
-        coord_min = -coord_max
+    # The grid is a square around the center of the embedding, wide enough for
+    # its longer side and the padding
+    cdef:
+        double half_width = fmax(x_max - x_min, y_max - y_min) / 2 * (1 + padding)
+        double grid_x_min = (x_min + x_max) / 2 - half_width
+        double grid_y_min = (y_min + y_max) / 2 - half_width
 
-    # Apply padding to the min/max coordinates
-    coord_min *= 1 + padding
-    coord_max *= 1 + padding
-
-    cdef int n_boxes_1d = <int>fmax(min_num_intervals, (coord_max - coord_min) / ints_in_interval)
+    cdef int n_boxes_1d = <int>fmax(min_num_intervals, 2 * half_width / ints_in_interval)
     cdef int n_total_boxes = n_boxes_1d ** 2
-    cdef double box_width = (coord_max - coord_min) / n_boxes_1d
+    cdef double box_width = 2 * half_width / n_boxes_1d
 
     # Compute the box bounds
     cdef:
@@ -2063,18 +2048,18 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(
 
     for i in range(n_boxes_1d):
         for j in range(n_boxes_1d):
-            box_x_lower_bounds[i * n_boxes_1d + j] = j * box_width + coord_min
-            box_x_upper_bounds[i * n_boxes_1d + j] = (j + 1) * box_width + coord_min
+            box_x_lower_bounds[i * n_boxes_1d + j] = j * box_width + grid_x_min
+            box_x_upper_bounds[i * n_boxes_1d + j] = (j + 1) * box_width + grid_x_min
 
-            box_y_lower_bounds[i * n_boxes_1d + j] = i * box_width + coord_min
-            box_y_upper_bounds[i * n_boxes_1d + j] = (i + 1) * box_width + coord_min
+            box_y_lower_bounds[i * n_boxes_1d + j] = i * box_width + grid_y_min
+            box_y_upper_bounds[i * n_boxes_1d + j] = (i + 1) * box_width + grid_y_min
 
     # Determine which box each reference point belongs to
     cdef int *reference_point_box_idx = <int *>PyMem_Malloc(n_reference_samples * sizeof(int))
     cdef int box_x_idx, box_y_idx
     for i in range(n_reference_samples):
-        box_x_idx = <int>((reference_embedding[i, 0] - coord_min) / box_width)
-        box_y_idx = <int>((reference_embedding[i, 1] - coord_min) / box_width)
+        box_x_idx = <int>((reference_embedding[i, 0] - grid_x_min) / box_width)
+        box_y_idx = <int>((reference_embedding[i, 1] - grid_y_min) / box_width)
         # The right most point maps directly into `n_boxes`, while it should
         # belong to the last box
         if box_x_idx >= n_boxes_1d:
@@ -2092,15 +2077,16 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(
     for i in range(1, n_interpolation_points):
         y_tilde[i] = y_tilde[i - 1] + h
 
-    # Evaluate the the squared cauchy kernel at the interpolation nodes
+    # Evaluate the the squared cauchy kernel at the interpolation nodes. Only the
+    # differences between nodes matter, so one origin serves both axes
     cdef double[:, ::1] sq_kernel_tilde = compute_kernel_tilde_2d(
-         KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
+         KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, grid_x_min, h * box_width, dof, num_threads,
     )
     # The non-square cauchy kernel is only used if dof != 1, so don't do unnecessary work
     cdef double[:, ::1] kernel_tilde
     if dof != 1:
         kernel_tilde = compute_kernel_tilde_2d(
-            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
+            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, grid_x_min, h * box_width, dof, num_threads,
         )
 
     # STEP 1: Compute the w coefficients
@@ -2124,7 +2110,6 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(
     cdef:
         double[::1] reference_x_in_box = np.empty(n_reference_samples, dtype=float)
         double[::1] reference_y_in_box = np.empty(n_reference_samples, dtype=float)
-        double y_min, x_min
 
     for i in range(n_reference_samples):
         box_idx = reference_point_box_idx[i]
@@ -2183,7 +2168,8 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
         Py_ssize_t n_samples = embedding.shape[0]
         Py_ssize_t n_terms = y_tilde_values.shape[1]
         Py_ssize_t n_boxes_1d = int(sqrt(box_x_lower_bounds.shape[0]))
-        double coord_min = box_x_lower_bounds[0]
+        double grid_x_min = box_x_lower_bounds[0]
+        double grid_y_min = box_y_lower_bounds[0]
         double box_width = box_x_lower_bounds[1] - box_x_lower_bounds[0]
     if num_threads < 1:
         num_threads = 1
@@ -2197,14 +2183,20 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
     cdef int box_x_idx, box_y_idx
     cdef int *point_box_idx = <int *>PyMem_Malloc(n_samples * sizeof(int))
     for i in range(n_samples):
-        box_x_idx = <int>((embedding[i, 0] - coord_min) / box_width)
-        box_y_idx = <int>((embedding[i, 1] - coord_min) / box_width)
+        box_x_idx = <int>((embedding[i, 0] - grid_x_min) / box_width)
+        box_y_idx = <int>((embedding[i, 1] - grid_y_min) / box_width)
         # The right most point maps directly into `n_boxes`, while it should
         # belong to the last box
         if box_x_idx >= n_boxes_1d:
             box_x_idx = n_boxes_1d - 1
         if box_y_idx >= n_boxes_1d:
             box_y_idx = n_boxes_1d - 1
+        # The optimizer keeps new points on the grid, but other callers may pass
+        # points below it, which would index before the start of the box arrays
+        if box_x_idx < 0:
+            box_x_idx = 0
+        if box_y_idx < 0:
+            box_y_idx = 0
 
         point_box_idx[i] = box_y_idx * n_boxes_1d + box_x_idx
 
