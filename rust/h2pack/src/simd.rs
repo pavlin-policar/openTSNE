@@ -11,6 +11,8 @@ use crate::real::Real;
 /// A vector of numbers, and with it an instruction set.
 pub(crate) trait Simd: Copy {
     type Real: Real;
+    /// The longest vector with these instructions of at most four numbers
+    type Short: Simd<Real = Self::Real>;
     const LANES: usize;
     /// Whether the target has an instruction for `a * b + c`
     const FUSED: bool;
@@ -32,6 +34,11 @@ pub(crate) trait Simd: Copy {
     fn minus(self, other: Self) -> Self;
     fn times(self, other: Self) -> Self;
     fn over(self, other: Self) -> Self;
+    /// `1 / self`, to rounding or almost
+    #[inline(always)]
+    fn reciprocal(self) -> Self {
+        Self::splat(Self::Real::ONE).over(self)
+    }
     fn sum(self) -> Self::Real;
 }
 
@@ -79,6 +86,7 @@ mod portable {
 
     impl<T: super::Real, const N: usize> super::Simd for Portable<T, N> {
         type Real = T;
+        type Short = Self;
         const LANES: usize = N;
         const FUSED: bool = false;
 
@@ -142,6 +150,7 @@ pub(crate) mod neon {
         ($real:ty, $vector:ty, $lanes:expr, $fma:ident $fms:ident $sum:ident, $($rest:ident)*) => {
             impl super::Simd for Neon<$vector> {
                 type Real = $real;
+                type Short = Self;
                 const LANES: usize = $lanes;
                 const FUSED: bool = true;
 
@@ -178,9 +187,10 @@ pub(crate) mod avx2 {
     // SAFETY of the intrinsics: `dispatch` has checked that the processor has them. Loads and
     // stores are the caller's
     macro_rules! avx2 {
-        ($real:ty, $vector:ty, $lanes:expr, $fma:ident $fms:ident $sum:expr, $($rest:ident)*) => {
+        ($real:ty, $vector:ty, $short:ty, $lanes:expr, $fma:ident $fms:ident $sum:expr, $($rest:ident)*) => {
             impl super::Simd for Avx2<$vector> {
                 type Real = $real;
+                type Short = Avx2<$short>;
                 const LANES: usize = $lanes;
                 const FUSED: bool = true;
 
@@ -201,15 +211,19 @@ pub(crate) mod avx2 {
             }
         };
     }
-    avx2!(f64, __m256d, 4, _mm256_fmadd_pd _mm256_fnmadd_pd |v| {
+    avx2!(f64, __m256d, __m256d, 4, _mm256_fmadd_pd _mm256_fnmadd_pd |v| {
         let half = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd::<1>(v));
         _mm_cvtsd_f64(_mm_add_sd(half, _mm_unpackhi_pd(half, half)))
     }, _mm256_set1_pd _mm256_loadu_pd _mm256_storeu_pd _mm256_add_pd _mm256_sub_pd _mm256_mul_pd _mm256_div_pd);
-    avx2!(f32, __m256, 8, _mm256_fmadd_ps _mm256_fnmadd_ps |v| {
+    avx2!(f32, __m256, __m128, 8, _mm256_fmadd_ps _mm256_fnmadd_ps |v| {
         let half = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
         let quarter = _mm_add_ps(half, _mm_movehl_ps(half, half));
         _mm_cvtss_f32(_mm_add_ss(quarter, _mm_shuffle_ps::<1>(quarter, quarter)))
     }, _mm256_set1_ps _mm256_loadu_ps _mm256_storeu_ps _mm256_add_ps _mm256_sub_ps _mm256_mul_ps _mm256_div_ps);
+    avx2!(f32, __m128, __m128, 4, _mm_fmadd_ps _mm_fnmadd_ps |v| {
+        let half = _mm_add_ps(v, _mm_movehl_ps(v, v));
+        _mm_cvtss_f32(_mm_add_ss(half, _mm_shuffle_ps::<1>(half, half)))
+    }, _mm_set1_ps _mm_loadu_ps _mm_storeu_ps _mm_add_ps _mm_sub_ps _mm_mul_ps _mm_div_ps);
 }
 
 /// `a * b + c`, fused where there is an instruction for it. Elsewhere `mul_add` of the
@@ -300,6 +314,53 @@ pub(crate) fn dot<S: Simd>(a: &[S::Real], b: &[S::Real]) -> S::Real {
             i += 1;
         }
         total
+    }
+}
+
+dispatch! {
+    /// The same for any caller
+    pub(crate) fn dot_product<f64:>(a: &[f64], b: &[f64]) -> f64 = dot
+}
+
+/// Four numbers, in one vector or two.
+#[derive(Clone, Copy)]
+pub(crate) struct Four<S: Simd>([S::Short; 2]);
+
+impl<S: Simd> Four<S> {
+    /// The second of two vectors, or for one the same again, which costs nothing.
+    #[inline(always)]
+    fn new(vector: impl Fn(usize) -> S::Short) -> Self {
+        let first = vector(0);
+        Self([first, if S::Short::LANES < 4 { vector(1) } else { first }])
+    }
+    #[inline(always)]
+    pub(crate) fn splat(value: S::Real) -> Self {
+        Self([S::Short::splat(value); 2])
+    }
+    #[inline(always)]
+    pub(crate) fn load(from: &[S::Real; 4]) -> Self {
+        const { assert!(S::Short::LANES == 4 || S::Short::LANES == 2) };
+        // SAFETY: the vectors hold four numbers in all, or both the same four
+        Self::new(|i| unsafe { S::Short::load(from.as_ptr().add(i * S::Short::LANES)) })
+    }
+    #[inline(always)]
+    pub(crate) fn store(self, to: &mut [S::Real; 4]) {
+        // SAFETY: as for `load`
+        unsafe {
+            self.0[0].store(to.as_mut_ptr());
+            if S::Short::LANES < 4 {
+                self.0[1].store(to.as_mut_ptr().add(2));
+            }
+        }
+    }
+    /// `self * b + c`
+    #[inline(always)]
+    pub(crate) fn mul_add(self, b: Self, c: Self) -> Self {
+        Self::new(|i| self.0[i].mul_add(b.0[i], c.0[i]))
+    }
+    #[inline(always)]
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self::new(|i| self.0[i].plus(other.0[i]))
     }
 }
 

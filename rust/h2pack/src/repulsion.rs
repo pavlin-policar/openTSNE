@@ -109,7 +109,7 @@ fn add_repulsion<const D: usize>(
     assert!(tolerance > 0.0 && tolerance < 1.0, "a tolerance between 0 and 1");
     assert_eq!(points.len(), out.len());
     let compressed = points.len() >= MIN_COMPRESSED_POINTS;
-    let (order, (rows, sums, dof_sum)) = if compressed {
+    let (tree, (forces, sums)) = if compressed {
         let (_, coords) = center(points)?;
         let tree = divide(&coords, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
         level::begin();
@@ -118,14 +118,12 @@ fn add_repulsion<const D: usize>(
         let mut summed = None;
         if tolerance >= SINGLE && kernel.at(diameter * diameter) > 1e-30 {
             let single = product_rows::<f32, D>(&tree, kernel, tolerance, with_dof);
-            summed = Some(single).filter(|(_, sums, _)| sums.is_accurate::<f32>(kernel, tolerance));
+            summed = Some(single).filter(|(_, sums)| sums.is_accurate::<f32>(kernel, tolerance));
         }
         let summed = summed.unwrap_or_else(|| product_rows::<f64, D>(&tree, kernel, tolerance, with_dof));
         (Some(tree), summed)
     } else {
-        let (rows, dof_sum) = direct_rows(points, kernel, with_dof);
-        let sums = Sums::of(&rows);
-        (None, (rows, sums, dof_sum))
+        (None, direct(points, kernel, with_dof))
     };
 
     let z = sums.z(kernel);
@@ -136,10 +134,10 @@ fn add_repulsion<const D: usize>(
         return Err(Error::Rounding(tolerance));
     }
     let scale = factor / z;
-    match order {
+    match tree {
         None => {
-            for (out, row) in out.iter_mut().zip(&rows) {
-                *out = array::from_fn(|k| out[k] + scale * row.g[k]);
+            for (out, force) in out.iter_mut().zip(&forces) {
+                *out = array::from_fn(|k| out[k] + scale * force[k]);
             }
         }
         Some(tree) => {
@@ -150,19 +148,19 @@ fn add_repulsion<const D: usize>(
             // checked, and nothing else has access to `out` for as long
             const { assert!(align_of::<AtomicU64>() == align_of::<f64>()) };
             let out = unsafe { &*(out as *mut [f64] as *const [AtomicU64]) };
-            rows.par_iter().zip(tree.order()).with_min_len(CHUNK).for_each(|(row, &i)| {
-                for (out, g) in out[i as usize * D..][..D].iter().zip(row.g) {
+            forces.par_iter().zip(tree.order()).with_min_len(CHUNK).for_each(|(force, &i)| {
+                for (out, g) in out[i as usize * D..][..D].iter().zip(force) {
                     let value = f64::from_bits(out.load(Ordering::Relaxed)) + scale * g;
                     out.store(value.to_bits(), Ordering::Relaxed);
                 }
             });
         }
     }
-    Ok(Repulsion { force: Vec::new(), z, dof_term: dof_sum / z, compressed })
+    Ok(Repulsion { force: Vec::new(), z, dof_term: sums.m / z, compressed })
 }
 
-/// The rows of all points, their sums, and Σ_ij M_ij.
-type Summed<const D: usize> = (Vec<Row<D>>, Sums, f64);
+/// Σ_j K_ij (y_i - y_j) for each point, and the sums over all pairs.
+type Summed<const D: usize> = (Vec<[f64; D]>, Sums);
 
 fn product_rows<T: Real, const D: usize>(
     tree: &Tree<D>,
@@ -170,15 +168,13 @@ fn product_rows<T: Real, const D: usize>(
     tolerance: f64,
     with_dof: bool,
 ) -> Summed<D> {
-    let bases = Bases::<T, D>::new(tree, tree.min_far_level, kernel, tolerance, with_dof);
+    let bases = Bases::<T, D>::new(tree, tree.min_far_level, kernel, tolerance, with_dof, true);
     let width = kernel.flat_width(tolerance); // A const expression cannot add 1 to D
-    let (rows, dof_sum) = match D {
-        2 => rows::<T, D, 3>(tree, &bases, kernel, width, with_dof),
-        3 => rows::<T, D, 4>(tree, &bases, kernel, width, with_dof),
+    match D {
+        2 => forces::<T, D, 3>(tree, &bases, kernel, width, with_dof),
+        3 => forces::<T, D, 4>(tree, &bases, kernel, width, with_dof),
         _ => unreachable!("trees have 2 or 3 dimensions"),
-    };
-    let sums = Sums::of(&rows);
-    (rows, sums, dof_sum)
+    }
 }
 
 /// The mean of the points, and what is left of their coordinates without it.
@@ -231,89 +227,71 @@ pub(crate) fn divide<const D: usize>(
 fn leaf_points<const D: usize>(kernel: Kernel, with_dof: bool) -> usize {
     match (D, kernel.dof() == 1.0 && !with_dof) {
         (2, true) => 130,
-        (2, false) => 80,
-        (_, true) => 400,
-        (_, false) => 300,
+        (2, false) => 70,
+        (_, true) => 300,
+        (_, false) => 130,
     }
 }
 
-/// The sums over the rows, in tree order, and Σ_ij M_ij.
-fn rows<T: Real, const D: usize, const N: usize>(
+fn forces<T: Real, const D: usize, const N: usize>(
     tree: &Tree<D>,
     bases: &Bases<T, D>,
     kernel: Kernel,
     flat_width: f64,
     with_dof: bool,
-) -> (Vec<Row<D>>, f64) {
-    let (mut y, dof_sum) = product::<T, D, N>(tree, bases, kernel, &Local::new(tree), flat_width, with_dof);
-    let mut rows = vec![Row::default(); tree.coords[0].len()];
-    let sums = by_leaf(tree, N, padded, &mut y);
-    let rows_of = by_leaf(tree, 1, |n| n, &mut rows);
-    rows_of.into_par_iter().zip(sums).with_min_len(16).for_each(|((leaf, rows), (_, y))| {
-        let (start, m) = (tree.nodes[leaf].points.start, padded(rows.len()));
-        for (i, row) in rows.iter_mut().enumerate() {
-            *row = Row::new(
-                array::from_fn(|k| tree.coords[k][start + i]),
-                y[i].wide(),
-                array::from_fn(|k| y[(k + 1) * m + i].wide()),
-            );
+) -> Summed<D> {
+    let (mut y, totals) = product::<T, D, N>(tree, bases, kernel, &Local::new(tree), flat_width, with_dof);
+    let mut forces = vec![[0.0; D]; tree.coords[0].len()];
+    let sums: Vec<&mut [T]> = by_leaf(tree, D, padded, &mut y).into_iter().map(|(_, y)| y).collect();
+    let forces_of = by_leaf(tree, 1, |n| n, &mut forces);
+    let finish = |((leaf, forces), y): ((usize, &mut [[f64; D]]), &mut [T])| {
+        let mut sums = Sums::default();
+        for (k, y) in y.chunks_exact(padded(forces.len())).enumerate() {
+            let coords = &tree.coords[k][tree.nodes[leaf].points.clone()];
+            for ((force, y), x) in forces.iter_mut().zip(y).zip(coords) {
+                force[k] = y.wide();
+                sums.add_product(x * force[k]);
+            }
         }
-    });
-    (rows, dof_sum)
+        sums
+    };
+    let sums: Vec<Sums> = forces_of.into_par_iter().zip(sums).with_min_len(16).map(finish).collect();
+    let start = Sums { k: totals.k, m: totals.m, ..Sums::default() };
+    (forces, sums.into_iter().fold(start, Sums::plus))
 }
 
-/// The sums over the row of a point, without the point itself.
-#[derive(Clone, Copy, Debug)]
-struct Row<const D: usize> {
-    /// Σ_j K_ij
-    s: f64,
-    /// Σ_j K_ij (y_i - y_j)
-    g: [f64; D],
-    /// A term whose sum over all rows is Σ_ij K_ij r_ij²
+/// Sums over all pairs of different points.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sums {
+    /// Σ_ij K_ij
+    k: f64,
+    /// Σ_ij M_ij
+    m: f64,
+    /// Σ_ij K_ij r_ij² = 2 Σ_i y_i · g_i
     kr2: f64,
     /// The size of what `kr2` is a sum of
     z_terms: f64,
 }
 
-impl<const D: usize> Row<D> {
-    fn new(point: [f64; D], s: f64, g: [f64; D]) -> Self {
-        let products = point.iter().zip(&g).map(|(y, g)| 2.0 * y * g);
-        let (kr2, z_terms) = products.fold((0.0, 0.0), |(sum, size), v| (sum + v, size + v.abs()));
-        Self { s, g, kr2, z_terms }
-    }
-}
-
-impl<const D: usize> Default for Row<D> {
-    fn default() -> Self {
-        Self { s: 0.0, g: [0.0; D], kr2: 0.0, z_terms: 0.0 }
-    }
-}
-
-/// Sums over all rows.
-#[derive(Clone, Copy, Debug, Default)]
-struct Sums {
-    s: f64,
-    kr2: f64,
-    z_terms: f64,
-}
-
 impl Sums {
-    fn of<const D: usize>(rows: &[Row<D>]) -> Self {
-        let chunk = |rows: &[Row<D>]| {
-            rows.iter().fold(Self::default(), |sum, row| {
-                sum.plus(Self { s: row.s, kr2: row.kr2, z_terms: row.z_terms })
-            })
-        };
-        let sums: Vec<Self> = rows.par_chunks(CHUNK).map(chunk).collect();
-        sums.into_iter().fold(Self::default(), Self::plus)
+    /// Add one of the products y g
+    #[inline(always)]
+    fn add_product(&mut self, product: f64) {
+        self.kr2 += 2.0 * product;
+        self.z_terms += 2.0 * product.abs();
     }
 
     fn plus(self, other: Self) -> Self {
-        Self { s: self.s + other.s, kr2: self.kr2 + other.kr2, z_terms: self.z_terms + other.z_terms }
+        Self {
+            k: self.k + other.k,
+            m: self.m + other.m,
+            kr2: self.kr2 + other.kr2,
+            z_terms: self.z_terms + other.z_terms,
+        }
     }
 
     fn z(&self, kernel: Kernel) -> f64 {
-        self.s + self.kr2 / kernel.dof()
+        self.k + self.kr2 / kernel.dof()
     }
 
     /// Whether what rounding took from Z is within the tolerance. A Z that is not positive has
@@ -324,37 +302,37 @@ impl Sums {
     }
 }
 
-/// The rows summed term by term, in the order of the points, and Σ_ij M_ij. Nothing cancels:
-/// differences of the coordinates as they are given are exact, those of centered ones are not.
-fn direct_rows<const D: usize>(points: &[[f64; D]], kernel: Kernel, with_dof: bool) -> (Vec<Row<D>>, f64) {
+/// The same summed term by term, in the order of the points. Nothing cancels: differences of the
+/// coordinates as they are given are exact, those of centered ones are not.
+fn direct<const D: usize>(points: &[[f64; D]], kernel: Kernel, with_dof: bool) -> Summed<D> {
     let n = points.len();
     let coords: [Vec<f64>; D] = array::from_fn(|k| points.iter().map(|p| p[k]).collect());
     let columns = coords.each_ref().map(Vec::as_slice);
-    let (rows, dof_sums): (Vec<Row<D>>, Vec<f64>) = (0..n)
+    let (forces, sums): (Vec<[f64; D]>, Vec<Sums>) = (0..n)
         .into_par_iter()
         .map_init(
             || (vec![0.0; n], vec![0.0; if with_dof { n } else { 0 }]),
             |(k_row, m_row), i| {
                 let point = array::from_fn(|k| &coords[k][i..=i]);
                 kernel.shifted_block(point, [0.0; D], columns, k_row, m_row);
-                let dof_sum: f64 = m_row.iter().sum();
+                let mut sums = Sums { m: m_row.iter().sum(), ..Sums::default() };
                 k_row[i] = 0.0;
-                let mut row = Row::default();
+                let mut force = [0.0; D];
                 for (j, &k) in k_row.iter().enumerate() {
                     let difference: [f64; D] = array::from_fn(|d| points[i][d] - points[j][d]);
-                    row.s += k;
+                    sums.k += k;
                     let r2: f64 = difference.iter().map(|v| v * v).sum();
                     // K vanishes long before r² overflows
                     if k > 0.0 {
-                        row.kr2 += k * r2;
-                        for (g, v) in row.g.iter_mut().zip(difference) {
+                        sums.kr2 += k * r2;
+                        for (g, v) in force.iter_mut().zip(difference) {
                             *g += k * v;
                         }
                     }
                 }
-                (row, dof_sum)
+                (force, sums)
             },
         )
         .unzip();
-    (rows, dof_sums.iter().sum())
+    (forces, sums.into_iter().fold(Sums::default(), Sums::plus))
 }

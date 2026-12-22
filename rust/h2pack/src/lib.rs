@@ -18,6 +18,8 @@ mod expansion;
 mod geometry;
 mod kernel;
 mod level;
+mod modes;
+mod moments;
 mod pairs;
 mod panels;
 mod product;

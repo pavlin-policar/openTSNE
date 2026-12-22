@@ -116,7 +116,7 @@ impl<const D: usize> Reference<D> {
             let flat_level = divided.levels.iter().position(is_flat).unwrap_or(usize::MAX);
             level::begin();
             let first = divided.min_far_level.min(flat_level);
-            let bases = bases.insert(Bases::new(&divided, first, kernel, tolerance, false));
+            let bases = bases.insert(Bases::new(&divided, first, kernel, tolerance, false, false));
             let far = far_fields(&divided, bases, &center, &coords);
             tree = Some(Hierarchy { tree: divided, center, flat_width, far, fields: None });
         }

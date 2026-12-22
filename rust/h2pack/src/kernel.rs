@@ -8,7 +8,7 @@ pub(crate) type Places<'a, T, const D: usize> = [&'a [T]; D];
 
 /// Entries that are computed at a time: enough for loops over them to be worth their start,
 /// and few enough to stay in the cache.
-pub(crate) const CHUNK: usize = 1024;
+const CHUNK: usize = 1024;
 
 /// The kernels of the t-SNE gradient at `dof` degrees of freedom. With x = r² / dof for two
 /// points at distance r, these are
@@ -102,10 +102,7 @@ impl Kernel {
         let power = T::of(-(self.dof + 1.0) * std::f64::consts::LOG2_E);
         match (unit, m.is_empty()) {
             (true, true) => unit_powers(k),
-            (false, true) => {
-                scaled_logarithms(scale, power, k);
-                exponentials(k);
-            }
+            (false, true) => powers(scale, T::of(-(self.dof + 1.0)), k),
             (_, false) => {
                 assert_eq!(k.len(), m.len());
                 if unit {
@@ -155,12 +152,12 @@ fn unit_powers_body<S: Simd>(values: &mut [S::Real]) {
 }
 dispatch! {
     #[inline(never)]
-    fn scaled_logarithms<T>(scale: T, power: T, values: &mut [T]) = scaled_logarithms_body
+    fn powers<T>(scale: T, power: T, values: &mut [T]) = powers_body
 }
 #[inline(always)]
-fn scaled_logarithms_body<S: Simd>(scale: S::Real, power: S::Real, values: &mut [S::Real]) {
+fn powers_body<S: Simd>(scale: S::Real, power: S::Real, values: &mut [S::Real]) {
     for v in values {
-        *v = power * (scale * *v).log1p::<S>();
+        *v = (scale * *v).power_of_successor::<S>(power);
     }
 }
 dispatch! {

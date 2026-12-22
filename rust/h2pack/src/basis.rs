@@ -52,13 +52,23 @@ impl<T, const D: usize> Default for Basis<T, D> {
 
 impl<T: Real, const D: usize> Bases<T, D> {
     /// Those from the level `first` on.
-    pub(crate) fn new(tree: &Tree<D>, first: usize, kernel: Kernel, tolerance: f64, with_dof: bool) -> Self {
+    ///
+    /// Without `with_blocks`, those of a level lack modes, which only products need.
+    pub(crate) fn new(
+        tree: &Tree<D>,
+        first: usize,
+        kernel: Kernel,
+        tolerance: f64,
+        with_dof: bool,
+        with_blocks: bool,
+    ) -> Self {
         let width = |level: usize| tree.nodes[tree.levels[level][0]].bounds.width[0];
         let get = |level: usize| {
             if level < first {
                 return Err(Arc::default());
             }
-            Level::get(kernel, tolerance, with_dof, width(level).log2().round() as i32)
+            let exponent = width(level).log2().round() as i32;
+            Level::get(kernel, tolerance, with_dof, with_blocks, exponent)
         };
         let found: Vec<_> = (0..tree.levels.len()).into_par_iter().map(get).collect();
         let shared = found.iter().rposition(Result::is_err).map_or(0, |last| last + 1);
@@ -180,46 +190,38 @@ impl<T: Real, const D: usize> Bases<T, D> {
         }
     }
 
-    /// The coefficients of a leaf: [Σ 1, Σ x] over its points x, each spread over the skeleton.
+    /// The coefficients of a leaf with a basis of its own: [Σ 1, Σ x] over its points x, each
+    /// spread over the skeleton.
     pub(crate) fn leaf_to_skeleton<const N: usize>(
         &self,
-        tree: &Tree<D>,
         leaf: usize,
         points: Places<T, D>,
         out: &mut [T],
         scratch: &mut Vec<T>,
     ) {
-        if let Some(level) = self.level(tree, leaf) {
-            return level.leaf_to_skeleton::<N>(points, out, scratch);
-        }
         scratch.clear();
         scratch.resize(points[0].len(), T::ONE);
         points.iter().for_each(|x| scratch.extend_from_slice(x));
         self.own[leaf].steps[0].up.add_product::<N>(scratch, [T::ZERO; N], out);
     }
 
-    /// Add to the sums [Σ K, Σ K (x - y)] for the points x of a leaf what the coefficients
+    /// Add to the sums Σ K (x - y) for the points x of such a leaf what the coefficients
     /// [Σ K, Σ K y] at its skeleton give.
     pub(crate) fn skeleton_to_leaf<const N: usize>(
         &self,
-        tree: &Tree<D>,
         leaf: usize,
         points: Places<T, D>,
         coefficients: &[T],
         out: &mut [T],
         scratch: &mut Vec<T>,
     ) {
-        if let Some(level) = self.level(tree, leaf) {
-            return level.skeleton_to_leaf::<N>(points, coefficients, out, scratch);
-        }
         let n = points[0].len();
         scratch.clear();
         scratch.resize(N * n, T::ZERO);
         self.own[leaf].steps[0].down.add_product::<N>(coefficients, [T::ZERO; N], scratch);
-        for i in 0..n {
-            out[i] += scratch[i];
-            for d in 0..D {
-                out[(d + 1) * padded(n) + i] += points[d][i] * scratch[i] - scratch[(d + 1) * n + i];
+        for d in 0..D {
+            for (i, out) in out[d * padded(n)..][..n].iter_mut().enumerate() {
+                *out += points[d][i] * scratch[i] - scratch[(d + 1) * n + i];
             }
         }
     }

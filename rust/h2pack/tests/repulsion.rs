@@ -121,6 +121,9 @@ fn forces_within_tight_groups() {
             layout[..1500].iter_mut().for_each(|p| *p = p.map(|v| 0.01 * v + distance));
             let actual = repulsion(&layout, Kernel::new(dof), tolerance, true).unwrap();
             let expected = exact(&layout, dof);
+            // Forces within a group that do not cancel each other would add to Z with the distance
+            // for a factor
+            assert!((actual.z / expected.z - 1.0).abs() < tolerance, "{distance:e} {dof}: {}", actual.z);
             for group in [0..1500, 1500..3000] {
                 let error = relative_error(
                     actual.force[group.clone()].as_flattened(),

@@ -14,22 +14,22 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::decomposition::{decompose, skeleton};
 use crate::expansion::{Expansion, FIELDS};
-use crate::kernel::{Kernel, Places};
-use crate::pairs::padded;
-use crate::panels::Panels;
+use crate::kernel::Kernel;
+use crate::modes::{Combinations, Modes, offset_index};
+use crate::moments::{Columns, Family, MAX_ORDER};
+use crate::panels::{Panels, Staircase};
 use crate::real::Real;
-use crate::simd::{Simd, dispatch};
 
 /// The errors of the polynomials at most, relative to the tolerance. With these and the errors
 /// of the skeletons, forces are within the tolerance.
-const POLYNOMIALS: f64 = 0.5;
+const POLYNOMIALS: f64 = 2.0;
 /// The tolerance that skeletons are selected with, relative to the tolerance
 pub(crate) const SKELETONS: f64 = 0.5;
 /// Beyond these orders, bases of the points of each box are better.
-const LARGEST_ORDER: [usize; 2] = [17, 17];
+const LARGEST_ORDER: usize = MAX_ORDER;
 /// The largest offset between two boxes of a level whose parents are near, in box widths
-const LARGEST_OFFSET: i32 = 3;
-const OFFSETS: usize = 2 * LARGEST_OFFSET as usize + 1;
+pub(crate) const LARGEST_OFFSET: i32 = 3;
+pub(crate) const OFFSETS: usize = 2 * LARGEST_OFFSET as usize + 1;
 /// How much more accurately than to the tolerance sources are selected
 const SOURCE_MARGIN: f64 = 0.1;
 /// Levels are kept while one of this many of the last layouts has used them. In 3-D, one takes
@@ -40,8 +40,9 @@ const KEPT: u64 = 3;
 #[derive(Debug)]
 pub(crate) struct Level<T, const D: usize> {
     kernel: Kernel,
-    with_dof: bool,
     width: f64,
+    /// Polynomials in each dimension
+    pub(crate) order: usize,
     /// The products of Chebyshev polynomials that the basis combines, by the degree in each
     /// dimension. Their total degree is below `order`.
     degrees: Vec<[u8; D]>,
@@ -57,8 +58,12 @@ pub(crate) struct Level<T, const D: usize> {
     // up a task that waits for the same value, and so for itself
     /// For each half in each dimension, the basis at the skeleton of the child
     children: OnceLock<Vec<Step<T>>>,
-    /// K, and M with `with_dof`, between the skeletons of two boxes, by offset
-    blocks: Vec<OnceLock<[Panels<T>; 2]>>,
+    /// From and to the polynomials of the children
+    family: OnceLock<Family<T>>,
+    pub(crate) modes: Combinations<T>,
+    /// K, and M with `with_dof`, between the modes of two boxes, by the number of their offset.
+    /// Empty if not asked for, and so are the modes
+    blocks: Vec<[Staircase<T>; 2]>,
 }
 
 /// The basis of a node at the skeleton of a child, one row for each place of that.
@@ -86,7 +91,7 @@ impl<T: Real> Step<T> {
 fn offset_steps<const D: usize>(offset: [f64; D], width: f64) -> ([i32; D], usize) {
     let steps = offset.map(|v| (v / width).round() as i32);
     debug_assert!(steps.iter().all(|v| v.abs() <= LARGEST_OFFSET));
-    (steps, steps.iter().fold(0, |index, v| index * OFFSETS + (v + LARGEST_OFFSET) as usize))
+    (steps, offset_index(steps))
 }
 
 /// K between places in one box and the skeleton of another one of its level, by offset.
@@ -118,7 +123,7 @@ impl<'a, const D: usize> Transfers<'a, D> {
     }
 }
 
-type Key = (TypeId, usize, u64, u64, bool, i32);
+type Key = (TypeId, usize, u64, u64, [bool; 2], i32);
 type Kept = Result<Arc<dyn Any + Send + Sync>, Arc<Vec<Vec<f64>>>>;
 /// How many layouts have asked for levels, and the levels, each with the last to use it
 type Levels = (u64, HashMap<Key, (u64, Kept)>);
@@ -149,9 +154,11 @@ impl<T: Real, const D: usize> Level<T, D> {
         kernel: Kernel,
         tolerance: f64,
         with_dof: bool,
+        with_blocks: bool,
         exponent: i32,
     ) -> Result<Arc<Self>, Arc<Vec<Vec<f64>>>> {
-        let key = (TypeId::of::<T>(), D, kernel.dof().to_bits(), tolerance.to_bits(), with_dof, exponent);
+        let flags = [with_dof, with_blocks];
+        let key = (TypeId::of::<T>(), D, kernel.dof().to_bits(), tolerance.to_bits(), flags, exponent);
         let find = || {
             let mut levels = levels();
             let (now, levels) = levels.get_or_insert_default();
@@ -163,7 +170,7 @@ impl<T: Real, const D: usize> Level<T, D> {
         // threads that both get here build the same level
         let level = find().unwrap_or_else(|| {
             let width = 2f64.powi(exponent);
-            let level = match Self::new(kernel, tolerance, with_dof, width) {
+            let level = match Self::new(kernel, tolerance, with_dof, with_blocks, width) {
                 Some(level) => Ok(Arc::new(level) as Arc<dyn Any + Send + Sync>),
                 None => Err(Arc::new(selected_sources::<D>(kernel, tolerance, with_dof, width).to_vec())),
             };
@@ -174,7 +181,7 @@ impl<T: Real, const D: usize> Level<T, D> {
         level.map(|level| level.downcast().expect("the key has the type"))
     }
 
-    fn new(kernel: Kernel, tolerance: f64, with_dof: bool, width: f64) -> Option<Self> {
+    fn new(kernel: Kernel, tolerance: f64, with_dof: bool, with_blocks: bool, width: f64) -> Option<Self> {
         let half = 0.5 * width;
         let sources = sources::<D>(tolerance).map(|x| x.iter().map(|v| v * half).collect::<Vec<_>>());
         // The mirror images of a source, in the axes and the diagonals, have those of its
@@ -216,7 +223,7 @@ impl<T: Real, const D: usize> Level<T, D> {
             return None;
         }
         let columns = kernels * first[0].len();
-        for order in 2..=LARGEST_ORDER[D - 2] {
+        for order in 2..=LARGEST_ORDER {
             let grid = Expansion::<D>::new(order);
             let nodes: [Vec<f64>; D] =
                 array::from_fn(|d| (0..grid.size()).map(|i| grid.node(i)[d] * half).collect());
@@ -236,10 +243,18 @@ impl<T: Real, const D: usize> Level<T, D> {
             let basis = coefficients(&grid, &degrees, &selected.basis, rank);
             let skeleton: [Vec<f64>; D] =
                 array::from_fn(|d| selected.skeleton.iter().map(|&i| nodes[d][i]).collect());
+            let (modes, blocks) = if with_blocks {
+                let modes = Modes::new(kernel, tolerance, with_dof, width, &degrees);
+                (modes.combinations(), modes.blocks(kernel, tolerance, with_dof, width, &degrees))
+            } else {
+                Default::default()
+            };
             return Some(Self {
+                modes,
+                blocks,
                 kernel,
-                with_dof,
                 width,
+                order,
                 degrees,
                 places: skeleton.each_ref().map(|x| x.iter().map(|&v| T::of(v)).collect()),
                 skeleton,
@@ -247,7 +262,7 @@ impl<T: Real, const D: usize> Level<T, D> {
                 up: Panels::transposed(basis.len() / rank, rank, &basis),
                 basis,
                 children: OnceLock::new(),
-                blocks: (0..OFFSETS.pow(D as u32)).map(|_| OnceLock::new()).collect(),
+                family: OnceLock::new(),
             });
         }
         None
@@ -278,57 +293,47 @@ impl<T: Real, const D: usize> Level<T, D> {
         })[child]
     }
 
-    /// K and M between the skeletons of two boxes, one row for each place of the first. M is
-    /// empty unless the level has it. `offset` is the center of the first box less that of the
-    /// second.
-    pub(crate) fn block(&self, offset: [f64; D]) -> &[Panels<T>; 2] {
-        let (steps, index) = offset_steps(offset, self.width);
-        self.blocks[index].get_or_init(|| {
-            let size = self.rank() * self.rank();
-            let (mut k, mut m) = (vec![0.0; size], vec![0.0; if self.with_dof { size } else { 0 }]);
-            let places = self.skeleton.each_ref().map(Vec::as_slice);
-            self.kernel.shifted_block(
-                places,
-                steps.map(|v| f64::from(v) * self.width),
-                places,
-                &mut k,
-                &mut m,
-            );
-            let rank = self.rank();
-            [
-                Panels::new(rank, rank, &k),
-                if self.with_dof { Panels::new(rank, rank, &m) } else { Panels::default() },
-            ]
-        })
+    /// What takes the moments of boxes of the next level to one of this level, and fields back.
+    pub(crate) fn family(&self, next: &Self) -> &Family<T> {
+        self.family.get_or_init(|| Family::new::<D>([next.order, self.order]))
     }
 
-    /// The coefficients of the points of a leaf: the sums of the basis over them, and with
-    /// each coordinate for a weight.
-    pub(crate) fn leaf_to_skeleton<const N: usize>(
+    /// K and M between the modes of two boxes, one row for each mode of the first. M is empty unless
+    /// the level has it. `offset` is the center of the first box less that of the second.
+    pub(crate) fn block(&self, offset: [f64; D]) -> &[Staircase<T>; 2] {
+        &self.blocks[offset_steps(offset, self.width).1]
+    }
+
+    /// The coefficients of a box at its skeleton from its moments, in a column for each of `N`.
+    pub(crate) fn to_skeleton<const N: usize>(
         &self,
-        points: Places<T, D>,
+        moments: &[Columns<T>],
         out: &mut [T],
         scratch: &mut Vec<T>,
     ) {
         scratch.clear();
-        scratch.resize(N * self.degrees.len(), T::ZERO);
-        up::<T, D, N>(points, T::of(2.0 / self.width), &self.degrees, scratch);
+        (0..N).for_each(|c| scratch.extend(moments.iter().map(|m| m[c])));
         self.up.add_product::<N>(scratch, [T::ZERO; N], out);
     }
 
-    /// Add the field of the coefficients [Σ K, Σ K y] at the skeleton to the sums [Σ K, Σ K (x - y)]
-    /// of the points x of a leaf.
-    pub(crate) fn skeleton_to_leaf<const N: usize>(
+    /// Add to the field of a box what comes at its skeleton, in a column for each of `N`.
+    pub(crate) fn add_skeleton<const N: usize>(
         &self,
-        points: Places<T, D>,
         x: &[T],
-        y: &mut [T],
+        field: &mut [Columns<T>],
         scratch: &mut Vec<T>,
     ) {
         scratch.clear();
-        scratch.resize(N * self.degrees.len(), T::ZERO);
+        scratch.resize(N * field.len(), T::ZERO);
         self.down.add_product::<N>(x, [T::ZERO; N], scratch);
-        down::<T, D, N>(points, T::of(2.0 / self.width), &self.degrees, scratch, y);
+        for (c, column) in scratch.chunks_exact(field.len()).enumerate() {
+            field.iter_mut().zip(column).for_each(|(field, v)| field[c] += *v);
+        }
+    }
+
+    /// The factor that takes places relative to the center of a box to [-1, 1]
+    pub(crate) fn scale(&self) -> T {
+        T::of(2.0 / self.width)
     }
 }
 
@@ -439,9 +444,9 @@ fn products<const D: usize>(degrees: &[[u8; D]], places: &[Vec<f64>; D]) -> Vec<
     let mut out = Vec::with_capacity(degrees.len() * places[0].len());
     for i in 0..places[0].len() {
         let values = places.each_ref().map(|places| {
-            let (x, mut values) = (places[i], [1.0; TERMS]);
+            let (x, mut values) = (places[i], [1.0; MAX_ORDER]);
             values[1] = x;
-            for k in 2..TERMS {
+            for k in 2..MAX_ORDER {
                 values[k] = 2.0 * x * values[k - 1] - values[k - 2];
             }
             values
@@ -486,122 +491,4 @@ fn multiply(a: &[f64], b: &[f64], inner: usize, columns: usize) -> Vec<f64> {
         }
     }
     out
-}
-
-/// Products of a total degree below the largest order: at most 17 · 18 · 19 / 6 in 3-D
-const LARGEST_TERMS: usize = 969;
-/// Chebyshev polynomials that `values` holds at most
-const TERMS: usize = LARGEST_ORDER[0];
-
-/// The Chebyshev polynomials at a vector of coordinates.
-#[inline(always)]
-fn chebyshev<S: Simd>(x: S, order: usize) -> [S; TERMS] {
-    let twice = x.plus(x);
-    let mut values = [S::splat(S::Real::ONE); TERMS];
-    values[1] = x;
-    for k in 2..order {
-        values[k] = twice.times(values[k - 1]).minus(values[k - 2]);
-    }
-    values
-}
-
-/// `LANES` values from `i` on, and zeros after the end of the slice.
-#[inline(always)]
-fn load_part<S: Simd>(values: &[S::Real], i: usize) -> S {
-    let part = &values[i..];
-    if part.len() >= S::LANES {
-        // SAFETY: just checked
-        return unsafe { S::load(part.as_ptr()) };
-    }
-    let mut padded = [S::Real::ZERO; 8];
-    padded[..part.len()].copy_from_slice(part);
-    // SAFETY: no vector has more than 8 lanes
-    unsafe { S::load(padded.as_ptr()) }
-}
-
-dispatch! {
-    /// Σ_i P_k(x_i) and Σ_i P_k(x_i) x_i over points, into one column each, a row for each P_k
-    fn up<T, const D: usize, const N: usize>(points: Places<T, D>, scale: T, degrees: &[[u8; D]], out: &mut [T])
-    = up_body
-}
-#[inline(always)]
-fn up_body<S: Simd, const D: usize, const N: usize>(
-    points: Places<S::Real, D>,
-    scale: S::Real,
-    degrees: &[[u8; D]],
-    out: &mut [S::Real],
-) {
-    let (n, terms) = (points[0].len(), degrees.len());
-    let order = degrees[degrees.len() - 1][0] as usize + 1;
-    // Not cleared beyond the terms in use, which takes longer than a small leaf
-    let mut sums = [const { std::mem::MaybeUninit::<[S; N]>::uninit() }; LARGEST_TERMS];
-    let sums = &mut sums[..terms];
-    for sum in sums.iter_mut() {
-        sum.write([S::splat(S::Real::ZERO); N]);
-    }
-    // SAFETY: these have just been written, and a `MaybeUninit` has the layout of its content
-    let sums = unsafe { &mut *(sums as *mut [_] as *mut [[S; N]]) };
-    let ones = [S::Real::ONE; 8];
-    for i in (0..n).step_by(S::LANES) {
-        let x: [S; D] = array::from_fn(|d| load_part::<S>(points[d], i));
-        let mass = load_part::<S>(&ones[..S::LANES.min(n - i)], 0);
-        let weights: [S; N] = array::from_fn(|c| if c == 0 { mass } else { x[c - 1] });
-        let values = x.map(|x| chebyshev(x.times(S::splat(scale)), order));
-        for (sums, k) in sums.iter_mut().zip(degrees) {
-            let mut product = values[0][k[0] as usize];
-            for d in 1..D {
-                product = product.times(values[d][k[d] as usize]);
-            }
-            for (sum, weight) in sums.iter_mut().zip(weights) {
-                *sum = product.mul_add(weight, *sum);
-            }
-        }
-    }
-    for (k, sums) in sums.iter().enumerate() {
-        for (c, sum) in sums.iter().enumerate() {
-            out[c * terms + k] = sum.sum();
-        }
-    }
-}
-
-dispatch! {
-    /// To columns of `padded` sums, add s = Σ_k P_k(x_i) a_k0 and, for each dimension, x_i s - Σ_k P_k(x_i) a_kd
-    fn down<T, const D: usize, const N: usize>(
-        points: Places<T, D>, scale: T, degrees: &[[u8; D]], coefficients: &[T], out: &mut [T],
-    ) = down_body
-}
-#[inline(always)]
-fn down_body<S: Simd, const D: usize, const N: usize>(
-    points: Places<S::Real, D>,
-    scale: S::Real,
-    degrees: &[[u8; D]],
-    coefficients: &[S::Real],
-    out: &mut [S::Real],
-) {
-    let (n, terms) = (points[0].len(), degrees.len());
-    assert!(coefficients.len() == N * terms && out.len() == N * padded(n));
-    let order = degrees[degrees.len() - 1][0] as usize + 1;
-    for i in (0..n).step_by(S::LANES) {
-        let x: [S; D] = array::from_fn(|d| load_part::<S>(points[d], i));
-        let values = x.map(|x| chebyshev(x.times(S::splat(scale)), order));
-        let mut sums = [S::splat(S::Real::ZERO); N];
-        for (row, k) in degrees.iter().enumerate() {
-            let mut product = values[0][k[0] as usize];
-            for d in 1..D {
-                product = product.times(values[d][k[d] as usize]);
-            }
-            for (c, sum) in sums.iter_mut().enumerate() {
-                // SAFETY: the size of the coefficients is checked above
-                let coefficient = unsafe { *coefficients.get_unchecked(c * terms + row) };
-                *sum = product.mul_add(S::splat(coefficient), *sum);
-            }
-        }
-        for (c, sum) in sums.iter().enumerate() {
-            let value = if c == 0 { *sum } else { x[c - 1].times(sums[0]).minus(*sum) };
-            // After the last point comes room for a vector
-            let to = &mut out[c * padded(n) + i..][..S::LANES];
-            // SAFETY: the slice has the size of a vector
-            unsafe { value.plus(S::load(to.as_ptr())).store(to.as_mut_ptr()) };
-        }
-    }
 }

@@ -42,11 +42,13 @@ pub(crate) trait Real:
     /// k and f with 1 + x = 2^k (1 + f), for x >= 0. An infinite x is taken for the first number
     /// that is too large.
     fn reduced(self) -> (Self, Self);
-    /// log(1 + x) for x >= 0, with an error of a few units in the last place.
-    fn log1p<S: Simd<Real = Self>>(self) -> Self;
-    /// The same and log(1 + x) - x, as in FreeBSD's `log1p`. For a small x, the error of the
-    /// difference is a few units in the last place of its second-order term x² / 2.
+    /// log(1 + x) and log(1 + x) - x for x >= 0, as in FreeBSD's `log1p`. The error is a few units
+    /// in the last place, for the difference and a small x of its second-order term x² / 2.
     fn log1p_and_rest<S: Simd<Real = Self>>(self) -> (Self, Self);
+    /// (1 + x)^power for x >= 0 and a power below 0, and 0 where the result is below the normal
+    /// numbers. The error is a few units in the last place, times the logarithm of the result where that
+    /// is more than 1.
+    fn power_of_successor<S: Simd<Real = Self>>(self, power: Self) -> Self;
     /// 2^x for x <= 0, and 0 where the result is below the normal numbers. The error is a
     /// few units in the last place.
     fn exp2<S: Simd<Real = Self>>(self) -> Self;
@@ -120,12 +122,21 @@ macro_rules! real {
             }
 
             #[inline(always)]
-            fn log1p<S: Simd<Real = Self>>(self) -> Self {
-                let (k, f) = self.reduced();
-                let s = f / (2.0 + f);
+            fn power_of_successor<S: Simd<Real = Self>>(self, power: Self) -> Self {
+                // As in `reduced` and `log1p_and_rest`, but to the base 2. What rounding takes from a small x
+                // in 1 + x does not matter to the power
+                const ONE: $bits = (1.0 as $real).to_bits();
+                const HALF_SQRT: $bits = $half_sqrt;
+                const MANTISSA: $bits = (1 << $digits) - 1;
+                const WHOLE: $real = (1u64 << $digits) as $real;
+                const LOG2_E: $real = std::$real::consts::LOG2_E;
+                let bits = (1.0 + self).to_bits() + (ONE - HALF_SQRT);
+                let k = $real::from_bits((bits >> $digits) | WHOLE.to_bits()) - (WHOLE + $bias as $real);
+                let m = $real::from_bits((bits & MANTISSA) + HALF_SQRT);
+                let s = (m - 1.0) / (m + 1.0);
                 let z = s * s;
-                let p = mul_add::<S>(polynomial!(S, z, $($log),*), z, 2.0);
-                mul_add::<S>(k, std::$real::consts::LN_2, s * p)
+                let p = polynomial!(S, z, $($log * LOG2_E),*, 2.0 * LOG2_E);
+                Real::exp2::<S>(power * mul_add::<S>(s, p, k))
             }
 
             #[inline(always)]
@@ -201,13 +212,20 @@ mod tests {
 
     fn check<T: Real, P: Simd<Real = T>>(largest: f64, smallest: f64) {
         let near_one = || (1..1_000_000).map(|i| f64::from(i) * 4e-6);
-        let (log, exp) = (|x: T| x.log1p::<T::Baseline>(), |x: T| x.exp2::<T::Baseline>());
+        let (log, exp) = (|x: T| x.log1p_and_rest::<T::Baseline>().0, |x: T| x.exp2::<T::Baseline>());
         for (name, error) in [
             ("log1p", worst(spread(-18.0, largest), log, f64::ln_1p)),
-            ("log1p", worst(spread(-18.0, largest), |x: T| x.log1p::<P>(), f64::ln_1p)),
+            ("log1p", worst(spread(-18.0, largest), |x: T| x.log1p_and_rest::<P>().0, f64::ln_1p)),
             ("log1p near 1", worst(near_one(), log, f64::ln_1p)),
-            ("the other log1p", worst(spread(-18.0, largest), |x: T| x.log1p_and_rest::<P>().0, f64::ln_1p)),
-            ("the other log1p near 1", worst(near_one(), |x: T| x.log1p_and_rest::<P>().0, f64::ln_1p)),
+            ("log1p near 1", worst(near_one(), |x: T| x.log1p_and_rest::<P>().0, f64::ln_1p)),
+            (
+                "power",
+                worst(
+                    spread(-18.0, 2.0),
+                    |x: T| x.power_of_successor::<T::Baseline>(-T::of(1.5)),
+                    |x| (1.0 + x).powf(-1.5),
+                ) / 5.0,
+            ),
             ("exp2", worst(spread(-18.0, smallest).map(|x| -x), exp, f64::exp2)),
             ("exp2", worst(spread(-18.0, smallest).map(|x| -x), |x: T| x.exp2::<P>(), f64::exp2)),
         ] {

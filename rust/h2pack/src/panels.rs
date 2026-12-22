@@ -141,6 +141,175 @@ unsafe fn add_rows<S: Simd, const N: usize, const V: usize>(
                 }
             }
         }
+        add_sums::<S, N, V>(sums, shift, y, stride, left);
+    }
+}
+
+/// A matrix whose rows are 0 from some column on, sooner for later rows, in the same panels. Each
+/// has as many columns as its rows need.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Staircase<T> {
+    rows: usize,
+    columns: usize,
+    /// The columns of each panel, not rising. Panels of zeros at the end are left out
+    widths: Vec<usize>,
+    entries: Vec<T>,
+}
+
+impl<T: Real> Staircase<T> {
+    /// Leaves out what is smaller than `limit`, where the shape allows it: for square blocks of
+    /// a panel's height as a whole, so that the transpose of a square matrix has the transposed
+    /// shape.
+    pub(crate) fn new(rows: usize, columns: usize, limit: f64, entry: impl Fn(usize, usize) -> f64) -> Self {
+        let width = |start: usize| {
+            let row = |i: usize| {
+                (0..columns)
+                    .rev()
+                    .find(|&j| entry(i, j).abs() > limit)
+                    .map_or(0, |j| (j + 1).next_multiple_of(ROWS).min(columns))
+            };
+            (start..(start + ROWS).min(rows)).map(row).max().unwrap_or(0)
+        };
+        let mut widths: Vec<usize> = (0..rows).step_by(ROWS).map(width).collect();
+        for i in (1..widths.len()).rev() {
+            widths[i - 1] = widths[i - 1].max(widths[i]);
+        }
+        widths.truncate(widths.iter().position(|&width| width == 0).unwrap_or(widths.len()));
+        let mut entries = Vec::with_capacity(ROWS * widths.iter().sum::<usize>());
+        for (panel, &width) in widths.iter().enumerate() {
+            for j in 0..width {
+                let row =
+                    |i| if panel * ROWS + i < rows { T::of(entry(panel * ROWS + i, j)) } else { T::ZERO };
+                entries.extend_from_slice(&array::from_fn::<T, ROWS, _>(row));
+            }
+        }
+        Self { rows, columns, widths, entries }
+    }
+
+    /// The number of entries that a product takes
+    pub(crate) fn size(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// As for [`Panels::add_product`].
+    pub(crate) fn add_product<const N: usize>(&self, x: &[T], shift: [T; N], y: &mut [T]) {
+        assert!(x.len() == N * self.columns && y.len() == N * self.rows);
+        staircase_product::<T, N>(self, x, shift, y);
+    }
+}
+
+dispatch! {
+    fn staircase_product<T, const N: usize>(a: &Staircase<T>, x: &[T], shift: [T; N], y: &mut [T])
+    = staircase_product_body
+}
+#[inline(always)]
+fn staircase_product_body<S: Simd, const N: usize>(
+    a: &Staircase<S::Real>,
+    x: &[S::Real],
+    shift: [S::Real; N],
+    y: &mut [S::Real],
+) {
+    let vectors = ROWS / S::LANES;
+    assert!(
+        a.entries.len() == ROWS * a.widths.iter().sum::<usize>() && a.widths.len() * ROWS < a.rows + ROWS
+    );
+    assert!(a.widths.iter().all(|&width| width <= a.columns) && a.widths.is_sorted_by(|a, b| a >= b));
+    assert!(x.len() == N * a.columns && y.len() == N * a.rows);
+    let mut from = a.entries.as_ptr();
+    for (i, widths) in a.widths.chunks(2).enumerate() {
+        let start = 2 * i * ROWS;
+        // SAFETY: the panels are there, and as wide as checked above
+        unsafe {
+            let to = y.as_mut_ptr().add(start);
+            let (x, left) = (x.as_ptr(), a.rows - start);
+            match (widths, vectors) {
+                (&[first, second], 1) => {
+                    add_steps::<S, N, 1, 2>(from, [first, second], x, a.columns, &shift, to, a.rows, left)
+                }
+                (&[first, second], 2) => {
+                    add_steps::<S, N, 2, 4>(from, [first, second], x, a.columns, &shift, to, a.rows, left)
+                }
+                (&[first, second], _) => {
+                    add_steps::<S, N, 4, 8>(from, [first, second], x, a.columns, &shift, to, a.rows, left)
+                }
+                (_, 1) => {
+                    add_steps::<S, N, 1, 1>(from, [widths[0], 0], x, a.columns, &shift, to, a.rows, left)
+                }
+                (_, 2) => {
+                    add_steps::<S, N, 2, 2>(from, [widths[0], 0], x, a.columns, &shift, to, a.rows, left)
+                }
+                _ => add_steps::<S, N, 4, 4>(from, [widths[0], 0], x, a.columns, &shift, to, a.rows, left),
+            }
+            from = from.add(ROWS * widths.iter().sum::<usize>());
+        }
+    }
+}
+
+/// The product for one panel or two, of `P` vectors each and `V` in all, the first with the first
+/// of these widths.
+///
+/// # Safety
+///
+/// `a` has to be valid for panels of these widths, `x` for `N` columns of `columns` values, and `y`
+/// for `left` values, `N` times and `stride` apart.
+#[inline(always)]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+unsafe fn add_steps<S: Simd, const N: usize, const P: usize, const V: usize>(
+    a: *const S::Real,
+    widths: [usize; 2],
+    x: *const S::Real,
+    columns: usize,
+    shift: &[S::Real; N],
+    y: *mut S::Real,
+    stride: usize,
+    left: usize,
+) {
+    let mut sums = [[S::splat(S::Real::ZERO); V]; N];
+    // SAFETY: the caller's
+    unsafe {
+        let second = a.add(widths[0] * ROWS);
+        let both = if V > P { widths[1] } else { 0 };
+        for j in 0..both {
+            let entries: [S; V] = array::from_fn(|v| {
+                let panel = if v < P { a } else { second };
+                S::load(panel.add(j * ROWS + v % P * S::LANES))
+            });
+            for c in 0..N {
+                let x = S::splat(*x.add(c * columns + j));
+                for v in 0..V {
+                    sums[c][v] = entries[v].mul_add(x, sums[c][v]);
+                }
+            }
+        }
+        for j in both..widths[0] {
+            let entries: [S; P] = array::from_fn(|v| S::load(a.add(j * ROWS + v * S::LANES)));
+            for c in 0..N {
+                let x = S::splat(*x.add(c * columns + j));
+                for v in 0..P {
+                    sums[c][v] = entries[v].mul_add(x, sums[c][v]);
+                }
+            }
+        }
+        add_sums::<S, N, V>(sums, shift, y, stride, left);
+    }
+}
+
+/// Add sums to `y` as at the end of a product.
+///
+/// # Safety
+///
+/// `y` has to be valid for `left` values, `N` times and `stride` apart.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn add_sums<S: Simd, const N: usize, const V: usize>(
+    mut sums: [[S; V]; N],
+    shift: &[S::Real; N],
+    y: *mut S::Real,
+    stride: usize,
+    left: usize,
+) {
+    // SAFETY: the caller's
+    unsafe {
         for c in 1..N {
             for v in 0..V {
                 sums[c][v] = sums[0][v].mul_add(S::splat(shift[c]), sums[c][v]);
@@ -200,6 +369,19 @@ mod tests {
                 let mut y = vec![T::ONE; 3 * rows];
                 Panels::<T>::transposed(columns, rows, &transposed).add_product::<3>(&x, shift, &mut y);
                 assert_eq!(y, expected);
+
+                // The same entries, but 0 to the right of a diagonal
+                let step = |i: usize, j: usize| {
+                    if 2 * j + i < 2 * columns { a[i * columns + j].wide() } else { 0.0 }
+                };
+                let square: Vec<T> =
+                    (0..rows * columns).map(|e| T::of(step(e / columns, e % columns))).collect();
+                let [mut y, mut expected] = [vec![T::ONE; 3 * rows], vec![T::ONE; 3 * rows]];
+                let staircase = Staircase::<T>::new(rows, columns, 0.0, step);
+                staircase.add_product::<3>(&x, shift, &mut y);
+                Panels::<T>::new(rows, columns, &square).add_product::<3>(&x, shift, &mut expected);
+                assert_eq!(y, expected);
+                assert!(staircase.size() <= rows.next_multiple_of(ROWS) * columns);
             }
         }
     }
