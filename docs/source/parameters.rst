@@ -27,6 +27,8 @@ The exaggeration factor is typically used during the early exaggeration phase. T
 
 Exaggeration can also be used during the normal optimization regime to form more densely packed clusters, making the separation between clusters more visible [1]_.
 
+Instead of a single value, ``exaggeration`` and ``early_exaggeration`` also accept a sequence with one value per iteration of their phase. The helpers in :mod:`openTSNE.schedules` build such sequences, e.g. ``TSNE(early_exaggeration=cosine_schedule(12, 1, 250), exaggeration=1)`` decays the exaggeration smoothly over the 250 early exaggeration iterations instead of switching from 12 to 1 at once. With ``learning_rate="auto"``, the learning rate then follows the schedule, iteration by iteration.
+
 .. figure:: images/10x_exaggeration.png
 
     **Figure 2**: We run t-SNE twice on the 10x genomics mouse brain data set, containing 1,306,127 samples. a) t-SNE was run with the regular early exaggeration phase 12 for 500 iterations, then in the regular regime with no exaggeration for 750 iterations. b) t-SNE was run  with the regular early exaggeration phase 12 for 500 iterations, then for another 750 iterations with exaggeration 4.

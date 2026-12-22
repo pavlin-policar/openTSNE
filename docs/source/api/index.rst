@@ -7,6 +7,7 @@ API Reference
     initialization
     affinity
     callbacks
+    schedules
     sklearn
 
 .. automodule:: openTSNE
