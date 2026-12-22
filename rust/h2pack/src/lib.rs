@@ -7,7 +7,11 @@
 //! Points are dimension-major throughout: one array per dimension.
 
 mod geometry;
+mod kernel;
+mod math;
+mod simd;
 mod tree;
 
 pub use geometry::{Aabb, MIN_LEAF_WIDTH, root_box};
+pub use kernel::{Kernel, Points};
 pub use tree::{Node, Tree};
