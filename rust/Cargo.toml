@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["h2pack-reference"]
+members = ["h2pack", "h2pack-reference"]
 
 [workspace.package]
 version = "0.1.0"
