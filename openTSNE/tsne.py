@@ -2512,12 +2512,9 @@ class gradient_descent:
 
         if exaggeration is None:
             exaggeration = 1
-        exaggeration_values = _per_iteration(exaggeration, n_iter, "exaggeration")
-        learning_rate_values = _per_iteration(learning_rate, n_iter, "learning_rate")
-        exaggeration_label = _format_per_iteration(exaggeration)
-        learning_rate_label = _format_per_iteration(learning_rate)
-        exaggeration, learning_rate = exaggeration_values, learning_rate_values
-        if np.any(exaggeration <= 0):
+        exaggeration_schedule = _per_iteration(exaggeration, n_iter, "exaggeration")
+        learning_rate_schedule = _per_iteration(learning_rate, n_iter, "learning_rate")
+        if np.any(np.asarray(exaggeration) <= 0):
             raise ValueError("`exaggeration` must be positive.")
 
         # Validate the dof arguments before `P` is exaggerated in place, so a
@@ -2531,14 +2528,15 @@ class gradient_descent:
                 )
             if initial_dof is not None:
                 _check_initial_dof(initial_dof)
-            if np.any(exaggeration != 1):
+            if np.any(np.asarray(exaggeration) != 1):
                 warnings.warn(
                     "Learning the degrees of freedom (`dof='auto'`) with "
                     "exaggeration=%s is not well defined: exaggeration rescales "
                     "the attractive term of the dof gradient but not the "
                     "repulsive one, so the learned value does not minimize the "
                     "KL divergence. Learn dof with `exaggeration=1`, or pass a "
-                    "fixed `dof` for exaggerated phases." % exaggeration_label,
+                    "fixed `dof` for exaggerated phases."
+                    % _format_per_iteration(exaggeration),
                     stacklevel=2,
                 )
         elif initial_dof is not None:
@@ -2592,7 +2590,11 @@ class gradient_descent:
 
         timer = utils.Timer(
             "Running optimization with exaggeration=%s, lr=%s for %d iterations..."
-            % (exaggeration_label, learning_rate_label, n_iter),
+            % (
+                _format_per_iteration(exaggeration),
+                _format_per_iteration(learning_rate),
+                n_iter,
+            ),
             verbose=verbose,
         )
         timer.__enter__()
@@ -2631,9 +2633,9 @@ class gradient_descent:
                 verbose and (iteration + 1) % eval_error_every_iter == 0
             )
 
-            if exaggeration[iteration] != current_exaggeration:
-                P *= exaggeration[iteration] / current_exaggeration
-                current_exaggeration = float(exaggeration[iteration])
+            if exaggeration_schedule[iteration] != current_exaggeration:
+                P *= exaggeration_schedule[iteration] / current_exaggeration
+                current_exaggeration = float(exaggeration_schedule[iteration])
 
             result = objective_function(
                 embedding,
@@ -2678,7 +2680,7 @@ class gradient_descent:
                     error=error,
                     dof=dof_,
                     dof_grad=dof_grad,
-                    learning_rate=float(learning_rate[iteration]),
+                    learning_rate=float(learning_rate_schedule[iteration]),
                     momentum=momentum,
                 )
                 # Continue only if all the callbacks say so
@@ -2712,7 +2714,7 @@ class gradient_descent:
 
             step = self.optimizers["embedding"].step(
                 gradient.view(np.ndarray),
-                learning_rate[iteration],
+                learning_rate_schedule[iteration],
                 momentum,
                 min_gain=min_gain,
             )

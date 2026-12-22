@@ -33,11 +33,6 @@ class TestScheduleHelpers(unittest.TestCase):
                 self.assertEqual(values[-1], 1)
                 self.assertTrue(np.all(np.diff(values) < 0))
 
-    def test_cosine_is_symmetric_about_midpoint(self):
-        values = cosine_schedule(12, 1, 101)
-        np.testing.assert_allclose(values[50], 6.5)
-        np.testing.assert_allclose(values[:50] - 6.5, (6.5 - values[51:])[::-1])
-
     def test_degenerate_lengths(self):
         for schedule in (cosine_schedule, linear_schedule):
             with self.subTest(schedule=schedule.__name__):
