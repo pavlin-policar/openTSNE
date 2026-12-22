@@ -685,6 +685,43 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
 
 
+class TestFFTGradientPointOrder(unittest.TestCase):
+    """The 1-D grid spans the embedding whichever order the points come in."""
+
+    def test_1d(self):
+        from openTSNE import _tsne
+
+        ascending = np.sort(np.random.RandomState(0).normal(0, 10, 300))
+        center = (ascending[0] + ascending[-1]) / 2
+        half_width = 1.25 * (ascending[-1] - ascending[0]) / 2
+        diff = ascending[:, None] - ascending[None]
+        q = 1 / (1 + diff ** 2)
+        force = -np.sum(q ** 2 * diff, axis=1)
+        orders = {
+            "ascending": np.arange(300),
+            "descending": np.arange(300)[::-1],
+            "largest first": np.roll(np.arange(300), 1),
+        }
+        for name, order in orders.items():
+            with self.subTest(name, kind="fit"):
+                gradient = np.zeros(300)
+                _tsne.estimate_negative_gradient_fft_1d(
+                    ascending[order], gradient, ints_in_interval=0.2
+                )
+                expected = (force / (q.sum() - 300))[order]
+                error = np.linalg.norm(gradient - expected)
+                self.assertLess(error, 1e-2 * np.linalg.norm(expected))
+
+            with self.subTest(name, kind="grid"):
+                _, bounds = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d(
+                    ascending[order], padding=0.25
+                )
+                self.assertAlmostEqual(bounds[0], center - half_width)
+                self.assertAlmostEqual(
+                    2 * bounds[-1] - bounds[-2], center + half_width
+                )
+
+
 class TestFFTGradientOutsideOfGrid(unittest.TestCase):
     """New points may start out beyond any side of the interpolation grid. By
     symmetry, points on opposite sides are pushed in opposite directions."""

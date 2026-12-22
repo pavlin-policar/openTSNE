@@ -1332,7 +1332,7 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     for i in range(n_samples):
         if embedding[i] < y_min:
             y_min = embedding[i]
-        elif embedding[i] > y_max:
+        if embedding[i] > y_max:
             y_max = embedding[i]
 
     cdef int n_boxes = <int>fmax(min_num_intervals, (y_max - y_min) / ints_in_interval)
@@ -1497,7 +1497,7 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_1d(
     for i in range(n_reference_samples):
         if reference_embedding[i] < y_min:
             y_min = reference_embedding[i]
-        elif reference_embedding[i] > y_max:
+        if reference_embedding[i] > y_max:
             y_max = reference_embedding[i]
 
     # Pad the grid on both sides, by a fraction of the embedding's half-width
