@@ -722,6 +722,41 @@ class TestFFTGradientPointOrder(unittest.TestCase):
                 )
 
 
+class TestInterpolationGridGeometry(unittest.TestCase):
+    def test_2d_grid_is_square_and_surrounds_the_embedding(self):
+        """The FFT needs equally spaced nodes, and the 2-D grid uses the same
+        spacing and number of boxes on both axes, also for embeddings that are
+        off-center and longer along one axis."""
+        from openTSNE import _tsne
+
+        rs = np.random.RandomState(0)
+        for scale, shift in [((5, 5), (0, 0)), ((20, 2), (40, -25)), ((2, 20), (-300, 7))]:
+            with self.subTest(scale=scale, shift=shift):
+                embedding = rs.normal(0, 1, (300, 2)) * scale + shift
+                _, x_bounds, y_bounds = (
+                    _tsne.prepare_negative_gradient_fft_interpolation_grid_2d(
+                        embedding, padding=0.25
+                    )
+                )
+                n_boxes = int(np.sqrt(len(x_bounds)))
+                self.assertEqual(n_boxes ** 2, len(x_bounds))
+                self.assertEqual(n_boxes ** 2, len(y_bounds))
+                # x varies along the columns and y along the rows
+                x_edges = x_bounds.reshape(n_boxes, n_boxes)[0]
+                y_edges = y_bounds.reshape(n_boxes, n_boxes)[:, 0]
+                np.testing.assert_array_equal(x_bounds, np.tile(x_edges, n_boxes))
+                np.testing.assert_array_equal(y_bounds, np.repeat(y_edges, n_boxes))
+
+                center = (embedding.max(axis=0) + embedding.min(axis=0)) / 2
+                side = 1.25 * np.ptp(embedding, axis=0).max()
+                box_width = side / n_boxes
+                np.testing.assert_allclose(np.diff(x_edges), box_width)
+                np.testing.assert_allclose(np.diff(y_edges), box_width)
+                np.testing.assert_allclose(
+                    [x_edges[0], y_edges[0]], center - side / 2
+                )
+
+
 class TestFFTGradientOutsideOfGrid(unittest.TestCase):
     """New points may start out beyond any side of the interpolation grid. By
     symmetry, points on opposite sides are pushed in opposite directions."""

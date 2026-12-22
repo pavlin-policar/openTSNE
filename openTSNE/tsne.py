@@ -1230,16 +1230,6 @@ class TSNEEmbedding(_EmbeddingArray):
                 f"`prepare_partial` and `optimize` to add points to the embedding."
             )
 
-        # Center the current embedding. An interpolation grid describes the points
-        # at the positions it was built from, so it is dropped if they move
-        center = (np.max(self, axis=0) + np.min(self, axis=0)) / 2
-        if np.any(center != 0):
-            self -= center
-            self.interp_coeffs = None
-            self.interp_dof = None
-            self.box_x_lower_bounds = None
-            self.box_y_lower_bounds = None
-
         embedding = self.prepare_partial(
             X,
             initialization=initialization,
@@ -2651,11 +2641,9 @@ class gradient_descent:
                     mask = (embedding < lower_limit) | (embedding > upper_limit)
                     np.clip(embedding, lower_limit, upper_limit, out=embedding)
                 elif embedding.shape[1] == 2:
-                    embedding -= disc_center
                     embedding, mask = utils.clip_point_to_disc(
-                        embedding, r_limit, inplace=True
+                        embedding, r_limit, inplace=True, center=disc_center
                     )
-                    embedding += disc_center
 
                 # Zero out the momentum terms for the points that hit the boundary
                 self.optimizers["embedding"].reset_momentum(mask)

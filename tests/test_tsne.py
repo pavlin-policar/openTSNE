@@ -1594,17 +1594,16 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 # Points inside of the boundary hardly move in one tiny step
                 np.testing.assert_allclose(partial[2:], start[2:], atol=1e-2)
 
-    def test_transform_after_partial_optimization(self):
-        # `transform` centers the reference, which outdates an existing grid
-        for n_components in (1, 2):
-            with self.subTest(n_components=n_components):
+    def test_transform_does_not_move_the_reference(self):
+        for n_components, method in itertools.product((1, 2), ("bh", "fft")):
+            with self.subTest(n_components=n_components, method=method):
                 reference = self.off_center_reference(n_components)
-                expected = copy.deepcopy(reference).transform(self.x_new)
-
-                reference.prepare_partial(self.x_new).optimize(1, learning_rate=1e-4)
-                self.assertIsNotNone(reference.interp_coeffs)
-                actual = reference.transform(self.x_new)
-                np.testing.assert_array_equal(actual, expected)
+                reference.gradient_descent_params["negative_gradient_method"] = method
+                before = np.array(reference)
+                first = reference.transform(self.x_new)
+                second = reference.transform(self.x_new)
+                np.testing.assert_array_equal(reference, before)
+                np.testing.assert_array_equal(first, second)
 
     def test_pickled_grid_is_reused(self):
         for n_components in (1, 2):

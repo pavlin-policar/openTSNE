@@ -23,3 +23,10 @@ class TestClipping(unittest.TestCase):
         v = np.cos(np.radians(45))
         np.testing.assert_almost_equal([[0, 1], [1, 0], [v, v]], x_clipped)
         np.testing.assert_almost_equal(mask, [0, 0, 1])
+
+    def test_circular_clip_around_center(self):
+        x = np.array([[10.3, -5.1], [15, -5], [10, -9]], dtype=np.float64)
+        x_clipped, mask = clip_point_to_disc(x, 1, center=(10, -5))
+        np.testing.assert_array_equal(x_clipped[0], x[0])
+        np.testing.assert_almost_equal([[11, -5], [10, -6]], x_clipped[1:])
+        np.testing.assert_almost_equal(mask, [0, 1, 1])

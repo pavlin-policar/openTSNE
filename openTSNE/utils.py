@@ -46,15 +46,18 @@ def is_package_installed(libname):
         return False
 
 
-def clip_point_to_disc(points, radius, inplace=False):
+def clip_point_to_disc(points, radius, inplace=False, center=(0, 0)):
+    """Move points outside of a disc to the closest point on its boundary.
+
+    Points inside of the disc are left as they are. Returns the points and a
+    mask of the ones that were moved.
+    """
     if not inplace:
         points = points.copy()
 
-    r = np.linalg.norm(points, axis=1)
-    phi = np.arctan2(points[:, 0], points[:, 1])
+    offsets = np.asarray(points) - center
+    r = np.linalg.norm(offsets, axis=1)
     mask = r > radius
-    np.clip(r, 0, radius, out=r)
-    points[:, 0] = r * np.sin(phi)
-    points[:, 1] = r * np.cos(phi)
+    points[mask] = center + offsets[mask] * (radius / r[mask])[:, None]
 
     return points, mask
