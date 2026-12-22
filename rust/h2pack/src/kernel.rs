@@ -1,5 +1,5 @@
 use crate::math::{exp, log1p};
-use crate::simd::dispatch;
+use crate::simd::{dispatch, dot};
 
 /// Points, one slice per dimension.
 pub type Points<'a, const D: usize> = [&'a [f64]; D];
@@ -173,25 +173,9 @@ fn dof_block_body<const FUSED: bool, const D: usize>(
             for (k, m) in out.iter().zip(&mut *terms) {
                 *m *= k;
             }
-            row += dot(terms, &column_weights[c * CHUNK..][..terms.len()]);
+            row += dot::<FUSED>(terms, &column_weights[c * CHUNK..][..terms.len()]);
         }
         total += row_weights[i] * row;
     }
     total
-}
-
-/// A dot product in eight running sums, which the compiler may not introduce by itself:
-/// they change the rounding.
-#[inline(always)]
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    let mut sums = [0.0; 8];
-    for (a, b) in a.iter().zip(b) {
-        for l in 0..8 {
-            sums[l] += a[l] * b[l];
-        }
-    }
-    let rest: f64 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
-    let [s0, s1, s2, s3, s4, s5, s6, s7] = sums;
-    ((s0 + s4) + (s1 + s5)) + ((s2 + s6) + (s3 + s7)) + rest
 }

@@ -8,7 +8,7 @@ pub const MIN_LEAF_WIDTH: f64 = 8e-12;
 
 /// How far apart two boxes must be for the block between them to be compressed, in widths
 /// of the smaller one: one, less what rounding may take from it.
-const SEPARATION: f64 = 0.999999;
+pub(crate) const SEPARATION: f64 = 0.999999;
 
 /// An axis-aligned box.
 #[derive(Clone, Copy, Debug, PartialEq)]

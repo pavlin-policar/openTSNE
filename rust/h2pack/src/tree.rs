@@ -37,8 +37,8 @@ pub struct Tree<const D: usize> {
     pub nodes: Vec<Node<D>>,
     /// The coordinates in tree order
     pub coords: [Vec<f64>; D],
-    /// The original index of each point in tree order
-    pub order: Vec<u32>,
+    /// See [`Tree::order`]
+    order: Vec<u32>,
     /// The nodes of each level, the root's first
     pub levels: Vec<Vec<usize>>,
     pub leaves: Vec<usize>,
@@ -99,6 +99,11 @@ impl<const D: usize> Tree<D> {
         let deeper = |&[a, b]: &[usize; 2]| nodes[a].level.max(nodes[b].level);
         let min_far_level = far.iter().map(deeper).min().unwrap_or(levels.len() - 1);
         Self { nodes, coords, order, levels, leaves, far, near, min_far_level }
+    }
+
+    /// The original index of each point in tree order.
+    pub fn order(&self) -> &[u32] {
+        &self.order
     }
 
     pub fn root(&self) -> usize {

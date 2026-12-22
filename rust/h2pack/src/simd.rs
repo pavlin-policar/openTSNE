@@ -40,3 +40,22 @@ macro_rules! dispatch {
     };
 }
 pub(crate) use dispatch;
+
+/// A dot product in eight running sums, which the compiler may not introduce by itself:
+/// they change the rounding.
+#[inline(always)]
+pub(crate) fn dot<const FUSED: bool>(a: &[f64], b: &[f64]) -> f64 {
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut sums = [0.0; 8];
+    for (a, b) in a.iter().zip(b) {
+        for l in 0..8 {
+            sums[l] = mul_add::<FUSED>(a[l], b[l], sums[l]);
+        }
+    }
+    let mut rest = 0.0;
+    for (a, b) in a_rest.iter().zip(b_rest) {
+        rest = mul_add::<FUSED>(*a, *b, rest);
+    }
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = sums;
+    ((s0 + s4) + (s1 + s5)) + ((s2 + s6) + (s3 + s7)) + rest
+}

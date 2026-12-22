@@ -27,7 +27,7 @@ fn compare<const D: usize>(name: &str, points: &[f64], settings: Settings) -> (u
     assert_eq!(tree.levels.len() - 1, sizes.max_level, "{name}");
     assert_eq!(tree.min_far_level, sizes.min_far_level, "{name}");
     assert_eq!(tree.coords.concat(), c.coords(), "{name}");
-    assert!(tree.order.iter().map(|&i| i as i32).eq(c.ints(Ints::CoordIdx).iter().copied()), "{name}");
+    assert!(tree.order().iter().map(|&i| i as i32).eq(c.ints(Ints::CoordIdx).iter().copied()), "{name}");
     assert_eq!(tree.far, pairs(c.ints(Ints::FarPairs)), "{name}");
     assert_eq!(tree.near, pairs(c.ints(Ints::NearPairs)), "{name}");
 
@@ -124,7 +124,7 @@ fn trees_do_not_depend_on_the_number_of_threads() {
     let one = build(1);
     for threads in [2, 3, 8] {
         let many = build(threads);
-        assert_eq!(one.order, many.order);
+        assert_eq!(one.order(), many.order());
         assert_eq!(one.coords, many.coords);
         assert_eq!((&one.far, &one.near), (&many.far, &many.near));
     }

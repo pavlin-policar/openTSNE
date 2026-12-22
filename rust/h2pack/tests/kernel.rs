@@ -69,8 +69,8 @@ fn distances_that_overflow_give_zero() {
         let mut block = [f64::NAN];
         let sum =
             Kernel::new(dof).block_with_dof::<2>(split(&rows), split(&columns), &[1.0], &[1.0], &mut block);
-        assert!(block[0] >= 0.0 && block[0] < 1e-300 && sum >= 0.0 && sum < 1e-20, "{dof}: {block:?} {sum}");
+        assert!((0.0..1e-300).contains(&block[0]) && (0.0..1e-20).contains(&sum), "{dof}: {block:?} {sum}");
         Kernel::new(dof).block::<2>(split(&rows), split(&columns), &mut block);
-        assert!(block[0] >= 0.0 && block[0] < 1e-300, "{dof}: {block:?}");
+        assert!((0.0..1e-300).contains(&block[0]), "{dof}: {block:?}");
     }
 }
