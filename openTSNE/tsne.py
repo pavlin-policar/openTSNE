@@ -1417,6 +1417,16 @@ class TSNEEmbedding(_EmbeddingArray):
                 "Prepare interpolation grid function returned >3 values!"
             )
 
+    def _interpolation_grid_ball(self):
+        """The center and radius of the largest ball inside the interpolation grid:
+        the whole grid in 1-D, a disc in 2-D."""
+        bounds = [self.box_x_lower_bounds, self.box_y_lower_bounds][:self.shape[1]]
+        lower = np.array([b[0] for b in bounds])
+        # The grid is equally wide along each dimension
+        box_width = bounds[0][1] - bounds[0][0]
+        radius = (bounds[0][-1] + box_width - lower[0]) / 2
+        return lower + radius, radius
+
     # Sentinel marking the start of openTSNE-specific pickle state. The
     # numpy ndarray pickle state is a tuple of opaque values, so we append a
     # single tagged dict as the last element. This lets us evolve the schema
@@ -2481,15 +2491,7 @@ class gradient_descent:
             and reference_embedding.box_x_lower_bounds is not None
         )
         if should_limit_range:
-            # The largest ball that fits into the grid, which is equally wide along
-            # each dimension: the whole interval in 1-D, a disc in 2-D
-            grid_bounds = [reference_embedding.box_x_lower_bounds]
-            if embedding.shape[1] == 2:
-                grid_bounds.append(reference_embedding.box_y_lower_bounds)
-            x_bounds = grid_bounds[0]
-            box_width = x_bounds[1] - x_bounds[0]
-            clip_radius = (x_bounds[-1] + box_width - x_bounds[0]) / 2
-            clip_center = np.array([b[0] for b in grid_bounds]) + clip_radius
+            clip_center, clip_radius = reference_embedding._interpolation_grid_ball()
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2544,7 +2546,7 @@ class gradient_descent:
         # New points may start anywhere, but the interpolation is only valid on the
         # grid, so limit them before the first gradient as well
         if should_limit_range:
-            _, clipped = utils.clip_points_to_ball(
+            _, clipped = utils.clip_to_ball(
                 embedding, clip_radius, inplace=True, center=clip_center
             )
             self.optimizers["embedding"].reset_momentum(clipped)
@@ -2647,7 +2649,7 @@ class gradient_descent:
             # Limit any new points to the range of the interpolation grid, and zero
             # out the momentum terms for the points that hit the boundary
             if should_limit_range:
-                _, clipped = utils.clip_points_to_ball(
+                _, clipped = utils.clip_to_ball(
                     embedding, clip_radius, inplace=True, center=clip_center
                 )
                 self.optimizers["embedding"].reset_momentum(clipped)

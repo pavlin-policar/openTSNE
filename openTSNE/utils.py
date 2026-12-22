@@ -46,7 +46,7 @@ def is_package_installed(libname):
         return False
 
 
-def clip_points_to_ball(points, radius, inplace=False, center=0):
+def clip_to_ball(points, radius, inplace=False, center=0):
     """Move points outside of a ball to the closest point on its boundary.
 
     The ball has as many dimensions as the points: an interval in 1-D, a disc in
