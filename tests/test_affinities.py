@@ -8,6 +8,8 @@ from unittest.mock import patch
 import numpy as np
 import scipy.sparse as sp
 from scipy.spatial.distance import squareform, pdist
+from scipy.special import logsumexp, softmax
+from scipy.stats import entropy
 from sklearn import datasets
 from sklearn.model_selection import train_test_split
 
@@ -318,6 +320,24 @@ class TestMultiscale(unittest.TestCase):
         ms = MultiscaleMixture(self.x, perplexities=perplexity)
         self.assertEqual(ms.perplexities, 30)
         self.assertEqual(ms.effective_perplexities_, [30])
+
+    def test_perplexity_of_concentrated_distances(self):
+        # In high dimensions the neighbor distances are large and nearly equal
+        x = np.random.default_rng(0).normal(size=(200, 1000))
+        perplexities = [10, 30]
+        aff = MultiscaleMixture(x, perplexities=perplexities, symmetrize=False)
+        neighbors, distances = aff.knn_index.build()
+
+        # Rebuild the kernels in log space from the fitted bandwidths
+        sigmas = aff.sigmas_[:, None, :]
+        log_kernels = -((distances[:, :, None] / sigmas) ** 2) / 2
+        achieved = np.exp(entropy(softmax(log_kernels, axis=1), axis=1))
+        np.testing.assert_allclose(achieved, np.tile(perplexities, (200, 1)), rtol=1e-6)
+
+        mixture = softmax(logsumexp(log_kernels - np.log(sigmas), axis=2), axis=1)
+        np.testing.assert_allclose(
+            np.take_along_axis(aff.P.toarray(), neighbors, axis=1), mixture / 200
+        )
 
     def test_multiscale_mixture_resets_bounds_across_scales(self):
         rng = np.random.default_rng(0)

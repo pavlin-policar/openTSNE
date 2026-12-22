@@ -109,22 +109,27 @@ cpdef tuple compute_gaussian_perplexity(
         double[:] desired_entropies = np.log(desired_perplexities)
 
         double min_tau, max_tau, sum_Pi, sum_PiDj, entropy, entropy_diff, sqrt_tau
+        double sqdist, min_sqdist, smallest_tau, scale_factor
 
     if num_threads < 1:
         num_threads = 1
 
     for i in prange(n_samples, nogil=True, schedule="guided", num_threads=num_threads):
         n_found = 0
+        min_sqdist = INFINITY
         for j in range(k_neighbors):
             if isinf(distances[i, j]):
                 continue
             n_found = n_found + 1
+            min_sqdist = fmin(min_sqdist, distances[i, j] ** 2)
         if n_found == 0:
             for h in range(n_scales):
                 tau[i, h] = NAN
             continue
 
-        # For every scale find a precision tau that fits the perplexity
+        # For every scale find a precision tau that fits the perplexity. The
+        # squared distances are taken relative to the nearest neighbor, which
+        # leaves the entropy unchanged and keeps the kernel from underflowing
         for h in range(n_scales):
             min_tau, max_tau = -INFINITY, INFINITY
             for iteration in range(max_iter):
@@ -134,14 +139,15 @@ cpdef tuple compute_gaussian_perplexity(
                 for j in range(k_neighbors):
                     if isinf(distances[i, j]):
                         continue
-                    multiscale_P[i, h, j] = sqrt_tau * exp(-distances[i, j] ** 2 * tau[i, h] * 0.5)
+                    sqdist = distances[i, j] ** 2 - min_sqdist
+                    multiscale_P[i, h, j] = sqrt_tau * exp(-sqdist * tau[i, h] * 0.5)
                     sum_Pi = sum_Pi + multiscale_P[i, h, j]
-                sum_Pi = sum_Pi + EPSILON
 
                 for j in range(k_neighbors):
                     if isinf(distances[i, j]):
                         continue
-                    sum_PiDj = sum_PiDj + multiscale_P[i, h, j] / sum_Pi * distances[i, j] ** 2
+                    sqdist = distances[i, j] ** 2 - min_sqdist
+                    sum_PiDj = sum_PiDj + multiscale_P[i, h, j] / sum_Pi * sqdist
 
                 entropy = tau[i, h] * 0.5 * sum_PiDj + log(sum_Pi) - log(tau[i, h]) * 0.5
                 entropy_diff = entropy - desired_entropies[h]
@@ -166,6 +172,17 @@ cpdef tuple compute_gaussian_perplexity(
                         tau[i, h] /= 2
                     else:
                         tau[i, h] = (tau[i, h] + min_tau) * 0.5
+
+        # Each kernel was computed relative to the nearest neighbor, which
+        # scales it by a factor that depends on its precision. Bring all scales
+        # to the factor of the widest one before adding them up
+        smallest_tau = tau[i, 0]
+        for h in range(1, n_scales):
+            smallest_tau = fmin(smallest_tau, tau[i, h])
+        for h in range(n_scales):
+            scale_factor = exp(-(tau[i, h] - smallest_tau) * min_sqdist * 0.5)
+            for j in range(k_neighbors):
+                multiscale_P[i, h, j] *= scale_factor
 
         # Get the probability of the mixture of Gaussians with different precisions
         sum_Pi = 0
