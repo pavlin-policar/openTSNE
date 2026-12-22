@@ -1230,8 +1230,15 @@ class TSNEEmbedding(_EmbeddingArray):
                 f"`prepare_partial` and `optimize` to add points to the embedding."
             )
 
-        # Center the current embedding
-        self -= (np.max(self, axis=0) + np.min(self, axis=0)) / 2
+        # Center the current embedding. An interpolation grid describes the points
+        # at the positions it was built from, so it is dropped if they move
+        center = (np.max(self, axis=0) + np.min(self, axis=0)) / 2
+        if np.any(center != 0):
+            self -= center
+            self.interp_coeffs = None
+            self.interp_dof = None
+            self.box_x_lower_bounds = None
+            self.box_y_lower_bounds = None
 
         embedding = self.prepare_partial(
             X,
@@ -1391,9 +1398,6 @@ class TSNEEmbedding(_EmbeddingArray):
         """
         if dof is None:
             dof = self.dof_
-
-        # Center embedding into our grid
-        self -= (np.max(self, axis=0) + np.min(self, axis=0)) / 2
 
         if self.shape[1] == 1:
             f = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d
@@ -2488,6 +2492,13 @@ class gradient_descent:
                 should_limit_range = True
                 lower_limit = reference_embedding.box_x_lower_bounds[0]
                 upper_limit = reference_embedding.box_x_lower_bounds[-1]
+                if embedding.shape[1] == 2:
+                    # The largest disc that fits into the square grid
+                    x_bounds = reference_embedding.box_x_lower_bounds
+                    y_bounds = reference_embedding.box_y_lower_bounds
+                    box_width = x_bounds[1] - x_bounds[0]
+                    r_limit = (x_bounds[-1] + box_width - x_bounds[0]) / 2
+                    disc_center = np.array([x_bounds[0], y_bounds[0]]) + r_limit
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2640,10 +2651,11 @@ class gradient_descent:
                     mask = (embedding < lower_limit) | (embedding > upper_limit)
                     np.clip(embedding, lower_limit, upper_limit, out=embedding)
                 elif embedding.shape[1] == 2:
-                    r_limit = max(abs(lower_limit), abs(upper_limit))
+                    embedding -= disc_center
                     embedding, mask = utils.clip_point_to_disc(
                         embedding, r_limit, inplace=True
                     )
+                    embedding += disc_center
 
                 # Zero out the momentum terms for the points that hit the boundary
                 self.optimizers["embedding"].reset_momentum(mask)

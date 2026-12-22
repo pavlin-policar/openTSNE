@@ -1,5 +1,6 @@
 import copy
 import inspect
+import itertools
 import logging
 import pickle
 import unittest
@@ -1501,3 +1502,123 @@ class TestTransformInitializationWithMissingNeighbors(unittest.TestCase):
             for n, d in zip(self.neighbors, self.distances)
         ]
         np.testing.assert_allclose(result, expected)
+
+
+class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
+    """New points are placed relative to the reference embedding, so optimizing
+    them with FFT must not move the reference, wherever it lies."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.RandomState(0)
+        cls.x = np.vstack([rng.normal(0, 1, (250, 5)), rng.normal(6, 1, (50, 5))])
+        cls.x_new = cls.x[::30] + 0.01
+        cls.embeddings = {
+            n_components: TSNE(
+                n_components=n_components,
+                early_exaggeration_iter=25,
+                n_iter=75,
+                negative_gradient_method="fft",
+                random_state=0,
+            ).fit(cls.x)
+            for n_components in (1, 2)
+        }
+
+    def off_center_reference(self, n_components):
+        reference = copy.deepcopy(self.embeddings[n_components])
+        reference += np.array([40, -25])[:n_components]
+        return reference
+
+    @staticmethod
+    def exact_gradient(partial, reference, dof):
+        """The gradient of the new points from all-pairs sums."""
+        diff = np.asarray(partial)[:, None] - np.asarray(reference)[None]
+        q = 1 / (1 + np.sum(diff ** 2, axis=2) / dof)
+        kernel = q ** dof
+        repulsion = kernel * q / kernel.sum(axis=1, keepdims=True)
+        attraction = partial.P.toarray() * q
+        return np.sum((attraction - repulsion)[:, :, None] * diff, axis=1)
+
+    def test_reference_does_not_move(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                before = np.array(reference)
+                partial = reference.prepare_partial(self.x_new)
+                partial.optimize(1, learning_rate=1e-4, negative_gradient_method="fft")
+                np.testing.assert_array_equal(reference, before)
+
+    def test_gradient_matches_all_pairs_sums(self):
+        for n_components, dof in itertools.product((1, 2), (1, 0.7)):
+            with self.subTest(n_components=n_components, dof=dof):
+                reference = self.off_center_reference(n_components)
+                partial = reference.prepare_partial(self.x_new, dof=dof)
+                expected = self.exact_gradient(partial, reference, dof)
+
+                states = []
+                partial.optimize(
+                    1,
+                    learning_rate=1e-4,
+                    negative_gradient_method="fft",
+                    callbacks=lambda state: states.append(state),
+                    callbacks_every_iters=1,
+                )
+                error = np.linalg.norm(states[0].gradient - expected)
+                self.assertLess(error, 1e-2 * np.linalg.norm(expected))
+
+    def test_boundary_surrounds_the_reference(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                points = np.asarray(reference)
+                center = (points.max(axis=0) + points.min(axis=0)) / 2
+                radius = 1.25 * np.ptp(points, axis=0).max() / 2
+
+                start = np.array(reference.prepare_partial(self.x_new))
+                start[0] = center + 1e3
+                start[1] = center - 1e3
+                partial = reference.prepare_partial(self.x_new, initialization=start)
+                partial = partial.optimize(
+                    1, learning_rate=1e-4, negative_gradient_method="fft"
+                )
+
+                direction = np.ones(n_components) / np.sqrt(n_components)
+                # In 1-D, the upper limit is the lower bound of the last box
+                atol = 1.5 if n_components == 1 else 1e-8
+                np.testing.assert_allclose(
+                    partial[0], center + radius * direction, atol=atol
+                )
+                np.testing.assert_allclose(
+                    partial[1], center - radius * direction, atol=1e-8
+                )
+                # Points inside of the boundary hardly move in one tiny step
+                np.testing.assert_allclose(partial[2:], start[2:], atol=1e-2)
+
+    def test_transform_after_partial_optimization(self):
+        # `transform` centers the reference, which outdates an existing grid
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                expected = copy.deepcopy(reference).transform(self.x_new)
+
+                reference.prepare_partial(self.x_new).optimize(1, learning_rate=1e-4)
+                self.assertIsNotNone(reference.interp_coeffs)
+                actual = reference.transform(self.x_new)
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_pickled_grid_is_reused(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                expected = reference.prepare_partial(self.x_new).optimize(
+                    5, learning_rate=0.1
+                )
+                loaded = pickle.loads(pickle.dumps(reference))
+                with patch.object(
+                    TSNEEmbedding, "prepare_interpolation_grid"
+                ) as prepare_grid:
+                    actual = loaded.prepare_partial(self.x_new).optimize(
+                        5, learning_rate=0.1
+                    )
+                prepare_grid.assert_not_called()
+                np.testing.assert_array_equal(actual, expected)
