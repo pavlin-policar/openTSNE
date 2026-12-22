@@ -156,36 +156,49 @@ pub(crate) struct Staircase<T> {
     entries: Vec<T>,
 }
 
-impl<T: Real> Staircase<T> {
-    /// Leaves out what is smaller than `limit`, where the shape allows it: for square blocks of
-    /// a panel's height as a whole, so that the transpose of a square matrix has the transposed
-    /// shape.
-    pub(crate) fn new(rows: usize, columns: usize, limit: f64, entry: impl Fn(usize, usize) -> f64) -> Self {
-        let width = |start: usize| {
-            let row = |i: usize| {
-                (0..columns)
-                    .rev()
-                    .find(|&j| entry(i, j).abs() > limit)
-                    .map_or(0, |j| (j + 1).next_multiple_of(ROWS).min(columns))
-            };
-            (start..(start + ROWS).min(rows)).map(row).max().unwrap_or(0)
+/// Which entries of a square matrix a [`Staircase`] has.
+#[derive(Debug)]
+pub(crate) struct Shape {
+    size: usize,
+    widths: Vec<usize>,
+}
+
+impl Shape {
+    /// Leaves out what is smaller than `limit`, where the shape allows it: for square blocks of a
+    /// panel's height as a whole, so that the transpose of a matrix has the transposed shape.
+    pub(crate) fn new(entries: &[f64], size: usize, limit: f64) -> Self {
+        let width = |row: &[f64]| {
+            let last = row.iter().rposition(|v| v.abs() > limit);
+            last.map_or(0, |j| (j + 1).next_multiple_of(ROWS).min(size))
         };
-        let mut widths: Vec<usize> = (0..rows).step_by(ROWS).map(width).collect();
+        let mut widths: Vec<usize> = entries
+            .chunks(ROWS * size.max(1))
+            .map(|rows| rows.chunks_exact(size).map(width).max().unwrap_or(0))
+            .collect();
         for i in (1..widths.len()).rev() {
             widths[i - 1] = widths[i - 1].max(widths[i]);
         }
         widths.truncate(widths.iter().position(|&width| width == 0).unwrap_or(widths.len()));
-        let mut entries = Vec::with_capacity(ROWS * widths.iter().sum::<usize>());
-        for (panel, &width) in widths.iter().enumerate() {
+        Self { size, widths }
+    }
+
+    /// The matrix with these entries.
+    pub(crate) fn staircase<T: Real>(&self, entry: impl Fn(usize, usize) -> f64) -> Staircase<T> {
+        let mut entries = Vec::with_capacity(ROWS * self.widths.iter().sum::<usize>());
+        for (panel, &width) in self.widths.iter().enumerate() {
             for j in 0..width {
-                let row =
-                    |i| if panel * ROWS + i < rows { T::of(entry(panel * ROWS + i, j)) } else { T::ZERO };
+                let row = |i: usize| {
+                    let i = panel * ROWS + i;
+                    if i < self.size { T::of(entry(i, j)) } else { T::ZERO }
+                };
                 entries.extend_from_slice(&array::from_fn::<T, ROWS, _>(row));
             }
         }
-        Self { rows, columns, widths, entries }
+        Staircase { rows: self.size, columns: self.size, widths: self.widths.clone(), entries }
     }
+}
 
+impl<T: Real> Staircase<T> {
     /// The number of entries that a product takes
     pub(crate) fn size(&self) -> usize {
         self.entries.len()
@@ -369,21 +382,41 @@ mod tests {
                 let mut y = vec![T::ONE; 3 * rows];
                 Panels::<T>::transposed(columns, rows, &transposed).add_product::<3>(&x, shift, &mut y);
                 assert_eq!(y, expected);
-
-                // The same entries, but 0 to the right of a diagonal
-                let step = |i: usize, j: usize| {
-                    if 2 * j + i < 2 * columns { a[i * columns + j].wide() } else { 0.0 }
-                };
-                let square: Vec<T> =
-                    (0..rows * columns).map(|e| T::of(step(e / columns, e % columns))).collect();
-                let [mut y, mut expected] = [vec![T::ONE; 3 * rows], vec![T::ONE; 3 * rows]];
-                let staircase = Staircase::<T>::new(rows, columns, 0.0, step);
-                staircase.add_product::<3>(&x, shift, &mut y);
-                Panels::<T>::new(rows, columns, &square).add_product::<3>(&x, shift, &mut expected);
-                assert_eq!(y, expected);
-                assert!(staircase.size() <= rows.next_multiple_of(ROWS) * columns);
             }
         }
+    }
+
+    fn check_staircase<T: Real>() {
+        for size in [1, 7, 8, 9, 25, 40] {
+            // 0 to the right of a diagonal, except for what is too small to be taken
+            let small = 1e-3;
+            let entry = |i: usize, j: usize| {
+                let v = ((i * 7 + j * 13) % 11) as f64 - 5.0;
+                if 2 * j + i < size { v } else { 0.0 }
+            };
+            let entries: Vec<f64> = (0..size * size)
+                .map(|e| if e % 7 == 3 { small } else { entry(e / size, e % size) })
+                .collect();
+            let shape = Shape::new(&entries, size, small);
+            let staircase = shape.staircase::<T>(entry);
+            assert!(
+                staircase.size() <= size.next_multiple_of(ROWS) * size
+                    && (size < 40 || staircase.size() < 1000)
+            );
+            let x: Vec<T> = (0..3 * size).map(|i| T::of((i % 5) as f64 - 2.0)).collect();
+            let shift = [0.0, 2.0, -1.0].map(T::of);
+            let [mut y, mut expected] = [vec![T::ONE; 3 * size], vec![T::ONE; 3 * size]];
+            staircase.add_product::<3>(&x, shift, &mut y);
+            let all: Vec<f64> = (0..size * size).map(|e| entry(e / size, e % size)).collect();
+            Panels::<T>::new(size, size, &all).add_product::<3>(&x, shift, &mut expected);
+            assert_eq!(y, expected);
+        }
+    }
+
+    #[test]
+    fn staircases_have_all_that_is_not_negligible() {
+        check_staircase::<f64>();
+        check_staircase::<f32>();
     }
 
     #[test]

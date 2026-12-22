@@ -10,6 +10,7 @@
 use std::any::{Any, TypeId};
 use std::array;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::decomposition::{decompose, skeleton};
@@ -36,10 +37,31 @@ const SOURCE_MARGIN: f64 = 0.1;
 /// up to hundreds of megabytes, and a fit that learns the degrees of freedom needs new ones for
 /// each layout.
 const KEPT: u64 = 3;
+/// Kernels share bases with that of the nearest of these many degrees of freedom to a factor of
+/// two. They only have to be bases, and those of neighbors are as good.
+const STEPS_OF_DOF: f64 = 16.0;
 
+/// What boxes of a level share for a kernel.
 #[derive(Debug)]
 pub(crate) struct Level<T, const D: usize> {
+    fit: Arc<Fit<T, D>>,
     kernel: Kernel,
+    /// K, and M with `with_dof`, between the modes of two boxes, by the number of their offset.
+    /// Empty if not asked for
+    blocks: Vec<[Staircase<T>; 2]>,
+}
+
+impl<T, const D: usize> Deref for Level<T, D> {
+    type Target = Fit<T, D>;
+
+    fn deref(&self) -> &Fit<T, D> {
+        &self.fit
+    }
+}
+
+/// The bases of boxes of a level, for all kernels of about the same degrees of freedom.
+#[derive(Debug)]
+pub(crate) struct Fit<T, const D: usize> {
     width: f64,
     /// Polynomials in each dimension
     pub(crate) order: usize,
@@ -60,10 +82,9 @@ pub(crate) struct Level<T, const D: usize> {
     children: OnceLock<Vec<Step<T>>>,
     /// From and to the polynomials of the children
     family: OnceLock<Family<T>>,
+    /// Only if asked for
+    in_modes: Option<Modes<D>>,
     pub(crate) modes: Combinations<T>,
-    /// K, and M with `with_dof`, between the modes of two boxes, by the number of their offset.
-    /// Empty if not asked for, and so are the modes
-    blocks: Vec<[Staircase<T>; 2]>,
 }
 
 /// The basis of a node at the skeleton of a child, one row for each place of that.
@@ -124,6 +145,7 @@ impl<'a, const D: usize> Transfers<'a, D> {
 }
 
 type Key = (TypeId, usize, u64, u64, [bool; 2], i32);
+/// A `Level` or a `Fit`, or sources
 type Kept = Result<Arc<dyn Any + Send + Sync>, Arc<Vec<Vec<f64>>>>;
 /// How many layouts have asked for levels, and the levels, each with the last to use it
 type Levels = (u64, HashMap<Key, (u64, Kept)>);
@@ -158,30 +180,55 @@ impl<T: Real, const D: usize> Level<T, D> {
         exponent: i32,
     ) -> Result<Arc<Self>, Arc<Vec<Vec<f64>>>> {
         let flags = [with_dof, with_blocks];
-        let key = (TypeId::of::<T>(), D, kernel.dof().to_bits(), tolerance.to_bits(), flags, exponent);
-        let find = || {
-            let mut levels = levels();
-            let (now, levels) = levels.get_or_insert_default();
-            let (used, level) = levels.get_mut(&key)?;
-            *used = *now;
-            Some(level.clone())
+        let key = |of: TypeId, kernel: Kernel| {
+            (of, D, kernel.dof().to_bits(), tolerance.to_bits(), flags, exponent)
         };
-        // Not built under the lock: a thread waiting for it could be one that this needs. Two
-        // threads that both get here build the same level
-        let level = find().unwrap_or_else(|| {
-            let width = 2f64.powi(exponent);
-            let level = match Self::new(kernel, tolerance, with_dof, with_blocks, width) {
-                Some(level) => Ok(Arc::new(level) as Arc<dyn Any + Send + Sync>),
-                None => Err(Arc::new(selected_sources::<D>(kernel, tolerance, with_dof, width).to_vec())),
-            };
-            let mut levels = levels();
-            let (now, levels) = levels.get_or_insert_default();
-            levels.entry(key).or_insert((*now, level)).1.clone()
-        });
-        level.map(|level| level.downcast().expect("the key has the type"))
+        let width = 2f64.powi(exponent);
+        kept(key(TypeId::of::<Self>(), kernel), || {
+            let steps = (kernel.dof().log2() * STEPS_OF_DOF).round();
+            let shared = Kernel::new((steps / STEPS_OF_DOF).exp2());
+            let fit = kept(key(TypeId::of::<Fit<T, D>>(), shared), || {
+                Fit::<T, D>::new(shared, tolerance, with_dof, with_blocks, width).ok_or_else(|| {
+                    Arc::new(selected_sources::<D>(shared, tolerance, with_dof, width).to_vec())
+                })
+            })?;
+            let blocks = fit.in_modes.as_ref().map(|modes| modes.blocks(kernel, tolerance, with_dof, width));
+            Ok(Self { fit, kernel, blocks: blocks.unwrap_or_default() })
+        })
     }
 
-    fn new(kernel: Kernel, tolerance: f64, with_dof: bool, with_blocks: bool, width: f64) -> Option<Self> {
+    /// K and M between the modes of two boxes, one row for each mode of the first. M is empty unless
+    /// the level has it. `offset` is the center of the first box less that of the second.
+    pub(crate) fn block(&self, offset: [f64; D]) -> &[Staircase<T>; 2] {
+        &self.blocks[offset_steps(offset, self.width).1]
+    }
+}
+
+/// What has been kept for a key, or this.
+fn kept<V: Send + Sync + 'static>(
+    key: Key,
+    new: impl FnOnce() -> Result<V, Arc<Vec<Vec<f64>>>>,
+) -> Result<Arc<V>, Arc<Vec<Vec<f64>>>> {
+    let find = || {
+        let mut levels = levels();
+        let (now, levels) = levels.get_or_insert_default();
+        let (used, level) = levels.get_mut(&key)?;
+        *used = *now;
+        Some(level.clone())
+    };
+    // Not built under the lock: a thread waiting for it could be one that this needs. Two threads
+    // that both get here build the same
+    let level = find().unwrap_or_else(|| {
+        let level = new().map(|level| Arc::new(level) as Arc<dyn Any + Send + Sync>);
+        let mut levels = levels();
+        let (now, levels) = levels.get_or_insert_default();
+        levels.entry(key).or_insert((*now, level)).1.clone()
+    });
+    level.map(|level| level.downcast().expect("the key has the type"))
+}
+
+impl<T: Real, const D: usize> Fit<T, D> {
+    fn new(kernel: Kernel, tolerance: f64, with_dof: bool, with_modes: bool, width: f64) -> Option<Self> {
         let half = 0.5 * width;
         let sources = sources::<D>(tolerance).map(|x| x.iter().map(|v| v * half).collect::<Vec<_>>());
         // The mirror images of a source, in the axes and the diagonals, have those of its
@@ -243,16 +290,10 @@ impl<T: Real, const D: usize> Level<T, D> {
             let basis = coefficients(&grid, &degrees, &selected.basis, rank);
             let skeleton: [Vec<f64>; D] =
                 array::from_fn(|d| selected.skeleton.iter().map(|&i| nodes[d][i]).collect());
-            let (modes, blocks) = if with_blocks {
-                let modes = Modes::new(kernel, tolerance, with_dof, width, &degrees);
-                (modes.combinations(), modes.blocks(kernel, tolerance, with_dof, width, &degrees))
-            } else {
-                Default::default()
-            };
+            let modes = with_modes.then(|| Modes::new(kernel, tolerance, with_dof, width, &degrees));
             return Some(Self {
-                modes,
-                blocks,
-                kernel,
+                modes: modes.as_ref().map(Modes::combinations).unwrap_or_default(),
+                in_modes: modes,
                 width,
                 order,
                 degrees,
@@ -296,12 +337,6 @@ impl<T: Real, const D: usize> Level<T, D> {
     /// What takes the moments of boxes of the next level to one of this level, and fields back.
     pub(crate) fn family(&self, next: &Self) -> &Family<T> {
         self.family.get_or_init(|| Family::new::<D>([next.order, self.order]))
-    }
-
-    /// K and M between the modes of two boxes, one row for each mode of the first. M is empty unless
-    /// the level has it. `offset` is the center of the first box less that of the second.
-    pub(crate) fn block(&self, offset: [f64; D]) -> &[Staircase<T>; 2] {
-        &self.blocks[offset_steps(offset, self.width).1]
     }
 
     /// The coefficients of a box at its skeleton from its moments, in a column for each of `N`.

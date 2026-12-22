@@ -76,6 +76,17 @@ fn repulsions_are_those_of_all_pairs() {
     }
 }
 
+/// Bases are made for some degrees of freedom and serve those between them.
+#[test]
+fn kernels_with_the_bases_of_others() {
+    for steps in [-24.5f64, -0.5, 0.49, 20.5] {
+        let dof = (steps / 16.0).exp2();
+        check(&points::<2>(1, 4000, 20.0), dof, 1e-3, true, 1e-3);
+        check(&points::<3>(2, 4000, 8.0), dof, 1e-3, true, 1e-3);
+        check(&points::<3>(3, 4000, 2.0), dof, 1e-5, true, 1e-5);
+    }
+}
+
 #[test]
 fn layouts_of_any_extent() {
     for extent in [1e-9, 1e-3, 1e3, 1e6, 1e12] {

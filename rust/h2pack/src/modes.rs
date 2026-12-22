@@ -20,9 +20,9 @@ use rayon::prelude::*;
 use crate::kernel::Kernel;
 use crate::level::{LARGEST_OFFSET, OFFSETS};
 use crate::moments::Columns;
-use crate::panels::Staircase;
+use crate::panels::{Shape, Staircase};
 use crate::real::Real;
-use crate::simd::{Four, Simd, dispatch};
+use crate::simd::{Four, Simd, dispatch, dot, dot_product};
 
 /// Terms of the series of the kernel in each dimension. The nearest boxes are a width apart: the
 /// terms fall by a factor of 3.7 each at least.
@@ -280,11 +280,20 @@ fn eigenvectors(matrix: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
 /// The modes of a level.
 #[derive(Debug)]
 pub(crate) struct Modes<const D: usize> {
-    /// Each a combination of the products of one parity: its number, and the coefficients of all
-    /// products of that parity
-    modes: Vec<(usize, Vec<f64>)>,
-    /// The products of each parity
-    products: Vec<Vec<usize>>,
+    degrees: Vec<[u8; D]>,
+    /// By the number of a parity
+    parities: Vec<Parity>,
+    /// The parity of each mode
+    parity: Vec<usize>,
+}
+
+/// The modes that combine the products of one parity.
+#[derive(Debug)]
+struct Parity {
+    products: Vec<usize>,
+    modes: Vec<usize>,
+    /// Row-major, one row for each mode, one column for each product
+    vectors: Vec<f64>,
 }
 
 impl<const D: usize> Modes<D> {
@@ -326,7 +335,7 @@ impl<const D: usize> Modes<D> {
                     let rows: Vec<&[f64]> = products.iter().map(|&i| &a[i * n..][..n]).collect();
                     for (i, a) in rows.iter().enumerate() {
                         for (j, b) in rows[..=i].iter().enumerate() {
-                            let product = crate::simd::dot_product(a, b) * weight / (limit * limit);
+                            let product = dot_product(a, b) * weight / (limit * limit);
                             sums[i * products.len() + j] += product;
                             if i != j {
                                 sums[j * products.len() + i] += product;
@@ -366,28 +375,37 @@ impl<const D: usize> Modes<D> {
         };
         let mut modes: Vec<_> = (0..1 << D).into_par_iter().flat_map_iter(of_parity).collect();
         modes.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Self { modes: modes.into_iter().map(|(_, mode)| mode).collect(), products }
+        let parity: Vec<usize> = modes.iter().map(|(_, (parity, _))| *parity).collect();
+        let parities = products.into_iter().enumerate().map(|(i, products)| {
+            let of_parity = || modes.iter().enumerate().filter(move |(_, (_, (parity, _)))| *parity == i);
+            Parity {
+                products,
+                modes: of_parity().map(|(mode, _)| mode).collect(),
+                vectors: of_parity().flat_map(|(_, (_, (_, vector)))| vector.iter().copied()).collect(),
+            }
+        });
+        Self { degrees: degrees.degrees.to_vec(), parities: parities.collect(), parity }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.modes.len()
+        self.parity.len()
     }
 
     /// What takes moments to modes, and modes to fields.
     pub(crate) fn combinations<T: Real>(&self) -> Combinations<T> {
         let mut groups = Vec::new();
-        for (parity, products) in self.products.iter().enumerate() {
-            let of_parity: Vec<usize> = (0..self.len()).filter(|&i| self.modes[i].0 == parity).collect();
-            for modes in of_parity.chunks(GROUP) {
-                let entries = (0..products.len())
-                    .map(|i| {
-                        array::from_fn(|g| T::of(modes.get(g).map_or(0.0, |&mode| self.modes[mode].1[i])))
-                    })
-                    .collect();
-                groups.push(Group { modes: modes.to_vec(), products: products.clone(), entries });
+        for Parity { products, modes, vectors } in &self.parities {
+            let n = products.len();
+            for (modes, vectors) in modes.chunks(GROUP).zip(vectors.chunks(GROUP * n.max(1))) {
+                let entry = |g: usize, i: usize| T::of(vectors.get(g * n + i).copied().unwrap_or(0.0));
+                groups.push(Group {
+                    modes: modes.to_vec(),
+                    products: products.clone(),
+                    entries: (0..n).map(|i| array::from_fn(|g| entry(g, i))).collect(),
+                });
             }
         }
-        Combinations { modes: self.len(), products: self.products.iter().map(Vec::len).sum(), groups }
+        Combinations { modes: self.len(), products: self.degrees.len(), groups }
     }
 
     /// K, and M with `with_dof`, between two boxes of this width in modes, by the number of their
@@ -398,17 +416,15 @@ impl<const D: usize> Modes<D> {
         tolerance: f64,
         with_dof: bool,
         width: f64,
-        degrees: &[[u8; D]],
     ) -> Vec<[Staircase<T>; 2]> {
-        let degrees = Degrees::new(degrees);
-        let (n, size) = (degrees.degrees.len(), self.len());
+        let degrees = Degrees::new(&self.degrees);
         let differences = Differences::new(degrees.order);
         let firsts = first_offsets::<D>();
-        let series = series(kernel, width, with_dof, &firsts);
-        let firsts_entries: Vec<Vec<Entries>> = series
-            .par_iter()
-            .map(|series| series.iter().map(|s| entries(&degrees, &differences, s)).collect())
-            .collect();
+        let of_first = |series: &Vec<Vec<f64>>| -> Vec<Entries> {
+            series.iter().map(|series| entries(&degrees, &differences, series)).collect()
+        };
+        let firsts_entries: Vec<_> =
+            series(kernel, width, with_dof, &firsts).par_iter().map(of_first).collect();
 
         let of_offset = |offset: [i32; D]| -> Vec<(usize, [Staircase<T>; 2])> {
             let order = descending(offset);
@@ -417,53 +433,25 @@ impl<const D: usize> Modes<D> {
             // The polynomial with degree k[d] in dimension d has degree k[order[d]] in dimension d
             // of the first offset
             let exchanged = degrees.exchanged(order);
+            let mut matrices = firsts_entries[first].iter().map(|a| self.in_modes(a, &exchanged));
+            let matrices = [matrices.next(), matrices.next()];
             let limits = limits(kernel, tolerance, width, offset);
-            let in_modes: Vec<Vec<f64>> = firsts_entries[first]
-                .iter()
-                .map(|a| {
-                    let mut half = vec![0.0; size * n];
-                    for ((parity, vector), row) in self.modes.iter().zip(half.chunks_exact_mut(n)) {
-                        for (&k, v) in self.products[*parity].iter().zip(vector) {
-                            let from = &a[exchanged[k] * n..][..n];
-                            row.iter_mut().zip(from).for_each(|(row, a)| *row += v * a);
-                        }
-                    }
-                    let entry = |i: usize, j: usize| -> f64 {
-                        let (parity, vector) = &self.modes[j];
-                        let row = &half[i * n..][..n];
-                        self.products[*parity].iter().zip(vector).map(|(&l, v)| row[exchanged[l]] * v).sum()
-                    };
-                    // The opposite offset has the transpose. This takes it exactly: the forces
-                    // between two boxes have to cancel each other. Σ K r² has them times the
-                    // coordinates, which can be large
-                    let is_odd = |i: usize| self.modes[i].0.count_ones() % 2 == 1;
-                    let mut a: Vec<f64> = (0..size * size).map(|i| entry(i / size, i % size)).collect();
-                    for i in 0..size {
-                        for j in 0..i {
-                            let v = a[j * size + i];
-                            a[i * size + j] = if is_odd(i) != is_odd(j) { -v } else { v };
-                        }
-                    }
-                    a
-                })
-                .collect();
+            let shapes: [_; 2] =
+                array::from_fn(|i| matrices[i].as_ref().map(|a| Shape::new(a, self.len(), limits[i])));
             let mirrored = (0..1 << D).filter(|signs| (0..D).all(|d| signs >> d & 1 == 0 || offset[d] != 0));
-            mirrored
-                .map(|signs: usize| {
-                    let steps: [i32; D] =
-                        array::from_fn(|d| if signs >> d & 1 == 1 { -offset[d] } else { offset[d] });
-                    let is_odd: Vec<bool> =
-                        self.modes.iter().map(|(parity, _)| (parity & signs).count_ones() % 2 == 1).collect();
-                    let block = |which: usize| {
-                        let Some(a) = in_modes.get(which) else { return Staircase::default() };
-                        Staircase::new(size, size, limits[which], |i, j| {
-                            let v = a[i * size + j];
-                            if is_odd[i] != is_odd[j] { -v } else { v }
-                        })
-                    };
-                    (offset_index(steps), [block(0), block(1)])
-                })
-                .collect()
+            let of_signs = |signs: usize| {
+                let sign = |v: i32, d: usize| if signs >> d & 1 == 1 { -v } else { v };
+                let odd: Vec<bool> = self.parity.iter().map(|p| (p & signs).count_ones() % 2 == 1).collect();
+                let block = |i: usize| match (&matrices[i], &shapes[i]) {
+                    (Some(a), Some(shape)) => shape.staircase(|i, j| {
+                        let v = a[i * self.len() + j];
+                        if odd[i] != odd[j] { -v } else { v }
+                    }),
+                    _ => Staircase::default(),
+                };
+                (offset_index::<D>(array::from_fn(|d| sign(offset[d], d))), [block(0), block(1)])
+            };
+            mirrored.map(of_signs).collect()
         };
         let built: Vec<_> = positive_offsets::<D>().into_par_iter().flat_map_iter(of_offset).collect();
         let mut blocks: Vec<[Staircase<T>; 2]> =
@@ -472,6 +460,65 @@ impl<const D: usize> Modes<D> {
             blocks[index] = block;
         }
         blocks
+    }
+
+    /// The matrix of an offset in modes, row-major, from that of one of the first offsets.
+    /// `exchanged` has the products of the latter that those of the former are.
+    fn in_modes(&self, a: &Entries, exchanged: &[usize]) -> Vec<f64> {
+        let (n, size) = (self.degrees.len(), self.len());
+        let mut out = vec![0.0; size * size];
+        let (mut part, mut half, mut product) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, rows) in self.parities.iter().enumerate() {
+            for columns in &self.parities[i..] {
+                if rows.modes.is_empty() || columns.modes.is_empty() {
+                    continue;
+                }
+                part.clear();
+                for &l in &columns.products {
+                    let l = exchanged[l];
+                    part.extend(rows.products.iter().map(|&k| a[exchanged[k] * n + l]));
+                }
+                products_of_rows(&rows.vectors, &part, rows.products.len(), &mut half);
+                products_of_rows(&half, &columns.vectors, columns.products.len(), &mut product);
+                for (&i, row) in rows.modes.iter().zip(product.chunks_exact(columns.modes.len())) {
+                    for (&j, v) in columns.modes.iter().zip(row) {
+                        out[i * size + j] = *v;
+                    }
+                }
+            }
+        }
+        // The opposite offset has the transpose. This takes it exactly: the forces between two
+        // boxes have to cancel each other. Σ K r² has them times the coordinates, which can be large
+        for i in 0..size {
+            for j in 0..size {
+                let is_done = (self.parity[i], i) <= (self.parity[j], j);
+                if !is_done {
+                    let differ = (self.parity[i] ^ self.parity[j]).count_ones() % 2 == 1;
+                    let v = out[j * size + i];
+                    out[i * size + j] = if differ { -v } else { v };
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The product of each row of `a` and each of `b`, all of length `n`.
+fn products_of_rows(a: &[f64], b: &[f64], n: usize, out: &mut Vec<f64>) {
+    out.clear();
+    out.resize(a.len() / n * (b.len() / n), 0.0);
+    all_products(a, b, n, out);
+}
+
+dispatch! {
+    fn all_products<f64:>(a: &[f64], b: &[f64], n: usize, out: &mut [f64]) = all_products_body
+}
+#[inline(always)]
+fn all_products_body<S: Simd<Real = f64>>(a: &[f64], b: &[f64], n: usize, out: &mut [f64]) {
+    for (a, out) in a.chunks_exact(n).zip(out.chunks_exact_mut(b.len() / n)) {
+        for (b, out) in b.chunks_exact(n).zip(out) {
+            *out = dot::<S>(a, b);
+        }
     }
 }
 
