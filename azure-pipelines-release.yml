@@ -101,6 +101,11 @@ jobs:
           CIBW_BUILD: $(ciwb.build)
           CIBW_ARCHS: $(ciwb.archs)
           CIBW_BUILD_VERBOSITY: 1
+          # The H2 extension needs a Rust toolchain. The macOS and Windows images have one. A
+          # universal2 wheel needs both targets, and Linux wheels are built in a container
+          CIBW_BEFORE_ALL_MACOS: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          CIBW_BEFORE_ALL_LINUX: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          CIBW_ENVIRONMENT_LINUX: PATH="$HOME/.cargo/bin:$PATH"
 
       # Since Python automatically adds `cwd` to `sys.path`, it's important we remove the local folder
       # containing our code from the working directory. Otherwise, the tests will use the local copy
@@ -135,6 +140,10 @@ jobs:
 
       - bash: pip freeze -v
         displayName: 'List packages'
+
+      # openTSNE builds without the H2 extension where Rust is missing, and its tests skip
+      - bash: python -c "import openTSNE._h2"
+        displayName: 'Check that the H2 extension was built'
 
       - script: pytest -v
         timeoutInMinutes: 15
@@ -196,6 +205,10 @@ jobs:
 
       - bash: pip freeze -v
         displayName: 'List packages'
+
+      # openTSNE builds without the H2 extension where Rust is missing, and its tests skip
+      - bash: python -c "import openTSNE._h2"
+        displayName: 'Check that the H2 extension was built'
 
       - script: pytest -v
         timeoutInMinutes: 15

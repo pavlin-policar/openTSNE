@@ -55,7 +55,9 @@ If you wish to install openTSNE from source, please run
 
 in the root directory to install the appropriate dependencies and compile the necessary binary files.
 
-Please note that openTSNE requires a C/C++ compiler to be available on the system.
+Please note that openTSNE requires a C/C++ compiler to be available on the system. With a `Rust toolchain
+<https://rustup.rs>`__ (1.89 or newer), it also builds the H2 approximation
+(``negative_gradient_method="h2"``), and leaves it out otherwise.
 
 In order for openTSNE to utilize multiple threads, the C/C++ compiler
 must support ``OpenMP``. In practice, almost all compilers
