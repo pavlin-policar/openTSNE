@@ -277,7 +277,7 @@ static void H2P_tree_set_po_idx(H2P_tree_node_p node, H2P_partition_vars_p part_
 //   coord_s         : Index of the first point in this box
 //   coord_e         : Index of the last point in this box
 //   pt_dim          : Dimension of point coordinate
-//   xpt_dim         : Dimension of extended point coordinate (for RPY)
+//   xpt_dim         : Dimension of extended point coordinate (== pt_dim)
 //   n_point         : Total number of points
 //   max_leaf_size   : Maximum box size for leaf nodes
 //   max_leaf_points : Maximum number of points for leaf nodes
@@ -297,7 +297,7 @@ static void H2P_tree_set_po_idx(H2P_tree_node_p node, H2P_partition_vars_p part_
 // outside a parallel region. Sorting the points of a node is a stable bucket sort whatever
 // the number of threads, and the nodes are indexed afterwards in one serial traversal, so
 // the result does not depend on the number of threads.
-H2P_tree_node_p H2P_bisection_partition_points(
+static H2P_tree_node_p H2P_bisection_partition_points(
     int level, int coord_s, int coord_e, const int pt_dim, const int xpt_dim, const int n_point,
     const DTYPE max_leaf_size, const int max_leaf_points, DTYPE *enbox,
     DTYPE *coord, DTYPE *coord_tmp, int *coord_idx, int *coord_idx_tmp,
@@ -400,7 +400,7 @@ H2P_tree_node_p H2P_bisection_partition_points(
 //   node   : Current node of linked list H2 tree
 // Output parameter:
 //   h2pack : H2Pack structure with H2 tree partitioning in arrays
-void H2P_tree_to_array(H2P_tree_node_p node, H2Pack_p h2pack)
+static void H2P_tree_to_array(H2P_tree_node_p node, H2Pack_p h2pack)
 {
     int pt_dim    = h2pack->pt_dim;
     int pt_dim2   = pt_dim * 2;
@@ -556,115 +556,6 @@ void H2P_calc_reduced_adm_pairs(H2Pack_p h2pack, const DTYPE alpha, const int n0
     }  // End of "if (n0 == n1)"
 }
 
-// Calculate the inadmissible node list for each node, required by HSS construction
-// Input parameter:
-//   h2pack : H2Pack structure with H2 tree partitioning in arrays
-// Output parameter:
-//   h2pack : H2Pack structure with calculated node inadmissible lists
-void H2P_calc_node_inadm_lists(H2Pack_p h2pack)
-{
-    int   pt_dim        = h2pack->pt_dim;
-    int   max_neighbor  = h2pack->max_neighbor;
-    int   n_node        = h2pack->n_node;
-    int   max_level     = h2pack->max_level;
-    int   min_adm_level = h2pack->HSS_min_adm_level;
-    int   n_leaf_node   = h2pack->n_leaf_node;
-    int   *leaf_nodes   = h2pack->height_nodes;
-    int   *node_level   = h2pack->node_level;
-    int   *level_n_node = h2pack->level_n_node;
-    int   *level_nodes  = h2pack->level_nodes;
-    DTYPE *enbox        = h2pack->enbox;
-
-    H2P_int_vec_p target_list;
-    H2P_int_vec_init(&target_list, 2 * n_leaf_node);
-    int *node_inadm_lists = (int*) malloc(sizeof(int) * n_node * max_neighbor);
-    int *node_n_r_inadm   = (int*) malloc(sizeof(int) * n_node);
-    ASSERT_PRINTF(
-        node_inadm_lists != NULL && node_n_r_inadm != NULL,
-        "Failed to allocate node inadmissible list array of size %d", n_node * max_neighbor
-    );
-    memset(node_n_r_inadm, 0, sizeof(int) * n_node);
-
-    for (int i = max_level; i >= min_adm_level; i--)
-    {
-        // 1. Prepare target node list of this level
-        target_list->length = 0;
-        int *level_i_nodes = level_nodes + i * n_leaf_node;
-        // (1) All nodes on this level
-        for (int j = 0; j < level_n_node[i]; j++)
-            H2P_int_vec_push_back(target_list, level_i_nodes[j]);
-        // (2) All leaf nodes higher than this level
-        for (int j = 0; j < n_leaf_node; j++)
-        {
-            int leaf_j = leaf_nodes[j];
-            if (node_level[leaf_j] < i)
-                H2P_int_vec_push_back(target_list, leaf_j);
-        }
-
-        // 2. Find H2 inadmissible nodes in the target node list
-        for (int j = 0; j < level_n_node[i]; j++)
-        {
-            int node = level_i_nodes[j];
-            DTYPE *node_enbox = enbox + node * 2 * pt_dim;
-            int *node_inadm_list = node_inadm_lists + node * max_neighbor;
-            int n_r_inadm = 0;
-            for (int k = 0; k < target_list->length; k++)
-            {
-                int target_k = target_list->data[k];
-                DTYPE *target_enbox = enbox + target_k * 2 * pt_dim;
-                int is_H2_adm  = H2P_check_box_admissible(node_enbox, target_enbox, pt_dim, ALPHA_H2);
-                int is_HSS_adm = H2P_check_box_admissible(node_enbox, target_enbox, pt_dim, ALPHA_HSS);
-                if (is_H2_adm == 0 && is_HSS_adm == 1 && target_k != node)
-                {
-                    node_inadm_list[n_r_inadm] = target_k;
-                    n_r_inadm++;
-                }
-                node_n_r_inadm[node] = n_r_inadm;
-            }
-        }  // End of j loop
-    }  // End of i loop
-
-    h2pack->node_inadm_lists = node_inadm_lists;
-    h2pack->node_n_r_inadm   = node_n_r_inadm;
-    H2P_int_vec_destroy(&target_list);
-}
-
-// Calculate reduced (in)admissible pairs for HSS
-void H2P_HSS_calc_adm_inadm_pairs(H2Pack_p h2pack)
-{
-    H2P_partition_vars_p part_vars;
-    H2P_partition_vars_init(&part_vars);
-
-    // Calculate reduced HSS (in)admissible pairs
-    int H2_min_adm_level = h2pack->min_adm_level;
-    h2pack->min_adm_level = 0;
-    part_vars->min_adm_level = h2pack->max_level;
-    H2P_calc_reduced_adm_pairs(h2pack, ALPHA_HSS, h2pack->root_idx, h2pack->root_idx, part_vars);
-    h2pack->min_adm_level     = H2_min_adm_level;
-    h2pack->HSS_min_adm_level = part_vars->min_adm_level;
-    ASSERT_PRINTF(h2pack->HSS_min_adm_level == 1, "HSS matrix minimal admissible level should be 1!\n");
-
-    // Copy reduced HSS (in)admissible pairs from H2P_int_vec to h2pack arrays
-    h2pack->HSS_n_r_inadm_pair = part_vars->r_inadm_pairs->length / 2;
-    h2pack->HSS_n_r_adm_pair   = part_vars->r_adm_pairs->length   / 2;
-    size_t HSS_r_inadm_pairs_msize = sizeof(int) * h2pack->HSS_n_r_inadm_pair * 2;
-    size_t HSS_r_adm_pairs_msize   = sizeof(int) * h2pack->HSS_n_r_adm_pair   * 2;
-    h2pack->HSS_r_inadm_pairs = (int*) malloc(HSS_r_inadm_pairs_msize);
-    h2pack->HSS_r_adm_pairs   = (int*) malloc(HSS_r_adm_pairs_msize);
-    ASSERT_PRINTF(
-        h2pack->HSS_r_inadm_pairs != NULL && h2pack->HSS_r_adm_pairs != NULL,
-        "Failed to allocate arrays of size %d and %d for HSS (in)admissible pairs\n",
-        h2pack->HSS_n_r_inadm_pair * 2, h2pack->HSS_n_r_adm_pair   * 2
-    );
-    memcpy(h2pack->HSS_r_inadm_pairs, part_vars->r_inadm_pairs->data, HSS_r_inadm_pairs_msize);
-    memcpy(h2pack->HSS_r_adm_pairs,   part_vars->r_adm_pairs->data,   HSS_r_adm_pairs_msize);
-
-    // Calculate inadmissible node list for each node
-    H2P_calc_node_inadm_lists(h2pack);
-
-    H2P_partition_vars_destroy(&part_vars);
-}
-
 // Partition points for a H2 tree
 void H2P_partition_points(
     H2Pack_p h2pack, const int n_point, const DTYPE *coord,
@@ -673,9 +564,6 @@ void H2P_partition_points(
 {
     const int pt_dim  = h2pack->pt_dim;
     const int xpt_dim = h2pack->xpt_dim;
-    double st, et;
-
-    st = get_wtime_sec();
 
     H2P_partition_vars_p part_vars;
     H2P_partition_vars_init(&part_vars);
@@ -691,13 +579,11 @@ void H2P_partition_points(
     h2pack->max_leaf_size   = max_leaf_size;
     h2pack->coord_idx       = (int*)   malloc(sizeof(int)   * n_point);
     h2pack->coord           = (DTYPE*) malloc(sizeof(DTYPE) * n_point * xpt_dim);
-    h2pack->coord0          = (DTYPE*) malloc(sizeof(DTYPE) * n_point * xpt_dim);
     ASSERT_PRINTF(
-        h2pack->coord != NULL && h2pack->coord0 != NULL && h2pack->coord_idx != NULL,
+        h2pack->coord != NULL && h2pack->coord_idx != NULL,
         "Failed to allocate matrix of size %d * %d for storing point coordinates\n", xpt_dim, n_point
     );
     memcpy(h2pack->coord,  coord, sizeof(DTYPE) * n_point * xpt_dim);
-    memcpy(h2pack->coord0, coord, sizeof(DTYPE) * n_point * xpt_dim);
     for (int i = 0; i < n_point; i++) h2pack->coord_idx[i] = i;
 
     // 2. Partition points for H2 tree using linked list
@@ -758,26 +644,14 @@ void H2P_partition_points(
     h2pack->parent[h2pack->root_idx] = -1;  // Root node doesn't have parent
     H2P_tree_node_destroy(&root);  // We don't need the linked list H2 tree anymore
 
-    // In H2ERI, mat_cluster and krnl_mat_size will be set outside and we don't need xT, yT
-    if (h2pack->is_H2ERI == 0)
+    for (int i = 0; i < n_node; i++)
     {
-        for (int i = 0; i < n_node; i++)
-        {
-            int i20 = i * 2;
-            int i21 = i * 2 + 1;
-            h2pack->mat_cluster[i20] = h2pack->krnl_dim * h2pack->pt_cluster[i20];
-            h2pack->mat_cluster[i21] = h2pack->krnl_dim * (h2pack->pt_cluster[i21] + 1) - 1;
-        }
-        h2pack->krnl_mat_size = h2pack->krnl_dim * h2pack->n_point;
-        h2pack->xT    = (DTYPE*) malloc(sizeof(DTYPE) * h2pack->krnl_mat_size);
-        h2pack->yT    = (DTYPE*) malloc(sizeof(DTYPE) * h2pack->krnl_mat_size);
-        h2pack->pmt_x = (DTYPE*) malloc(sizeof(DTYPE) * h2pack->krnl_mat_size);
-        h2pack->pmt_y = (DTYPE*) malloc(sizeof(DTYPE) * h2pack->krnl_mat_size);
-        ASSERT_PRINTF(
-            h2pack->xT != NULL && h2pack->yT != NULL && h2pack->pmt_x != NULL && h2pack->pmt_y != NULL,
-            "Failed to allocate working arrays of size %d for matvec\n", 4 * h2pack->krnl_mat_size
-        );
+        int i20 = i * 2;
+        int i21 = i * 2 + 1;
+        h2pack->mat_cluster[i20] = h2pack->krnl_dim * h2pack->pt_cluster[i20];
+        h2pack->mat_cluster[i21] = h2pack->krnl_dim * (h2pack->pt_cluster[i21] + 1) - 1;
     }
+    h2pack->krnl_mat_size = h2pack->krnl_dim * h2pack->n_point;
 
     // 4. Calculate reduced (in)admissible pairs
     // h2pack->min_adm_level can be set manually to restrict the minimal admissible level
@@ -806,7 +680,7 @@ void H2P_partition_points(
     h2pack->tb = (H2P_thread_buf_p*) malloc(sizeof(H2P_thread_buf_p) * h2pack->n_thread);
     ASSERT_PRINTF(h2pack->tb != NULL, "Failed to allocate %d thread buffers\n", h2pack->n_thread);
     for (int i = 0; i < h2pack->n_thread; i++)
-        H2P_thread_buf_init(&h2pack->tb[i], h2pack->krnl_mat_size);
+        H2P_thread_buf_init(&h2pack->tb[i]);
 
     // 7. Construct a DAG_task_queue for H2P_build_H2_UJ_proxy
     int min_adm_level  = h2pack->min_adm_level;
@@ -829,11 +703,5 @@ void H2P_partition_points(
     free(DAG_src_ptr);
     free(DAG_dst_idx);
 
-    // 8: Optional: calculate reduced (in)admissible pairs for HSS
-    if (h2pack->is_HSS == 1) H2P_HSS_calc_adm_inadm_pairs(h2pack);
-
     H2P_partition_vars_destroy(&part_vars);
-
-    et = get_wtime_sec();
-    h2pack->timers[PT_TIMER_IDX] = et - st;
 }

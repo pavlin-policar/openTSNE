@@ -431,28 +431,14 @@ def h2_extension():
     if os.name != "posix" or os.environ.get("OPENTSNE_NO_H2"):
         return None
     root = Path("openTSNE/dependencies/h2pack")
-    includes = [str(root)]
-    libraries = ["m"]
-    link_args = []
-    if platform.system() == "Darwin":
-        link_args = ["-framework", "Accelerate"]
-        if not has_c_library("Accelerate/Accelerate", extra_postargs=link_args):
-            return None
-    else:
-        for dirs in ([], ["/usr/include/openblas"]):
-            if has_c_library("cblas", include_dirs=dirs, libraries=["openblas"]):
-                includes.extend(dirs)
-                libraries.append("openblas")
-                break
-        else:
-            return None
     return Extension(
         "openTSNE._h2",
         ["openTSNE/_h2.pyx", *sorted(str(path) for path in root.rglob("*.c"))],
-        depends=sorted(str(path) for path in root.rglob("*.h")),
-        include_dirs=includes,
-        libraries=libraries,
-        extra_link_args=link_args,
+        depends=["openTSNE/_h2_kernels.h", *sorted(str(path) for path in root.rglob("*.h"))],
+        include_dirs=["openTSNE", str(root)],
+        libraries=["m"] if os.name == "posix" else [],
+        # Array versions of log and exp, part of macOS
+        extra_link_args=["-framework", "Accelerate"] if platform.system() == "Darwin" else [],
         language="c",
     )
 

@@ -111,14 +111,6 @@ static inline void H2P_int_vec_push_back(H2P_int_vec_p int_vec, int value)
 //   dst_vec : Destination H2P_int_vec structure
 void H2P_int_vec_concatenate(H2P_int_vec_p dst_vec, H2P_int_vec_p src_vec);
 
-// Gather elements in an H2P_int_vec to another H2P_int_vec
-// Input parameters:
-//   src_vec : Source H2P_int_vec structure
-//   idx     : Indices of elements to be gathered
-// Output parameter:
-//   dst_vec : Destination H2P_int_vec structure
-void H2P_int_vec_gather(H2P_int_vec_p src_vec, H2P_int_vec_p idx, H2P_int_vec_p dst_vec);
-
 // ------------------------------------------------------------------------------ //
 
 
@@ -191,19 +183,12 @@ static inline void H2P_dense_mat_resize(H2P_dense_mat_p mat, const int nrow, con
     mat->ld   = ncol;
     if (new_size > mat->size)
     {
-        free_aligned(mat->data);
-        mat->data = (DTYPE*) malloc_aligned(sizeof(DTYPE) * new_size, 64);
+        free(mat->data);
+        mat->data = (DTYPE*) malloc(sizeof(DTYPE) * new_size);
         ASSERT_PRINTF(mat->data != NULL, "Failed to reallocate %d * %d dense matrix\n", nrow, ncol);
         mat->size = new_size;
     }
 }
-
-// Copy the data in an H2P_dense_mat structure to another H2P_dense_mat structure
-// Input parameter:
-//   src_mat : Source H2P_dense_mat
-// Output parameter:
-//   dst_mat : Destination H2P_dense_mat
-void H2P_dense_mat_copy(H2P_dense_mat_p src_mat, H2P_dense_mat_p dst_mat);
 
 // Permute rows in an H2P_dense_mat structure
 // WARNING: This function DOES NOT perform sanity check!
@@ -215,16 +200,6 @@ void H2P_dense_mat_copy(H2P_dense_mat_p src_mat, H2P_dense_mat_p dst_mat);
 //   mat : H2P_dense_mat structure with permuted row
 void H2P_dense_mat_permute_rows(H2P_dense_mat_p mat, const int *p);
 
-// Select rows in an H2P_dense_mat structure
-// WARNING: This function DOES NOT perform sanity check!
-// Input parameters:
-//   mat     : H2P_dense_mat structure to be selected
-//   row_idx : Row index array, sorted in ascending order. The i-th row in the
-//             new matrix is the row_idx->data[i]-th row in the original matrix
-// Output parameter:
-//   mat : H2P_dense_mat structure with selected rows
-void H2P_dense_mat_select_rows(H2P_dense_mat_p mat, H2P_int_vec_p row_idx);
-
 // Select columns in an H2P_dense_mat structure
 // WARNING: This function DOES NOT perform sanity check!
 // Input parameters:
@@ -235,70 +210,25 @@ void H2P_dense_mat_select_rows(H2P_dense_mat_p mat, H2P_int_vec_p row_idx);
 //   mat : H2P_dense_mat structure with selected columns
 void H2P_dense_mat_select_columns(H2P_dense_mat_p mat, H2P_int_vec_p col_idx);
 
-// Normalize columns in an H2P_dense_mat structure
-// Input parameters:
-//   mat     : H2P_dense_mat structure to be normalized columns
-//   workbuf : H2P_dense_mat structure as working buffer
-// Output parameter:
-//   mat     : H2P_dense_mat structure with normalized columns
-void H2P_dense_mat_normalize_columns(H2P_dense_mat_p mat, H2P_dense_mat_p workbuf);
-
-// Perform GEMM C := alpha * op(A) * op(B) + beta * C
-// Input parameters:
-//   alpha, beta    : Scaling factors
-//   transA, transB : If A / B need to be transposed
-//   A, B           : Source matrices
-// Output parameter:
-//   C : Result matrix, need to be properly resized before entering if beta != 0
-void H2P_dense_mat_gemm(
-    const DTYPE alpha, const DTYPE beta, const int transA, const int transB,
-    H2P_dense_mat_p A, H2P_dense_mat_p B, H2P_dense_mat_p C
-);
-
-// Create a block diagonal matrix created by aligning the input matrices along the diagonal
-// Input parameters:
-//   mats : Size unknown, candidate H2P_dense_mat_t matrices
-//   idx  : Size unknown, indices of the input matrices in the candidate set
-// Output parameter:
-//   new_mat : The result matrix
-void H2P_dense_mat_blkdiag(H2P_dense_mat_p *mats, H2P_int_vec_p idx, H2P_dense_mat_p new_mat);
-
-// Vertically concatenates the input matrices
-// Input / output parameters are the same as H2P_dense_mat_blkdiag()
-void H2P_dense_mat_vertcat(H2P_dense_mat_p *mats, H2P_int_vec_p idx, H2P_dense_mat_p new_mat);
-
-// Horizontally concatenates the input matrices
-// Input / output parameters are the same as H2P_dense_mat_blkdiag()
-void H2P_dense_mat_horzcat(H2P_dense_mat_p *mats, H2P_int_vec_p idx, H2P_dense_mat_p new_mat);
-
-// Print an H2P_dense_mat structure, for debugging
-// Input parameter:
-//   mat : H2P_dense_mat structure to be printed
-void H2P_dense_mat_print(H2P_dense_mat_p mat);
-
 // ------------------------------------------------------------------------------ //
 
 
-// ================ Thread-local buffer used in build and matvec ================ //
+// ================ Thread-local buffer used in the build ===================== //
 
 struct H2P_thread_buf
 {
-    H2P_int_vec_p   idx0;   // H2P_build_H2_UJ_proxy, H2P_build_HSS_UJ_hybrid
-    H2P_int_vec_p   idx1;   // H2P_build_H2_UJ_proxy, H2P_build_HSS_UJ_hybrid
-    H2P_dense_mat_p mat0;   // H2P_build_H2_UJ_proxy, H2P_build_HSS_UJ_hybrid
-    H2P_dense_mat_p mat1;   // H2P_build_H2_UJ_proxy, H2P_build_HSS_UJ_hybrid, H2P_matvec
-    H2P_dense_mat_p mat2;   // H2P_build_HSS_UJ_hybrid
-    DTYPE  *y;              // Used in H2P_matvec
-    double timer;           // Used for profiling
+    H2P_int_vec_p   idx0;   // H2P_build_H2_UJ_proxy
+    H2P_int_vec_p   idx1;   // H2P_build_H2_UJ_proxy
+    H2P_dense_mat_p mat0;   // H2P_build_H2_UJ_proxy
+    H2P_dense_mat_p mat1;   // H2P_build_H2_UJ_proxy
+    H2P_dense_mat_p mat2;   // H2P_build_H2_UJ_proxy
 };
 typedef struct H2P_thread_buf* H2P_thread_buf_p;
 
 // Initialize an H2P_thread_buf structure
-// Input parameter:
-//   krnl_mat_size : Size of the kernel matrix
 // Output parameter:
 //   thread_buf_ : Initialized H2P_thread_buf structure
-void H2P_thread_buf_init(H2P_thread_buf_p *thread_buf_, const int krnl_mat_size);
+void H2P_thread_buf_init(H2P_thread_buf_p *thread_buf_);
 
 // Destroy an H2P_thread_buf structure
 // Input parameter:

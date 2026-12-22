@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-// Hierarchical point partitioning for H2 / HSS construction
+// Hierarchical point partitioning for H2 construction
 // Input parameters:
 //   h2pack          : H2Pack structure initialized using H2P_init()
 //   n_point         : Number of points for the kernel matrix
@@ -23,13 +23,6 @@ void H2P_partition_points(
     H2Pack_p h2pack, const int n_point, const DTYPE *coord,
     int max_leaf_points, DTYPE max_leaf_size
 );
-
-// Calculate reduced (in)admissible pairs for HSS
-// Input parameter:
-//   h2pack : H2Pack structure after calling H2P_partition_points()
-// Output parameter:
-//   h2pack : H2Pack structure with reduced (in)admissible pairs for HSS
-void H2P_HSS_calc_adm_inadm_pairs(H2Pack_p h2pack);
 
 #ifdef __cplusplus
 }

@@ -88,7 +88,7 @@ class TestSelection(unittest.TestCase):
 class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
         # On these normal layouts, relative force and Z errors were below
-        # 0.0006. Leave room for different proxy selections across BLAS builds.
+        # 0.0006. Leave room for different proxy selections across platforms.
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
             evaluator = _h2.H2Repulsion(d, dof)
             for n in (1999, 2100):

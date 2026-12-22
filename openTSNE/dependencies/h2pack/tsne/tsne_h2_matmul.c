@@ -21,11 +21,9 @@
 //
 // Just-in-time blocks. t-SNE uses each H2 matrix for exactly one such product (the
 // repulsive force is then reused until the next rebuild), so storing the B and D blocks
-// means writing ~2 GB (500K points) to memory during the build only to stream it back
-// once. When the matrix was built with BD_JIT = 1 the blocks are not stored: each one is
-// evaluated here into a small per-thread buffer that stays in cache and is applied at
-// once. Same kernel routine, same block layout and same apply kernels as the stored
-// path, so the product is the same.
+// would mean writing ~2 GB (500K points) to memory during the build only to stream it back
+// once. Each block is evaluated here into a small per-thread buffer that stays in cache and
+// is applied at once.
 
 #include <stdlib.h>
 #include <string.h>
@@ -214,7 +212,7 @@ MM_INLINE DTYPE mm_eval(
     return 0;
 }
 
-// B block of admissible pair i, evaluated as in H2P_build_B_AOT()
+// B block of admissible pair i, of the skeleton points on its two sides
 MM_INLINE DTYPE mm_eval_B(
     H2Pack_p h2, const tsne_h2_second_fptr second, const int node0, const int node1,
     const int lvl0, const int lvl1, DTYPE *Bi, const DTYPE *w0, const DTYPE *w1
@@ -234,7 +232,7 @@ MM_INLINE DTYPE mm_eval_B(
     }
 }
 
-// D block of the point clusters of node0 x node1, evaluated as in H2P_build_D_AOT()
+// D block of the point clusters of node0 x node1
 MM_INLINE DTYPE mm_eval_D(
     H2Pack_p h2, const tsne_h2_second_fptr second, const int node0, const int node1,
     DTYPE *Di, const DTYPE *w0, const DTYPE *w1
@@ -263,13 +261,12 @@ static void mm_split(const int n_blk, const int n_part, const int *nrow, const i
 }
 
 // Y (n x nv) = W * X (n x nv); X[c] / Y[c] point to the length-n column c, in the
-// caller's original point order. Returns 0 on success, -1 if this H2 matrix is not
-// supported (caller falls back to H2P_matvec).
+// caller's original point order. Returns 0 on success, -1 on failure.
 //
 // With skip_diag != 0 the diagonal of W is left out: Y = (W - diag(W)) * X. The diagonal
 // of a kernel matrix can be many orders of magnitude larger than the rest of its row, and
 // a caller that subtracts it from the finished product has already lost the digits of the
-// rest. Needs a matrix built with BD_JIT = 1.
+// rest.
 //
 // With second != NULL, *second_sum receives x^T M x for the first column x of X and a
 // second kernel M on the same points, from the same sweep over the blocks: `second`
@@ -277,16 +274,14 @@ static void mm_split(const int n_blk, const int n_part, const int *nrow, const i
 // of the same block of M, so that whatever the two kernels share is computed once. In
 // the far field M is taken in the bases of W, M(X_i, X_j) ~ U_i M(J_i, J_j) U_j^T, which
 // the weights of the upward pass turn into a sum over the skeleton points; in the near
-// field it is exact. The diagonal of M is included. Needs a matrix built with BD_JIT = 1.
+// field it is exact. The diagonal of M is included.
 int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *const *Y,
                    const int skip_diag, const tsne_h2_second_fptr second, DTYPE *second_sum,
                    void **ws_)
 {
-    if (h2 == NULL || h2->is_HSS != 0 || h2->krnl_dim != 1) return -1;
-    const int jit = (h2->BD_JIT != 0);
-    if (jit && (h2->krnl_eval == NULL || h2->J_coord == NULL)) return -1;
-    if (skip_diag && !jit) return -1;
-    if (second != NULL && (!jit || second_sum == NULL)) return -1;
+    if (h2 == NULL || h2->krnl_dim != 1) return -1;
+    if (h2->krnl_eval == NULL || h2->J_coord == NULL) return -1;
+    if (second != NULL && second_sum == NULL) return -1;
 
     const int n            = h2->krnl_mat_size;
     const int n_node       = h2->n_node;
@@ -322,19 +317,17 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         size_t acc = 0;
         for (int i = 0; i < n_node; i++) { off[i] = acc; acc += (size_t)nv * U[i]->ncol; }
     }
-    // Largest block a thread has to hold in JIT mode
+    // Largest block a thread has to hold
     size_t blk_max = 0;
-    if (jit) {
-        for (int i = 0; i < n_adm; i++) {
-            const size_t sz = (size_t)h2->B_nrow[i] * h2->B_ncol[i];
-            if (sz > blk_max) blk_max = sz;
-        }
-        for (int i = 0; i < n_leaf + n_inadm; i++) {
-            const size_t sz = (size_t)h2->D_nrow[i] * h2->D_ncol[i];
-            if (sz > blk_max) blk_max = sz;
-        }
+    for (int i = 0; i < n_adm; i++) {
+        const size_t sz = (size_t)h2->B_nrow[i] * h2->B_ncol[i];
+        if (sz > blk_max) blk_max = sz;
     }
-    int jit_failed = 0;
+    for (int i = 0; i < n_leaf + n_inadm; i++) {
+        const size_t sz = (size_t)h2->D_nrow[i] * h2->D_ncol[i];
+        if (sz > blk_max) blk_max = sz;
+    }
+    int alloc_failed = 0;
 
     // The far-field and near-field sweeps add every block into an accumulator, and the
     // order of those additions decides the rounding of the result. Upstream gave each
@@ -363,13 +356,10 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
 
     #pragma omp parallel num_threads(n_thread)
     {
-        DTYPE *blk = NULL;
-        if (jit) {
-            blk = (DTYPE*)malloc(sizeof(DTYPE) * (blk_max + 1));
-            if (blk == NULL) {
-                #pragma omp atomic write
-                jit_failed = 1;
-            }
+        DTYPE *blk = (DTYPE*)malloc(sizeof(DTYPE) * (blk_max + 1));
+        if (blk == NULL) {
+            #pragma omp atomic write
+            alloc_failed = 1;
         }
 
         // 1. Permute the input into H2Pack's tree order; clear the accumulators
@@ -423,19 +413,14 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
             for (int i = adm_bound[part]; i < adm_bound[part + 1]; i++) {
                 const int node0 = adm_pairs[2 * i], node1 = adm_pairs[2 * i + 1];
                 const int lvl0 = node_level[node0], lvl1 = node_level[node1];
-                const DTYPE *B;
-                if (jit) {
-                    if (blk == NULL) continue;
-                    // The first column's weights on either side: the coefficients of the
-                    // upward pass, or the entries themselves where a side is uncompressed.
-                    // A pair stands for its block and the transpose
-                    const DTYPE *w0 = lvl0 >= lvl1 ? y0 + off[node0] : xp + mat_cluster[2 * node0];
-                    const DTYPE *w1 = lvl0 <= lvl1 ? y0 + off[node1] : xp + mat_cluster[2 * node1];
-                    second_acc += 2 * mm_eval_B(h2, second, node0, node1, lvl0, lvl1, blk, w0, w1);
-                    B = blk;
-                } else {
-                    B = h2->B_data + h2->B_ptr[i];
-                }
+                if (blk == NULL) continue;
+                // The first column's weights on either side: the coefficients of the
+                // upward pass, or the entries themselves where a side is uncompressed.
+                // A pair stands for its block and the transpose
+                const DTYPE *w0 = lvl0 >= lvl1 ? y0 + off[node0] : xp + mat_cluster[2 * node0];
+                const DTYPE *w1 = lvl0 <= lvl1 ? y0 + off[node1] : xp + mat_cluster[2 * node1];
+                second_acc += 2 * mm_eval_B(h2, second, node0, node1, lvl0, lvl1, blk, w0, w1);
+                const DTYPE *B = blk;
                 const int B_nrow = h2->B_nrow[i], B_ncol = h2->B_ncol[i];
                 if (lvl0 == lvl1) {
                     mm_apply_bi(B_nrow, B_ncol, B, B_ncol,
@@ -458,18 +443,13 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
             // 4. Near field: diagonal leaf blocks, then inadmissible leaf pairs
             for (int i = leaf_bound[part]; i < leaf_bound[part + 1]; i++) {
                 const int s = mat_cluster[2 * leaf_nodes[i]];
-                const DTYPE *D;
-                if (jit) {
-                    if (blk == NULL) continue;
-                    second_acc += mm_eval_D(h2, second, leaf_nodes[i], leaf_nodes[i], blk, xp + s, xp + s);
-                    if (skip_diag) {
-                        const size_t step = (size_t)h2->D_ncol[i] + 1;
-                        for (int k = 0; k < h2->D_nrow[i]; k++) blk[k * step] = 0;
-                    }
-                    D = blk;
-                } else {
-                    D = h2->D_data + h2->D_ptr[i];
+                if (blk == NULL) continue;
+                second_acc += mm_eval_D(h2, second, leaf_nodes[i], leaf_nodes[i], blk, xp + s, xp + s);
+                if (skip_diag) {
+                    const size_t step = (size_t)h2->D_ncol[i] + 1;
+                    for (int k = 0; k < h2->D_nrow[i]; k++) blk[k * step] = 0;
                 }
+                const DTYPE *D = blk;
                 mm_apply(h2->D_nrow[i], h2->D_ncol[i], D, h2->D_ncol[i],
                          xp + s, n, yp_t + s, n, nv);
             }
@@ -477,15 +457,10 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
                 const int s0 = mat_cluster[2 * inadm_pairs[2 * i]];
                 const int s1 = mat_cluster[2 * inadm_pairs[2 * i + 1]];
                 const int k = n_leaf + i;
-                const DTYPE *D;
-                if (jit) {
-                    if (blk == NULL) continue;
-                    second_acc += 2 * mm_eval_D(h2, second, inadm_pairs[2 * i], inadm_pairs[2 * i + 1],
-                                                blk, xp + s0, xp + s1);
-                    D = blk;
-                } else {
-                    D = h2->D_data + h2->D_ptr[k];
-                }
+                if (blk == NULL) continue;
+                second_acc += 2 * mm_eval_D(h2, second, inadm_pairs[2 * i], inadm_pairs[2 * i + 1],
+                                            blk, xp + s0, xp + s1);
+                const DTYPE *D = blk;
                 mm_apply_bi(h2->D_nrow[k], h2->D_ncol[k], D, h2->D_ncol[k],
                             xp + s1, n, xp + s0, n, yp_t + s0, n, yp_t + s1, n, nv);
             }
@@ -550,5 +525,5 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
     }
     free(second_part);
     free(bound);
-    return jit_failed ? -1 : 0;   // (out of memory: the caller falls back to H2P_matvec)
+    return alloc_failed ? -1 : 0;   // out of memory
 }

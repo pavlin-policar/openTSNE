@@ -3,7 +3,6 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <math.h>
-#include <time.h>
 #include <omp.h>
 
 #include "H2Pack_config.h"
@@ -14,27 +13,11 @@
 #include "H2Pack_utils.h"
 #include "utils.h"
 
-typedef enum
-{
-    GEN_PP_KRNL_TIMER_IDX = 0,
-    GEN_PP_SPMM_TIMER_IDX,
-    GEN_PP_ID_TIMER_IDX,
-    GEN_PP_MISC_TIMER_IDX
-} gen_pp_timer_idx_t;
-
-struct H2P_gen_pp_param_
-{
-    int alg;            // Algorithm for selecting Yp proxy points
-                        // 0 : Uniform candidate point distribution, one QR
-                        // 1 : Nonuniform candidate point distribution, one QR
-                        // 2 : Nonuniform candidate point distribution, multiple QR
-    int X0_size;        // Number of candidate points in X
-    int Y0_lsize;       // Number of candidate points in Y per layer
-    int L3_nlayer;      // Y box exterior boundary size factor
-    int max_layer;      // Maximum number of layers in domain Y
-    int print_timers;   // If we need to print internal timings
-};
-static struct H2P_gen_pp_param_ gen_pp_param;
+// Candidate points for the proxy points
+#define GEN_PP_X0_SIZE      2000    // Number of candidate points in X
+#define GEN_PP_Y0_LSIZE     4000    // Number of candidate points in Y per layer
+#define GEN_PP_L3_NLAYER    8       // Y box exterior boundary size factor
+#define GEN_PP_MAX_LAYER    8       // Maximum number of layers in domain Y
 
 // Generate proxy points with two domains specified as
 // X = [-L1/2, L1/2]^pt_dim, Y = [-L3/2, L3/2]^pt_dim \ [-L2/2, L2/2]^pt_dim
@@ -46,31 +29,27 @@ static struct H2P_gen_pp_param_ gen_pp_param;
 //   krnl_param : Pointer to kernel function parameter array
 //   krnl_eval  : Pointer to kernel matrix evaluation function
 //   L1, L2, L3 : Box sizes of X and Y
-//   alg        : Algorithm for selecting Yp proxy points
 //   X0_size    : Number of candidate points in X
 //   Y0_lsize   : Number of candidate points in Y per layer
 //   max_layer  : Maximum number of layers in domain Y
 // Output parameters:
 //   pp     : Generated proxy points, pp should have been initialized
-//   timers : Size 4, timers for different parts
 void H2P_generate_proxy_point_nlayer(
     const int pt_dim, const int krnl_dim, const DTYPE reltol,
     const void *krnl_param, kernel_eval_fptr krnl_eval,
     const DTYPE L1, const DTYPE L2, const DTYPE L3,
-    const int alg, const int X0_size, const int Y0_lsize, const int max_layer,
-    H2P_dense_mat_p pp, double *timers
+    const int X0_size, const int Y0_lsize, const int max_layer,
+    H2P_dense_mat_p pp
 )
 {
     // 1. Initialize working arrays and parameters
-    double st, et;
     int n_thread = omp_get_max_threads();
-    int n_layer  = (alg == 0) ? 1 : DROUND((L3 - L2) / L1);
+    int n_layer  = DROUND((L3 - L2) / L1);
     if (n_layer > max_layer) n_layer = max_layer;
     int Y0_size  = n_layer * Y0_lsize;
     H2P_dense_mat_p X0_coord, Y0_coord, tmp_coord, Yp_coord;
     H2P_dense_mat_p tmpA, min_dist, QR_buff;
     H2P_int_vec_p   skel_idx, ID_buff;
-    st = get_wtime_sec();
     H2P_dense_mat_init(&X0_coord,  pt_dim,  X0_size);
     H2P_dense_mat_init(&Y0_coord,  pt_dim,  Y0_size);
     H2P_dense_mat_init(&tmp_coord, pt_dim,  Y0_size);
@@ -80,8 +59,6 @@ void H2P_generate_proxy_point_nlayer(
     H2P_dense_mat_init(&QR_buff,   2 * Y0_size, 1);
     H2P_int_vec_init(&skel_idx, X0_size);
     H2P_int_vec_init(&ID_buff,  4 * Y0_size);
-    et = get_wtime_sec();
-    timers[GEN_PP_MISC_TIMER_IDX] += et - st;
 
     // If srand48() is not called before here, the generated proxy points may be too
     // few (I see this with ICC but not GCC). I will just do a dirty hack here.
@@ -91,7 +68,6 @@ void H2P_generate_proxy_point_nlayer(
     // 2. Generate initial candidate points in X and Y
     //    For Y0, we generate it layer by layer. Each layer has the same number of candidate
     //    points but different volume. Therefore a inner layer has a higher point density.
-    st = get_wtime_sec();
     H2P_gen_coord_in_ring(X0_size, pt_dim, 0.0, L1, X0_coord->data, X0_coord->ld);
     DTYPE Y0_layer_width = (L3 - L2) / (DTYPE) n_layer;
     for (int i = 0; i < n_layer; i++)
@@ -100,13 +76,10 @@ void H2P_generate_proxy_point_nlayer(
         DTYPE layer_L1 = L2 + Y0_layer_width * (DTYPE) (i + 1);
         H2P_gen_coord_in_ring(Y0_lsize, pt_dim, layer_L0, layer_L1, Y0_coord->data + i * Y0_lsize, Y0_coord->ld);
     }
-    et = get_wtime_sec();
-    timers[GEN_PP_MISC_TIMER_IDX] += et - st;
 
     // 3. Select skeleton points in domain X
     //    Use sparsity + randomize to reduce the ID cost
     // (1) Generate the kernel matrix
-    st = get_wtime_sec();
     H2P_dense_mat_resize(tmpA, X0_coord->ncol * krnl_dim, Y0_coord->ncol * krnl_dim);
     H2P_eval_kernel_matrix_OMP(
         krnl_eval, krnl_param,
@@ -114,13 +87,10 @@ void H2P_generate_proxy_point_nlayer(
         Y0_coord->data, Y0_coord->ld, Y0_coord->ncol,
         tmpA->data, tmpA->ld, n_thread
     );
-    et = get_wtime_sec();
-    timers[GEN_PP_KRNL_TIMER_IDX] += et - st;
     // (2) Generate sparse random matrix and multiply with the kernel matrix to get a reduced matrix
     H2P_int_vec_p   rndmat_idx = ID_buff;
     H2P_dense_mat_p rndmat_val = QR_buff;
     H2P_dense_mat_p tmpA1      = min_dist;
-    st = get_wtime_sec();
     int max_nnz_col = 32;
     H2P_gen_rand_sparse_mat_trans(max_nnz_col, tmpA->ncol, tmpA->nrow, rndmat_val, rndmat_idx);
     H2P_dense_mat_resize(tmpA1, tmpA->nrow, tmpA->nrow);
@@ -128,141 +98,56 @@ void H2P_generate_proxy_point_nlayer(
         tmpA->nrow, tmpA->nrow, tmpA->ncol, rndmat_val, rndmat_idx,
         tmpA->data, tmpA->ld, tmpA1->data, tmpA1->ld
     );
-    et = get_wtime_sec();
-    timers[GEN_PP_KRNL_TIMER_IDX] += et - st;
     // (3) Calculate ID approximation on the reduced matrix and select skeleton points in X
-    st = get_wtime_sec();
-    if (krnl_dim == 1)
-    {
-        H2P_dense_mat_resize(QR_buff, tmpA1->nrow, 1);
-    } else {
-        int QR_buff_size = (2 * krnl_dim + 2) * tmpA1->ncol + (krnl_dim + 1) * tmpA1->nrow;
-        H2P_dense_mat_resize(QR_buff, QR_buff_size, 1);
-    }
+    H2P_dense_mat_resize(QR_buff, tmpA1->nrow, 1);
     H2P_int_vec_set_capacity(ID_buff, 4 * tmpA1->nrow);
-    et = get_wtime_sec();
-    timers[GEN_PP_MISC_TIMER_IDX] += et - st;
 
-    st = get_wtime_sec();
     DTYPE reltol_ = reltol * 1e-2;
     H2P_ID_compress(
         tmpA1, QR_REL_NRM, &reltol_, NULL, skel_idx,
-        n_thread, QR_buff->data, ID_buff->data, krnl_dim
+        n_thread, QR_buff->data, ID_buff->data
     );
-    et = get_wtime_sec();
-    timers[GEN_PP_ID_TIMER_IDX]   += et - st;
 
-    st = get_wtime_sec();
     H2P_dense_mat_select_columns(X0_coord, skel_idx);
     H2P_dense_mat_p Xp_coord = X0_coord;
-    et = get_wtime_sec();
-    timers[GEN_PP_MISC_TIMER_IDX] += et - st;
 
-    if (alg == 0 || alg == 1)
+    // 4. Select proxy points in domain Y layer by layer
+    H2P_dense_mat_resize(Yp_coord, pt_dim, 0);
+    for (int i = 0; i < n_layer; i++)
     {
-        // 4. Select proxy points in domain Y
-        // (1) Generate the kernel matrix
-        st = get_wtime_sec();
-        // Be careful, Y0_coord should be placed before Xp_coord
-        H2P_dense_mat_resize(tmpA1, Y0_coord->ncol * krnl_dim, Xp_coord->ncol * krnl_dim);
+        // (1) Put selected proxy points and i-th layer candidate points together
+        H2P_dense_mat_resize(tmp_coord, pt_dim, Yp_coord->ncol + Y0_lsize);
+        DTYPE *Yp_coord_ptr     = Yp_coord->data;
+        DTYPE *Y0_layer_i_ptr   = Y0_coord->data + i * Y0_lsize;
+        DTYPE *tmp_coord_Yp_ptr = tmp_coord->data;
+        DTYPE *tmp_coord_li_ptr = tmp_coord->data + Yp_coord->ncol;
+        copy_matrix(sizeof(DTYPE), pt_dim, Yp_coord->ncol, Yp_coord_ptr,   Yp_coord->ld, tmp_coord_Yp_ptr, tmp_coord->ld, 0);
+        copy_matrix(sizeof(DTYPE), pt_dim, Y0_lsize,       Y0_layer_i_ptr, Y0_coord->ld, tmp_coord_li_ptr, tmp_coord->ld, 0);
+
+        // (2) Generate kernel matrix for this layer
+        // Be careful, tmp_coord should be placed before Xp_coord
+        H2P_dense_mat_resize(tmpA1, tmp_coord->ncol * krnl_dim, Xp_coord->ncol * krnl_dim);
         H2P_eval_kernel_matrix_OMP(
             krnl_eval, krnl_param,
-            Y0_coord->data, Y0_coord->ld, Y0_coord->ncol,
-            Xp_coord->data, Xp_coord->ld, Xp_coord->ncol,
+            tmp_coord->data, tmp_coord->ld, tmp_coord->ncol,
+            Xp_coord->data,  Xp_coord->ld,  Xp_coord->ncol,
             tmpA1->data, tmpA1->ld, n_thread
         );
-        et = get_wtime_sec();
-        timers[GEN_PP_KRNL_TIMER_IDX] += et - st;
-        // (2) Calculate ID approximation on the kernel matrix and select new proxy points in Y
-        st = get_wtime_sec();
-        if (krnl_dim == 1)
-        {
-            H2P_dense_mat_resize(QR_buff, tmpA1->nrow, 1);
-        } else {
-            int QR_buff_size = (2 * krnl_dim + 2) * tmpA1->ncol + (krnl_dim + 1) * tmpA1->nrow;
-            H2P_dense_mat_resize(QR_buff, QR_buff_size, 1);
-        }
-        H2P_int_vec_set_capacity(ID_buff, 4 * tmpA1->nrow);
-        et = get_wtime_sec();
-        timers[GEN_PP_MISC_TIMER_IDX] += et - st;
 
-        st = get_wtime_sec();
+        // (3) Calculate ID approximation on the new kernel matrix and select new proxy points in Y
+        H2P_dense_mat_resize(QR_buff, tmpA1->nrow, 1);
+        H2P_int_vec_set_capacity(ID_buff, 4 * tmpA1->nrow);
+
         DTYPE reltol2 = reltol * 1e-2;
         H2P_ID_compress(
             tmpA1, QR_REL_NRM, &reltol2, NULL, skel_idx,
-            n_thread, QR_buff->data, ID_buff->data, krnl_dim
+            n_thread, QR_buff->data, ID_buff->data
         );
-        et = get_wtime_sec();
-        timers[GEN_PP_ID_TIMER_IDX]   += et - st;
 
-        st = get_wtime_sec();
-        H2P_dense_mat_select_columns(Y0_coord, skel_idx);
-        H2P_dense_mat_resize(Yp_coord, pt_dim, Y0_coord->ncol);
-        copy_matrix(sizeof(DTYPE), pt_dim, Y0_coord->ncol, Y0_coord->data, Y0_coord->ld, Yp_coord->data, Yp_coord->ld, 0);
-        et = get_wtime_sec();
-        timers[GEN_PP_MISC_TIMER_IDX] += et - st;
-    }  // End of "if (alg == 1)"
-
-    if (alg == 2)
-    {
-        // 4. Select proxy points in domain Y layer by layer
-        H2P_dense_mat_resize(Yp_coord, pt_dim, 0);
-        for (int i = 0; i < n_layer; i++)
-        {
-            // (1) Put selected proxy points and i-th layer candidate points together
-            st = get_wtime_sec();
-            H2P_dense_mat_resize(tmp_coord, pt_dim, Yp_coord->ncol + Y0_lsize);
-            DTYPE *Yp_coord_ptr     = Yp_coord->data;
-            DTYPE *Y0_layer_i_ptr   = Y0_coord->data + i * Y0_lsize;
-            DTYPE *tmp_coord_Yp_ptr = tmp_coord->data;
-            DTYPE *tmp_coord_li_ptr = tmp_coord->data + Yp_coord->ncol;
-            copy_matrix(sizeof(DTYPE), pt_dim, Yp_coord->ncol, Yp_coord_ptr,   Yp_coord->ld, tmp_coord_Yp_ptr, tmp_coord->ld, 0);
-            copy_matrix(sizeof(DTYPE), pt_dim, Y0_lsize,       Y0_layer_i_ptr, Y0_coord->ld, tmp_coord_li_ptr, tmp_coord->ld, 0);
-            et = get_wtime_sec();
-            timers[GEN_PP_MISC_TIMER_IDX] += et - st;
-
-            // (2) Generate kernel matrix for this layer
-            st = get_wtime_sec();
-            // Be careful, tmp_coord should be placed before Xp_coord
-            H2P_dense_mat_resize(tmpA1, tmp_coord->ncol * krnl_dim, Xp_coord->ncol * krnl_dim);
-            H2P_eval_kernel_matrix_OMP(
-                krnl_eval, krnl_param,
-                tmp_coord->data, tmp_coord->ld, tmp_coord->ncol,
-                Xp_coord->data,  Xp_coord->ld,  Xp_coord->ncol,
-                tmpA1->data, tmpA1->ld, n_thread
-            );
-            et = get_wtime_sec();
-
-            // (3) Calculate ID approximation on the new kernel matrix and select new proxy points in Y
-            st = get_wtime_sec();
-            if (krnl_dim == 1)
-            {
-                H2P_dense_mat_resize(QR_buff, tmpA1->nrow, 1);
-            } else {
-                int QR_buff_size = (2 * krnl_dim + 2) * tmpA1->ncol + (krnl_dim + 1) * tmpA1->nrow;
-                H2P_dense_mat_resize(QR_buff, QR_buff_size, 1);
-            }
-            H2P_int_vec_set_capacity(ID_buff, 4 * tmpA1->nrow);
-            et = get_wtime_sec();
-            timers[GEN_PP_MISC_TIMER_IDX] += et - st;
-
-            st = get_wtime_sec();
-            DTYPE reltol2 = reltol * 1e-2;
-            H2P_ID_compress(
-                tmpA1, QR_REL_NRM, &reltol2, NULL, skel_idx,
-                n_thread, QR_buff->data, ID_buff->data, krnl_dim
-            );
-            et = get_wtime_sec();
-            timers[GEN_PP_ID_TIMER_IDX]   += et - st;
-
-            st = get_wtime_sec();
-            H2P_dense_mat_select_columns(tmp_coord, skel_idx);
-            H2P_dense_mat_resize(Yp_coord, pt_dim, tmp_coord->ncol);
-            copy_matrix(sizeof(DTYPE), pt_dim, tmp_coord->ncol, tmp_coord->data, tmp_coord->ld, Yp_coord->data, Yp_coord->ld, 0);
-            et = get_wtime_sec();
-            timers[GEN_PP_MISC_TIMER_IDX] += et - st;
-        }  // End of i loop
-    }  // End of "if (alg == 2)"
+        H2P_dense_mat_select_columns(tmp_coord, skel_idx);
+        H2P_dense_mat_resize(Yp_coord, pt_dim, tmp_coord->ncol);
+        copy_matrix(sizeof(DTYPE), pt_dim, tmp_coord->ncol, tmp_coord->data, tmp_coord->ld, Yp_coord->data, Yp_coord->ld, 0);
+    }  // End of i loop
 
     // 5. Increase the density of selected proxy points if necessary
     if (reltol >= 1e-12)
@@ -357,63 +242,6 @@ void H2P_generate_proxy_point_nlayer(
 
 // ----- Note: "radius" in this file == 0.5 * length of a cubic box ----- //
 
-// Calculate the enclosing box of a given set of points and adjust it if the proxy point file is provided
-void H2P_calc_enclosing_box(const int pt_dim, const int n_point, const DTYPE *coord, const char *fname, DTYPE **enbox_)
-{
-    // Calculate the center of points in this box
-    DTYPE *center = (DTYPE*) malloc(sizeof(DTYPE) * pt_dim);
-    memset(center, 0, sizeof(DTYPE) * pt_dim);
-    for (int j = 0; j < pt_dim; j++)
-    {
-        const DTYPE *coord_dim_j = coord + j * n_point;
-        for (int i = 0; i < n_point; i++)
-            center[j] += coord_dim_j[i];
-    }
-    for (int j = 0; j < pt_dim; j++) center[j] /= (DTYPE) n_point;
-
-    // Calculate enclosing box radius
-    DTYPE radius = 0.0;
-    for (int j = 0; j < pt_dim; j++)
-    {
-        const DTYPE *coord_dim_j = coord + j * n_point;
-        DTYPE center_j = center[j];
-        for (int i = 0; i < n_point; i++)
-        {
-            DTYPE tmp = DABS(coord_dim_j[i] - center_j);
-            radius = MAX(radius, tmp);
-        }
-    }
-
-    // Adjust enclosing box radius if proxy point file is available
-    FILE *inf = NULL;
-    if (fname != NULL) inf = fopen(fname, "r");
-    if (inf != NULL)
-    {
-        int pt_dim_, L3_nlayer, num_pp;
-        DTYPE reltol, minL;
-        const char *fmt_str = (DTYPE_SIZE == 8) ? "%d %lf %d %lf %d" : "%d %f %d %f %d";
-        fscanf(inf, fmt_str, &pt_dim_, &reltol, &L3_nlayer, &minL, &num_pp);
-        if (pt_dim == pt_dim_)
-        {
-            DTYPE k = DCEIL(DLOG2(radius / minL));
-            radius = minL * DPOW(2.0, k);
-        } else {
-            ERROR_PRINTF("File %s point dimension (%d) != current point dimension (%d)\n", fname, pt_dim_, pt_dim);
-        }
-    }
-    if (inf != NULL) fclose(inf);
-
-    // Generate the enclosing box
-    DTYPE *enbox = (DTYPE*) malloc(sizeof(DTYPE) * 2 * pt_dim);
-    for (int j = 0; j < pt_dim; j++)
-    {
-        enbox[j] = center[j] - radius;
-        enbox[pt_dim + j] = 2 * radius;
-    }
-    *enbox_ = enbox;
-    free(center);
-}
-
 // Write a set of proxy points to a text file
 void H2P_write_proxy_point_file(
     const char *fname, const int pt_dim, const DTYPE reltol, const int L3_nlayer,
@@ -467,12 +295,6 @@ void H2P_generate_proxy_point_ID_file(
     int pt_dim0, L3_nlayer0, num_pp0;
     DTYPE reltol0, minL0, maxL0;
 
-    GET_ENV_INT_VAR(gen_pp_param.alg,          "H2P_GEN_PP_ALG",       "alg",          2,    0,    2);
-    GET_ENV_INT_VAR(gen_pp_param.X0_size,      "H2P_GEN_PP_X0_SIZE",   "X0_size",      2000, 500,  5000);
-    GET_ENV_INT_VAR(gen_pp_param.Y0_lsize,     "H2P_GEN_PP_Y0_LSIZE",  "Y0_lsize",     4000, 1000, 20000);
-    GET_ENV_INT_VAR(gen_pp_param.L3_nlayer,    "H2P_GEN_PP_L3_NLAYER", "L3_nlayer",    8,    8,    32);
-    GET_ENV_INT_VAR(gen_pp_param.max_layer,    "H2P_GEN_PP_MAX_LAYER", "max_layer",    8,    4,    32);
-    GET_ENV_INT_VAR(gen_pp_param.print_timers, "H2P_PRINT_TIMERS",     "print_timers", 0,    0,    1);
 
     // Determine min & max box radius in the file & for current points
     FILE *inf = NULL;
@@ -485,11 +307,10 @@ void H2P_generate_proxy_point_ID_file(
         DTYPE k  = DLOG2(pt_maxL / minL0);
         DTYPE rk = (DTYPE) DROUND(k);
         int aligned_L = (DABS(rk - k) > 1e-10) ? 0 : 1;
-        if (pt_dim0 != pt_dim || reltol0 > reltol || L3_nlayer0 != gen_pp_param.L3_nlayer || aligned_L == 0)
+        if (pt_dim0 != pt_dim || reltol0 > reltol || L3_nlayer0 != GEN_PP_L3_NLAYER || aligned_L == 0)
         {
-            WARNING_PRINTF("Proxy point file parameters are inconsistent with current point set parameters, calculate all proxy points\n");
             pt_dim0    = pt_dim;
-            L3_nlayer0 = gen_pp_param.L3_nlayer;
+            L3_nlayer0 = GEN_PP_L3_NLAYER;
             num_pp0    = 0;
             reltol0    = reltol;
             minL0      = pt_minL;
@@ -497,7 +318,7 @@ void H2P_generate_proxy_point_ID_file(
         }
     } else {
         pt_dim0    = pt_dim;
-        L3_nlayer0 = gen_pp_param.L3_nlayer;
+        L3_nlayer0 = GEN_PP_L3_NLAYER;
         num_pp0    = 0;
         reltol0    = reltol;
         minL0      = pt_minL;
@@ -510,18 +331,6 @@ void H2P_generate_proxy_point_ID_file(
     int   file_idx_e  = DROUND(DLOG2(maxL0     / curr_minL));
     int   pt_idx_s    = DROUND(DLOG2(pt_minL   / curr_minL));
     int   pt_idx_e    = DROUND(DLOG2(pt_maxL   / curr_minL));
-
-    if (h2pack->print_dbginfo)
-    {
-        DEBUG_PRINTF(
-            "pt_minL, pt_maxL, minL0, maxL0, curr_minL, curr_maxL = %.3lf  %.3lf  %.3lf  %.3lf  %.3lf  %.3lf\n",
-            pt_minL, pt_maxL, minL0, maxL0, curr_minL, curr_maxL
-        );
-        DEBUG_PRINTF(
-            "curr_num_pp, file_idx_s, file_idx_e, pt_idx_s, pt_idx_e = %d  %d  %d  %d  %d\n",
-            curr_num_pp, file_idx_s, file_idx_e, pt_idx_s, pt_idx_e
-        );
-    }
 
     // Note: radius of pp0[i] == 0.5 * radius of pp0[i+1], need to reverse it for pp_
     H2P_dense_mat_p *pp0 = (H2P_dense_mat_p*) malloc(sizeof(H2P_dense_mat_p) * curr_num_pp);
@@ -554,25 +363,13 @@ void H2P_generate_proxy_point_ID_file(
     }  // End of if (inf != NULL)
 
     // Calculate other proxy points
-    double timers[4];
-    DTYPE L3_nlayer_ = (DTYPE) gen_pp_param.L3_nlayer;
-    timers[GEN_PP_KRNL_TIMER_IDX] = 0.0;
-    timers[GEN_PP_KRNL_TIMER_IDX] = 0.0;
-    timers[GEN_PP_ID_TIMER_IDX]   = 0.0;
-    timers[GEN_PP_MISC_TIMER_IDX] = 0.0;
+    DTYPE L3_nlayer_ = (DTYPE) GEN_PP_L3_NLAYER;
     for (int pp_i = 0; pp_i < curr_num_pp; pp_i++)
     {
         // Note: curr_minL is the radius, L1 is the edge length, need to * 2
         DTYPE L1 = 2.0 * curr_minL * DPOW(2.0, (DTYPE) pp_i);
         DTYPE L2 = (1.0 + 2.0 * ALPHA_H2) * L1;
         DTYPE L3 = (1.0 + L3_nlayer_ * ALPHA_H2) * L1;
-        int Y0_lsize_ = gen_pp_param.Y0_lsize;
-        if (gen_pp_param.alg == 0)  // Only one ring, multiple Y0_lsize_ by the number of rings
-        {
-            int n_layer = DROUND((L3 - L2) / L1);
-            if (n_layer > gen_pp_param.max_layer) n_layer = gen_pp_param.max_layer;
-            Y0_lsize_ *= n_layer;
-        }
 
         if (pp_i >= file_idx_s && pp_i <= file_idx_e) continue;
 
@@ -580,18 +377,10 @@ void H2P_generate_proxy_point_ID_file(
             pt_dim, krnl_dim, reltol,
             krnl_param, krnl_eval,
             L1, L2, L3,
-            gen_pp_param.alg, gen_pp_param.X0_size, Y0_lsize_, gen_pp_param.max_layer,
-            pp0[pp_i], &timers[0]
+            GEN_PP_X0_SIZE, GEN_PP_Y0_LSIZE, GEN_PP_MAX_LAYER,
+            pp0[pp_i]
         );
     }  // End of pp_i loop
-    if (gen_pp_param.print_timers == 1)
-    {
-        INFO_PRINTF(
-            "Proxy point generation: kernel, SpMM, ID, other time = %.3lf, %.3lf, %.3lf, %.3lf sec\n",
-            timers[GEN_PP_KRNL_TIMER_IDX], timers[GEN_PP_KRNL_TIMER_IDX],
-            timers[GEN_PP_ID_TIMER_IDX],   timers[GEN_PP_MISC_TIMER_IDX]
-        );
-    }
 
     // Write current proxy points to file
     if (fname != NULL) H2P_write_proxy_point_file(fname, pt_dim, reltol0, L3_nlayer0, curr_minL, curr_num_pp, pp0);
@@ -615,128 +404,3 @@ void H2P_generate_proxy_point_ID_file(
     *pp_ = pp;
 }
 
-// Generate uniformly distributed proxy points on a box surface for constructing
-// H2 projection and skeleton matrices for SOME kernel function
-void H2P_generate_proxy_point_surface(
-    const int pt_dim, const int xpt_dim, const int min_npt, const int max_level,
-    const int min_level, DTYPE max_L, H2P_dense_mat_p **pp_
-)
-{
-    if (pt_dim < 2 || pt_dim > 3)
-    {
-        ERROR_PRINTF("Only 2D and 3D systems are supported in this function.\n");
-        return;
-    }
-
-    H2P_dense_mat_p *pp = (H2P_dense_mat_p*) malloc(sizeof(H2P_dense_mat_p) * (max_level + 1));
-    ASSERT_PRINTF(pp != NULL, "Failed to allocate %d H2P_dense_mat structues for storing proxy points", max_level + 1);
-    for (int i = 0; i <= max_level; i++) pp[i] = NULL;
-
-    int npt_axis, npt;
-    if (pt_dim == 2)
-    {
-        npt_axis = (min_npt + 3) / 4;
-        npt = npt_axis * 4;
-    } else {
-        DTYPE n_point_face = (DTYPE) min_npt / 6.0;
-        npt_axis = (int) ceil(sqrt(n_point_face));
-        npt = npt_axis * npt_axis * 6;
-    }
-    DTYPE h = 2.0 / (DTYPE) (npt_axis + 1);
-
-    // Generate proxy points on the surface of [-1,1]^pt_dim box
-    H2P_dense_mat_p unit_pp;
-    H2P_dense_mat_init(&unit_pp, xpt_dim, npt);
-    int index = 0;
-    if (pt_dim == 3)
-    {
-        DTYPE *x = unit_pp->data;
-        DTYPE *y = unit_pp->data + npt;
-        DTYPE *z = unit_pp->data + npt * 2;
-        DTYPE h_i = -1.0;
-        for (int i = 0; i < npt_axis; i++)
-        {
-            h_i += h;
-            DTYPE h_j = -1.0;
-            for (int j = 0; j < npt_axis; j++)
-            {
-                h_j += h;
-
-                x[index + 0] = h_i;
-                y[index + 0] = h_j;
-                z[index + 0] = -1.0;
-
-                x[index + 1] = h_i;
-                y[index + 1] = h_j;
-                z[index + 1] = 1.0;
-
-                x[index + 2] = h_i;
-                y[index + 2] = -1.0;
-                z[index + 2] = h_j;
-
-                x[index + 3] = h_i;
-                y[index + 3] = 1.0;
-                z[index + 3] = h_j;
-
-                x[index + 4] = -1.0;
-                y[index + 4] = h_i;
-                z[index + 4] = h_j;
-
-                x[index + 5] = 1.0;
-                y[index + 5] = h_i;
-                z[index + 5] = h_j;
-
-                index += 6;
-            }
-        }
-    }  // End of "if (pt_dim == 3)"
-    if (pt_dim == 2)
-    {
-        DTYPE *x = unit_pp->data;
-        DTYPE *y = unit_pp->data + npt;
-        DTYPE h_i = -1.0;
-        for (int i = 0; i < npt_axis; i++)
-        {
-            h_i += h;
-
-            x[index + 0] = h_i;
-            y[index + 0] = -1.0;
-
-            x[index + 1] = h_i;
-            y[index + 1] = 1.0;
-
-            x[index + 2] = -1.0;
-            y[index + 2] = h_i;
-
-            x[index + 3] = 1.0;
-            y[index + 3] = h_i;
-
-            index += 4;
-        }
-    }  // End of "if (pt_dim == 2)"
-
-    if (xpt_dim > pt_dim)
-    {
-        DTYPE *ext = unit_pp->data + npt * pt_dim;
-        memset(ext, 0, sizeof(DTYPE) * npt);
-    }
-
-    // Scale proxy points on unit box surface to different size as
-    // proxy points on different levels
-    DTYPE pow_2_level = 0.5;
-    for (int level = 0; level < min_level; level++) pow_2_level *= 2.0;
-    for (int level = min_level; level <= max_level; level++)
-    {
-        pow_2_level *= 2.0;
-        H2P_dense_mat_init(&pp[level], xpt_dim, npt);
-        DTYPE box_width = max_L / pow_2_level * 0.5;
-        DTYPE adm_width = (1.0 + 2.0 * ALPHA_H2) * box_width;
-        DTYPE *pp_level = pp[level]->data;
-        #pragma omp simd
-        for (int i = 0; i < xpt_dim * npt; i++)
-            pp_level[i] = adm_width * unit_pp->data[i];
-    }
-
-    H2P_dense_mat_destroy(&unit_pp);
-    *pp_ = pp;
-}
