@@ -1625,7 +1625,8 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
         # belong to the last box
         if box_idx >= n_boxes:
             box_idx = n_boxes - 1
-        # New points may start out below the grid
+        # The caller chooses where new points start, which may be below the grid.
+        # Without this, they would index before the start of the box arrays
         elif box_idx < 0:
             box_idx = 0
 
@@ -1821,14 +1822,8 @@ cpdef tuple estimate_negative_gradient_fft_2d(
 
     # Determine the min/max values of the embedding
     for i in range(n_samples):
-        if embedding[i, 0] < coord_min:
-            coord_min = embedding[i, 0]
-        elif embedding[i, 0] > coord_max:
-            coord_max = embedding[i, 0]
-        if embedding[i, 1] < coord_min:
-            coord_min = embedding[i, 1]
-        elif embedding[i, 1] > coord_max:
-            coord_max = embedding[i, 1]
+        coord_min = fmin(coord_min, fmin(embedding[i, 0], embedding[i, 1]))
+        coord_max = fmax(coord_max, fmax(embedding[i, 0], embedding[i, 1]))
 
     cdef int n_boxes_1d = <int>fmax(min_num_intervals, (coord_max - coord_min) / ints_in_interval)
     # At least 20 boxes, rounded up to a count the FFT handles well
@@ -2196,7 +2191,8 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
             box_x_idx = n_boxes_1d - 1
         if box_y_idx >= n_boxes_1d:
             box_y_idx = n_boxes_1d - 1
-        # New points may start out below the grid
+        # The caller chooses where new points start, which may be below the grid.
+        # Without this, they would index before the start of the box arrays
         if box_x_idx < 0:
             box_x_idx = 0
         if box_y_idx < 0:

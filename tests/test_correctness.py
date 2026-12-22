@@ -686,7 +686,7 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
 
 
 class TestFFTGradientPointOrder(unittest.TestCase):
-    """The 1-D grid spans the embedding whichever order the points come in."""
+    """The grid spans the embedding whichever order the points come in."""
 
     def test_1d(self):
         from openTSNE import _tsne
@@ -719,6 +719,38 @@ class TestFFTGradientPointOrder(unittest.TestCase):
                 self.assertAlmostEqual(bounds[0], center - half_width)
                 self.assertAlmostEqual(
                     2 * bounds[-1] - bounds[-2], center + half_width
+                )
+
+    def test_2d(self):
+        from openTSNE import _tsne
+
+        # Read point by point, x before y, the coordinates of the last case
+        # only ever decrease
+        random = np.random.RandomState(0).normal(0, 10, (300, 2))
+        random[0] = [60, 0]
+        line = np.linspace(-20, 20, 300)
+        line = np.column_stack([line, line - 0.01])
+        cases = {
+            "largest last": random[::-1],
+            "largest first": random,
+            "ascending": line,
+            "descending": line[::-1],
+        }
+        for name, embedding in cases.items():
+            with self.subTest(name):
+                embedding = np.ascontiguousarray(embedding)
+                diff = embedding[:, None] - embedding[None]
+                q = 1 / (1 + np.sum(diff ** 2, axis=2))
+                force = -np.sum((q ** 2)[:, :, None] * diff, axis=1)
+                expected = force / (q.sum() - 300)
+
+                gradient = np.zeros((300, 2))
+                _tsne.estimate_negative_gradient_fft_2d(
+                    embedding, gradient, ints_in_interval=0.25
+                )
+                error = np.linalg.norm(gradient - expected, axis=1).max()
+                self.assertLess(
+                    error, 1e-2 * np.linalg.norm(expected, axis=1).max()
                 )
 
 
