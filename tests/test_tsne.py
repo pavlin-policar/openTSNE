@@ -1594,6 +1594,42 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 # Points inside of the boundary hardly move in one tiny step
                 np.testing.assert_allclose(partial[2:], start[2:], atol=1e-2)
 
+    def test_first_gradient_is_evaluated_inside_the_boundary(self):
+        """The interpolation is only valid on the grid, so points that start
+        outside of it are moved to the boundary before the first gradient."""
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                points = np.asarray(reference)
+                center = (points.max(axis=0) + points.min(axis=0)) / 2
+                radius = 1.25 * np.ptp(points, axis=0).max() / 2
+
+                start = np.array(reference.prepare_partial(self.x_new))
+                start[0] = center + 1e3
+                start[1] = center - 1e3
+                partial = reference.prepare_partial(self.x_new, initialization=start)
+
+                states = []
+                partial.optimize(
+                    1,
+                    learning_rate=1e-4,
+                    negative_gradient_method="fft",
+                    callbacks=lambda state: states.append(state),
+                    callbacks_every_iters=1,
+                )
+                evaluated = np.asarray(states[0].embedding)
+                distances = np.linalg.norm(evaluated - center, axis=1)
+                self.assertLessEqual(distances.max(), radius + 1e-8)
+                np.testing.assert_array_equal(evaluated[2:], start[2:])
+
+                # The gradient belongs to the positions after clipping
+                clipped = reference.prepare_partial(
+                    self.x_new, initialization=evaluated.copy()
+                )
+                expected = self.exact_gradient(clipped, reference, 1)
+                error = np.linalg.norm(states[0].gradient - expected)
+                self.assertLess(error, 1e-2 * np.linalg.norm(expected))
+
     def test_transform_does_not_move_the_reference(self):
         for n_components, method in itertools.product((1, 2), ("bh", "fft")):
             with self.subTest(n_components=n_components, method=method):

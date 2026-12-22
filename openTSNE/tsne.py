@@ -2490,6 +2490,20 @@ class gradient_descent:
                     r_limit = (x_bounds[-1] + box_width - x_bounds[0]) / 2
                     disc_center = np.array([x_bounds[0], y_bounds[0]]) + r_limit
 
+        def limit_range(embedding):
+            """Move new points outside of the interpolation grid's range to its
+            boundary, in place."""
+            if embedding.shape[1] == 1:
+                mask = (embedding < lower_limit) | (embedding > upper_limit)
+                np.clip(embedding, lower_limit, upper_limit, out=embedding)
+            elif embedding.shape[1] == 2:
+                _, mask = utils.clip_point_to_disc(
+                    embedding, r_limit, inplace=True, center=disc_center
+                )
+
+            # Zero out the momentum terms for the points that hit the boundary
+            self.optimizers["embedding"].reset_momentum(mask)
+
         bh_params = {"theta": theta}
         fft_params = {
             "n_interpolation_points": n_interpolation_points,
@@ -2539,6 +2553,11 @@ class gradient_descent:
             compute_dof_grad = False
 
         initial_iter = getattr(embedding, "optimization_iters_", 0) or 0
+
+        # New points may start anywhere, but the interpolation is only valid on the
+        # grid, so limit them before the first gradient as well
+        if should_limit_range:
+            limit_range(embedding)
 
         for iteration in range(n_iter):
             should_call_callback = (
@@ -2637,16 +2656,7 @@ class gradient_descent:
 
             # Limit any new points within the circle defined by the interpolation grid
             if should_limit_range:
-                if embedding.shape[1] == 1:
-                    mask = (embedding < lower_limit) | (embedding > upper_limit)
-                    np.clip(embedding, lower_limit, upper_limit, out=embedding)
-                elif embedding.shape[1] == 2:
-                    embedding, mask = utils.clip_point_to_disc(
-                        embedding, r_limit, inplace=True, center=disc_center
-                    )
-
-                # Zero out the momentum terms for the points that hit the boundary
-                self.optimizers["embedding"].reset_momentum(mask)
+                limit_range(embedding)
 
             if verbose and (iteration + 1) % 50 == 0:
                 stop_time = time()
