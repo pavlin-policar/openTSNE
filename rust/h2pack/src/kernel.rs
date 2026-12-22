@@ -120,8 +120,12 @@ fn power_block_body<const FUSED: bool, const D: usize>(
         let point = rows.map(|x| x[i]);
         for (c, out) in out[i * n..][..n].chunks_mut(CHUNK).enumerate() {
             squared_distances(point, columns.map(|x| &x[c * CHUNK..]), 1.0 / dof, out);
+            // In two passes: together they hold more constants than there are registers
+            for v in &mut *out {
+                *v = log1p::<FUSED>(*v);
+            }
             for v in out {
-                *v = exp::<FUSED>(-(dof + 1.0) * log1p::<FUSED>(*v));
+                *v = exp::<FUSED>(-(dof + 1.0) * *v);
             }
         }
     }
@@ -150,11 +154,24 @@ fn dof_block_body<const FUSED: bool, const D: usize>(
             for ((&x, k), m) in x.iter().zip(&mut *out).zip(&mut *terms) {
                 let b = 1.0 + x;
                 let log = log1p::<FUSED>(x);
-                *k = if dof == 1.0 { 1.0 / (b * b) } else { exp::<FUSED>(-(dof + 1.0) * log) };
+                *k = log;
                 // The two terms of b log(b) - x cancel down to x² / 2: below 1e-3, the
                 // series of that difference
                 let series = b * x * x * (0.5 - x * (2.0 / 3.0 - x * (0.75 - x * 0.8)));
-                *m = *k * if x < 1e-3 { series } else { b * log - x };
+                *m = if x < 1e-3 { series } else { b * log - x };
+            }
+            if dof == 1.0 {
+                for (&x, k) in x.iter().zip(&mut *out) {
+                    let b = 1.0 + x;
+                    *k = 1.0 / (b * b);
+                }
+            } else {
+                for k in &mut *out {
+                    *k = exp::<FUSED>(-(dof + 1.0) * *k);
+                }
+            }
+            for (k, m) in out.iter().zip(&mut *terms) {
+                *m *= k;
             }
             row += dot(terms, &column_weights[c * CHUNK..][..terms.len()]);
         }

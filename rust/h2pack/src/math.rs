@@ -11,10 +11,20 @@ const TWO_52: f64 = 4503599627370496.0;
 
 /// ln 2 in two parts, the first with trailing zeros, so that its multiples by a binary
 /// exponent are exact.
-const LN2_HIGH: f64 = 6.93147180369123816490e-01;
-const LN2_LOW: f64 = 1.90821492927058770002e-10;
+const LN2_HIGH: f64 = 6.931471803691238e-1;
+const LN2_LOW: f64 = 1.9082149292705877e-10;
 
-/// log(1 + x) for x >= 0, with the reduction and the polynomial of FreeBSD's `log1p`. The
+/// The polynomial in `x` with these coefficients, the highest power's first. A loop over them
+/// would be unrolled only after the loops around it have been considered for vectorizing.
+macro_rules! polynomial {
+    ($fused:ident, $x:expr, $first:expr $(, $rest:expr)*) => {{
+        let value = $first;
+        $(let value = mul_add::<$fused>(value, $x, $rest);)*
+        value
+    }};
+}
+
+/// log(1 + x) for x >= 0, with the reduction of FreeBSD's `log1p`. The
 /// error is below 1 unit in the last place of the result.
 #[inline(always)]
 pub(crate) fn log1p<const FUSED: bool>(x: f64) -> f64 {
@@ -31,17 +41,18 @@ pub(crate) fn log1p<const FUSED: bool>(x: f64) -> f64 {
     let half_square = 0.5 * f * f;
     let s = f / (2.0 + f);
     let z = s * s;
-    let mut r = 1.479819860511658591e-01;
-    for c in [
-        1.531383769920937332e-01,
-        1.818357216161805012e-01,
-        2.222219843214978396e-01,
-        2.857142874366239149e-01,
-        3.999999999940941908e-01,
-        6.666666666666735130e-01,
-    ] {
-        r = mul_add::<FUSED>(r, z, c);
-    }
+    // Fitted to (log(1 + f) - 2 s) / s^3 by its Chebyshev series
+    let r = polynomial!(
+        FUSED,
+        z,
+        0.14616585424888623,
+        0.15331710618210773,
+        0.18182889455674947,
+        0.22222211130259878,
+        0.2857142862600327,
+        0.39999999999899444,
+        0.666666666666667
+    );
     let r = r * z;
     k * LN2_HIGH + (f - (half_square - (s * (half_square + r) + k * LN2_LOW)))
 }
@@ -57,23 +68,21 @@ pub(crate) fn exp<const FUSED: bool>(x: f64) -> f64 {
     let shifted = clamped * std::f64::consts::LOG2_E + ROUND;
     let k = shifted - ROUND;
     let r = mul_add::<FUSED>(k, -LN2_LOW, mul_add::<FUSED>(k, -LN2_HIGH, clamped));
-    // The Taylor series: at |r| <= ln(2) / 2 the first term left out is below 5e-18
-    let mut p = 1.0 / 6227020800.0;
-    for c in [
-        1.0 / 479001600.0,
-        1.0 / 39916800.0,
-        1.0 / 3628800.0,
-        1.0 / 362880.0,
-        1.0 / 40320.0,
-        1.0 / 5040.0,
-        1.0 / 720.0,
-        1.0 / 120.0,
-        1.0 / 24.0,
-        1.0 / 6.0,
-        0.5,
-    ] {
-        p = mul_add::<FUSED>(p, r, c);
-    }
+    // Fitted to (exp(r) - 1 - r) / r^2 by its Chebyshev series
+    let p = polynomial!(
+        FUSED,
+        r,
+        2.510038549551032e-08,
+        2.7620088445409746e-07,
+        2.7557268459997064e-06,
+        2.4801521295954376e-05,
+        0.00019841269863053618,
+        0.0013888888917213717,
+        0.008333333333330062,
+        0.04166666666662413,
+        0.16666666666666669,
+        0.5000000000000001
+    );
     let p = 1.0 + (r + r * r * p);
     let power = f64::from_bits(shifted.to_bits().wrapping_add(1023) << 52);
     if x < SMALLEST { 0.0 } else { p * power }
