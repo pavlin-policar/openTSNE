@@ -232,6 +232,9 @@ def weighted_mean(X, embedding, neighbors, distances, verbose=False):
     """Initialize points onto an existing embedding by placing them in the
     weighted mean position of their nearest neighbors on the reference embedding.
 
+    Neighbors are weighted by the inverse of their distance. A point with
+    neighbors at distance zero is placed at the mean position of those.
+
     Parameters
     ----------
     X: np.ndarray
@@ -254,8 +257,11 @@ def weighted_mean(X, embedding, neighbors, distances, verbose=False):
         partial_embedding = np.zeros((n_samples, n_components), order="C")
         for i in range(n_samples):
             found = neighbors[i] >= 0
+            d = distances[i, found]
+            d_min = np.min(d)
+            weights = d_min / d if d_min > 0 else d == d_min
             partial_embedding[i] = np.average(
-                embedding[neighbors[i, found]], axis=0, weights=distances[i, found]
+                embedding[neighbors[i, found]], axis=0, weights=weights
             )
 
     return partial_embedding

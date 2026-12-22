@@ -10,6 +10,7 @@
 mod apply;
 mod basis;
 mod decomposition;
+mod expansion;
 mod geometry;
 mod kernel;
 mod math;

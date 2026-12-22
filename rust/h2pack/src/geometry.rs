@@ -40,4 +40,21 @@ impl<const D: usize> Aabb<D> {
             distance >= SEPARATION * w0.min(w1) + 0.5 * (w0 + w1)
         })
     }
+
+    /// The distance between the two boxes in the dimension where it is largest.
+    pub(crate) fn gap(&self, other: &Self) -> f64 {
+        let gap = |j: usize| {
+            let (a, b) = (self.corner[j], other.corner[j]);
+            (b - a - self.width[j]).max(a - b - other.width[j])
+        };
+        (0..D).map(gap).fold(0.0, f64::max)
+    }
+
+    /// Whether `x` is in the box, widened on every side by `margin` of its width.
+    pub(crate) fn contains(&self, x: &[f64; D], margin: f64) -> bool {
+        (0..D).all(|j| {
+            let distance = x[j] - self.corner[j];
+            distance >= -margin * self.width[j] && distance <= (1.0 + margin) * self.width[j]
+        })
+    }
 }

@@ -91,7 +91,9 @@ pub fn repulsion<const D: usize>(
     let mut compressed = None;
     if n >= MIN_COMPRESSED_POINTS {
         let (_, coords) = center(points)?;
-        compressed = Compressed::new(&coords, kernel, tolerance)?;
+        // The dense block of a large leaf would take too much memory
+        compressed = Compressed::new(&coords, kernel, tolerance)?
+            .filter(|matrix| matrix.tree.largest_leaf() <= MAX_COINCIDENT_POINTS);
     }
     let is_compressed = compressed.is_some();
     let (rows, order, dof_sum) = match compressed {
@@ -158,8 +160,7 @@ pub(crate) struct Compressed<const D: usize> {
 }
 
 impl<const D: usize> Compressed<D> {
-    /// The matrix of centered points, or `None` where nothing can be compressed or a leaf
-    /// would be too large.
+    /// The matrix of centered points, or `None` where nothing can be compressed.
     pub fn new(coords: &[Vec<f64>; D], kernel: Kernel, tolerance: f64) -> Result<Option<Self>, Error> {
         let largest = |x: &Vec<f64>| {
             let largest = |x: &[f64]| x.iter().fold(0.0, |max: f64, v| max.max(v.abs()));
@@ -189,8 +190,7 @@ impl<const D: usize> Compressed<D> {
             return Ok(None);
         }
         let tree = Tree::new(coords.each_ref().map(Vec::as_slice), root, MAX_LEAF_POINTS, min_width);
-        let largest_leaf = tree.leaves.iter().map(|&i| tree.nodes[i].points.len()).max();
-        if tree.levels.len() <= 3 || largest_leaf > Some(MAX_COINCIDENT_POINTS) {
+        if tree.far.is_empty() {
             return Ok(None);
         }
 

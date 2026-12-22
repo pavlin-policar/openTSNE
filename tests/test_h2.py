@@ -1,7 +1,6 @@
-"""Independent checks of the optional H2 gradient and the optimizer boundary."""
+"""Independent checks of the H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
-from importlib.util import find_spec
 import os
 import pickle
 import subprocess
@@ -14,14 +13,9 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from sklearn.datasets import load_digits
 
-from openTSNE import TSNE, TSNEEmbedding, affinity
+from openTSNE import TSNE, TSNEEmbedding, _h2, affinity
 from openTSNE.callbacks import VerifyExaggerationError
 from openTSNE.tsne import kl_divergence_bh, kl_divergence_h2
-
-
-has_h2 = find_spec("openTSNE._h2") is not None
-if has_h2:
-    from openTSNE import _h2
 
 
 def exact(y, dof=1):
@@ -65,29 +59,14 @@ def embedding(n=80, d=2):
 class TestSelection(unittest.TestCase):
     def test_explicit_selection(self):
         y = embedding()
-        if has_h2:
-            self.assertTrue(np.isfinite(y.optimize(2)).all())
-        else:
-            with self.assertRaisesRegex(RuntimeError, "lacks H2"):
-                y.optimize(2)
+        self.assertTrue(np.isfinite(y.optimize(2)).all())
         self.assertTrue(np.isfinite(y.optimize(2, negative_gradient_method="auto")).all())
 
-    @unittest.skipIf(has_h2, "requires a build without H2")
-    def test_transform_without_h2_does_not_recenter_reference(self):
-        x = np.random.default_rng(42).normal(size=(120, 4))
-        y = TSNE(neighbors="exact", negative_gradient_method="h2").prepare_initial(x)
-        y += 1
-        before = np.array(y)
-        with self.assertRaisesRegex(RuntimeError, "lacks H2"):
-            y.transform(x[:1], n_iter=1)
-        np.testing.assert_array_equal(y, before)
 
-
-@unittest.skipUnless(has_h2, "openTSNE built without H2")
 class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
         # On these normal layouts, relative force and Z errors were below
-        # 0.0006. Leave room for different proxy selections across BLAS builds.
+        # 0.0006. Leave room for different proxy selections across platforms.
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
             for n in (1999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
@@ -111,6 +90,23 @@ class TestH2(unittest.TestCase):
                 self.assertTrue(compressed)
                 self.assertLess(abs(actual_z / z - 1), 0.02)
                 self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.02)
+
+    def test_kernel_values_that_underflow_when_squared(self):
+        # At high dof the far field of a wide layout is below 1e-162, whose square is 0
+        y = np.random.default_rng(42).normal(size=(2100, 2)) * 60
+        for dof in (30, 100, 300):
+            with self.subTest(dof=dof):
+                expected, z = exact(y, dof)
+                force, actual_z, _, compressed = _h2.repulsion(y, dof)
+                self.assertTrue(compressed)
+                self.assertLess(abs(actual_z / z - 1), 0.005)
+                self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.005)
+
+        # A query whose kernel values all underflow has no force, rather than no result
+        for ref in (y[:100], y):
+            gradient = np.ones((1, 2))
+            self.assertEqual(_h2.H2Reference(ref, 100).subtract(np.full((1, 2), 1e5), gradient), 0)
+            np.testing.assert_array_equal(gradient, 1)
 
     def test_rounding_loss_raises(self):
         # Two tight groups a billion apart: the differences behind the force and Z
@@ -209,6 +205,59 @@ class TestH2(unittest.TestCase):
                     tree = _h2.H2Reference(ref, dof)
                     masses = [tree.subtract(row[None], np.zeros((1, d))) for row in query]
                     np.testing.assert_allclose(masses, q.sum(axis=1), rtol=limit)
+
+    def test_transform_with_many_coincident_reference_points(self):
+        # A product needs a dense block per leaf and gives up on these; queries do not
+        rng = np.random.default_rng(42)
+        ref = rng.normal(size=(6000, 2)) * 3
+        ref[:3000] = ref[0]
+        query = np.vstack([ref[:1], rng.normal(size=(20, 2)) * 3])
+        diff = query[:, None] - ref[None, :]
+        q = 1 / (1 + (diff**2).sum(axis=2))
+        expected = -np.einsum('ij,ijk->ik', q**2, diff) / q.sum(axis=1)[:, None]
+        reference = _h2.H2Reference(ref, 1)
+        self.assertTrue(reference.compressed)
+        gradient = np.zeros_like(query)
+        reference.subtract(query, gradient)
+        self.assertLess(np.linalg.norm(gradient - expected) / np.linalg.norm(expected), 0.005)
+
+    def test_transform_far_field_expansions(self):
+        # Queries take the distant part of the reference from polynomials over the boxes of
+        # the tree. The forces must keep to the tolerance and not depend on the batch
+        rng = np.random.default_rng(42)
+        normal = rng.normal(size=(6000, 2)) * 20
+        solid = rng.normal(size=(6000, 3)) * 15
+        # No reference points where the queries are, so that no leaf holds them
+        corner = rng.uniform(-60, 60, size=(9000, 2))
+        corner = corner[(corner < 0).any(axis=1)]
+        for name, ref, query, dof, tolerance, expanded in [
+            ("normal", normal, normal[:150] + 0.3, 1, 1e-3, True),
+            ("low dof", normal, normal[:150] + 0.3, 0.3, 1e-3, True),
+            ("strict", normal, normal[:150] + 0.3, 1, 1e-5, True),
+            ("3-D", solid, solid[:150] + 0.3, 0.8, 1e-3, True),
+            ("empty corner", corner, rng.uniform(1, 59, size=(150, 2)), 1, 1e-3, True),
+            # On the ball that new points are limited to, partly outside of the root box
+            ("edge", normal, normal.mean(axis=0) + 1.2 * np.abs(normal).max() * np.stack(
+                [np.cos(np.arange(150.0)), np.sin(np.arange(150.0))], axis=1), 0.6, 1e-3, True),
+            ("outside", normal, normal[:150] + 300, 1, 1e-3, True),
+            # The kernel falls too fast across a box for a polynomial
+            ("high dof", normal, normal[:150] + 0.3, 10, 1e-3, False),
+        ]:
+            with self.subTest(name):
+                diff = query[:, None] - ref[None, :]
+                q = (1 + (diff**2).sum(axis=2) / dof) ** -dof
+                expected = -np.einsum("ij,ijk->ik", q ** (1 + 1 / dof), diff) / q.sum(axis=1)[:, None]
+                reference = _h2.H2Reference(ref, dof, tolerance)
+                self.assertEqual(reference.order > 0, expanded)
+                batch = np.zeros_like(query)
+                mass = reference.subtract(query, batch, 2)
+                self.assertLess(abs(mass / q.sum() - 1), 10 * tolerance)
+                self.assertLess(np.linalg.norm(batch - expected) / np.linalg.norm(expected),
+                                10 * tolerance)
+                single = np.zeros_like(query[:5])
+                for i in range(5):
+                    reference.subtract(query[i:i + 1], single[i:i + 1])
+                np.testing.assert_array_equal(single, batch[:5])
 
     def test_partial_tolerance_controls_compression(self):
         rng = np.random.default_rng(42)

@@ -9,8 +9,11 @@ const PARALLEL_ENTRIES: usize = 1 << 17;
 /// Entries that a task updates at least
 const TASK_ENTRIES: usize = 1 << 14;
 /// The squared norm of what is left of a row is kept up to date by subtraction. Once it is
-/// this small, rounding has taken too much of it, and it is computed anew.
+/// this small next to the square of the largest row, rounding has taken too much of it, and it
+/// is computed anew.
 const SMALLEST_UPDATED: f64 = 1e-10;
+/// Squares of norms below this one lose digits, and then become 0.
+const SMALLEST_NORM: f64 = 1e-140;
 
 /// Rows J of a matrix A and U with A ≈ U A(J, :).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,12 +66,29 @@ fn triangularize(matrix: &mut [f64], columns: usize, tolerance: f64) -> (Vec<usi
     let rows = matrix.len() / columns;
     let parallel = matrix.len() >= PARALLEL_ENTRIES;
     let mut order: Vec<usize> = (0..rows).collect();
-    let mut norms: Vec<f64> = if parallel {
-        matrix.par_chunks_exact(columns).with_min_len(TASK_ENTRIES.div_ceil(columns)).map(norm).collect()
-    } else {
-        matrix.chunks_exact(columns).map(norm).collect()
+    let norms_of = |matrix: &[f64]| -> Vec<f64> {
+        if parallel {
+            matrix.par_chunks_exact(columns).with_min_len(TASK_ENTRIES.div_ceil(columns)).map(norm).collect()
+        } else {
+            matrix.chunks_exact(columns).map(norm).collect()
+        }
     };
-    let smallest = tolerance.max((columns as f64).sqrt() * 1e-15) * largest(&norms).1;
+    let mut norms = norms_of(matrix);
+    if largest(&norms).1 < SMALLEST_NORM {
+        // Neither rows nor coefficients depend on the scale of the matrix
+        let entry = matrix.iter().fold(0.0, |max: f64, v| max.max(v.abs()));
+        if entry == 0.0 {
+            return (order, 0);
+        }
+        // Twice, since the inverse of a subnormal number overflows
+        let scale = 2f64.powi(500).min(1.0 / entry);
+        matrix.iter_mut().for_each(|v| *v *= scale);
+        matrix.iter_mut().for_each(|v| *v *= 1.0 / (entry * scale));
+        norms = norms_of(matrix);
+    }
+    let first = largest(&norms).1;
+    let smallest = tolerance.max((columns as f64).sqrt() * 1e-15) * first;
+    let updated = SMALLEST_UPDATED * first * first;
 
     let full_rank = rows.min(columns);
     for i in 0..full_rank {
@@ -97,9 +117,9 @@ fn triangularize(matrix: &mut [f64], columns: usize, tolerance: f64) -> (Vec<usi
             let task = TASK_ENTRIES.div_ceil(columns - i);
             rest.par_chunks_mut(task * columns)
                 .zip(norms.par_chunks_mut(task))
-                .for_each(|(rows, norms)| reflect(reflector, rows, columns, i, norms, smallest));
+                .for_each(|(rows, norms)| reflect(reflector, rows, columns, i, norms, [smallest, updated]));
         } else {
-            reflect(reflector, rest, columns, i, norms, smallest);
+            reflect(reflector, rest, columns, i, norms, [smallest, updated]);
         }
         reflector.fill(0.0);
         reflector[0] = diagonal;
@@ -122,9 +142,9 @@ fn norm_body<S: Simd>(values: &[f64]) -> f64 {
 
 dispatch! {
     /// Apply the reflection I - 2 h hᵀ to the entries of each row from `start` on, and update
-    /// the norm of what is left after `start`. A norm below `smallest` becomes 0: such a row
-    /// is never a pivot.
-    fn reflect<>(h: &[f64], rows: &mut [f64], columns: usize, start: usize, norms: &mut [f64], smallest: f64)
+    /// the norm of what is left after `start`. A norm below the first limit becomes 0: such a
+    /// row is never a pivot. A square below the second one is computed anew.
+    fn reflect<>(h: &[f64], rows: &mut [f64], columns: usize, start: usize, norms: &mut [f64], limits: [f64; 2])
     = reflect_body
 }
 #[inline(always)]
@@ -134,7 +154,7 @@ fn reflect_body<S: Simd>(
     columns: usize,
     start: usize,
     norms: &mut [f64],
-    smallest: f64,
+    [smallest, updated]: [f64; 2],
 ) {
     for (row, norm) in rows.chunks_exact_mut(columns).zip(norms) {
         let row = &mut row[start..];
@@ -147,7 +167,7 @@ fn reflect_body<S: Simd>(
             continue;
         }
         let left = *norm * *norm - row[0] * row[0];
-        *norm = if left <= SMALLEST_UPDATED { dot::<S>(&row[1..], &row[1..]) } else { left }.sqrt();
+        *norm = if left <= updated { dot::<S>(&row[1..], &row[1..]) } else { left }.sqrt();
     }
 }
 

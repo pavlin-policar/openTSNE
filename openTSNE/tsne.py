@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import inspect
 import logging
 import multiprocessing
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 from sklearn.base import BaseEstimator
 
-from openTSNE import _tsne, utils
+from openTSNE import _h2, _tsne, utils
 from openTSNE import initialization as initialization_scheme
 from openTSNE.affinity import Affinities, MultiscaleMixture
 from openTSNE.optimizer import (
@@ -226,9 +227,9 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     elif negative_gradient_method in {"fft", "FFT", "interpolation"}:
         negative_gradient_method = kl_divergence_fft
     elif negative_gradient_method in _H2_METHODS:
-        # Check the dimension and tolerance, and that this build has H2, before the
-        # optimization starts and exaggerates P
-        _import_h2().check_settings(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
+        # Check the dimension and tolerance before the optimization starts and
+        # exaggerates P
+        _h2.check_settings(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
         negative_gradient_method = kl_divergence_h2
     else:
         raise ValueError(
@@ -773,7 +774,7 @@ class TSNEEmbedding(_EmbeddingArray):
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
         ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
-        ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
+        ``h2`` or ``H2`` selects the hierarchical matrix approximation
         for 2-D or 3-D embeddings, including ``transform``.
 
     theta: float
@@ -938,17 +939,34 @@ class TSNEEmbedding(_EmbeddingArray):
             obj.dof_ = dof
         obj.optimization_iters_ = 0
 
-        # Interpolation grid variables
-        obj.interp_coeffs = None
-        obj.interp_dof = None
-        obj.box_x_lower_bounds = None
-        obj.box_y_lower_bounds = None
+        obj._drop_interpolation_grid()
 
         return obj
 
     # The H2 tree that new points are optimized against, see `_get_h2_reference`.
     # Pickles leave it out, and the class attribute stands in for it.
     _h2_reference = None
+
+    def _drop_interpolation_grid(self):
+        """Forget the grid, so that the next FFT optimization of new points
+        builds one from the current positions."""
+        self.interp_coeffs = None
+        self.interp_dof = None
+        self.interp_positions_hash = None
+        self.box_x_lower_bounds = None
+        self.box_y_lower_bounds = None
+
+    def _positions_hash(self):
+        return hashlib.blake2b(np.ascontiguousarray(self)).digest()
+
+    def _drop_outdated_interpolation_grid(self):
+        """Drop the grid if the points have moved since it was built, whether by
+        in-place optimization or by hand."""
+        if (
+            self.interp_coeffs is not None
+            and self.interp_positions_hash != self._positions_hash()
+        ):
+            self._drop_interpolation_grid()
 
     def optimize(
         self,
@@ -1003,7 +1021,7 @@ class TSNEEmbedding(_EmbeddingArray):
             resulting in faster convergence.
 
         negative_gradient_method: str
-            ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
+            ``h2`` or ``H2`` selects the hierarchical matrix approximation
             for 2-D or 3-D embeddings. ``auto`` never selects H2. It
             chooses between Barnes-Hut (``bh``, ``BH``,
             ``barnes-hut``) for smaller data sets and interpolation (``fft``,
@@ -1253,14 +1271,6 @@ class TSNEEmbedding(_EmbeddingArray):
                 f"`prepare_partial` and `optimize` to add points to the embedding."
             )
 
-        # A saved embedding may be loaded by a build without H2. Check before
-        # centering changes its coordinates in place.
-        if self.gradient_descent_params.get("negative_gradient_method") in _H2_METHODS:
-            _import_h2()
-
-        # Center the current embedding
-        self -= (np.max(self, axis=0) + np.min(self, axis=0)) / 2
-
         embedding = self.prepare_partial(
             X,
             initialization=initialization,
@@ -1420,9 +1430,6 @@ class TSNEEmbedding(_EmbeddingArray):
         if dof is None:
             dof = self.dof_
 
-        # Center embedding into our grid
-        self -= (np.max(self, axis=0) + np.min(self, axis=0)) / 2
-
         if self.shape[1] == 1:
             f = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d
         elif self.shape[1] == 2:
@@ -1439,6 +1446,7 @@ class TSNEEmbedding(_EmbeddingArray):
             padding=padding,
         )
         self.interp_dof = dof
+        self.interp_positions_hash = self._positions_hash()
 
         if len(result) == 2:  # 1d case
             self.interp_coeffs, self.box_x_lower_bounds = result
@@ -1450,6 +1458,23 @@ class TSNEEmbedding(_EmbeddingArray):
             raise RuntimeError(
                 "Prepare interpolation grid function returned >3 values!"
             )
+
+    def _interpolation_grid_ball(self):
+        """The center and radius of the largest ball inside the interpolation grid:
+        the whole grid in 1-D, a disc in 2-D."""
+        bounds = [self.box_x_lower_bounds, self.box_y_lower_bounds][:self.shape[1]]
+        lower = np.array([b[0] for b in bounds])
+        # The grid is equally wide along each dimension
+        box_width = bounds[0][1] - bounds[0][0]
+        radius = (bounds[0][-1] + box_width - lower[0]) / 2
+        return lower + radius, radius
+
+    def _padded_ball(self, padding=0.25):
+        """The center and radius of the ball that `_interpolation_grid_ball` finds in a
+        grid with this padding, for methods without a grid."""
+        lower, upper = np.min(self, axis=0), np.max(self, axis=0)
+        center = np.asarray((lower + upper) / 2)
+        return center, np.max(upper - lower) / 2 * (1 + padding)
 
     # Sentinel marking the start of openTSNE-specific pickle state. The
     # numpy ndarray pickle state is a tuple of opaque values, so we append a
@@ -1470,6 +1495,7 @@ class TSNEEmbedding(_EmbeddingArray):
             "kl_divergence_": self.kl_divergence_,
             "interp_coeffs": self.interp_coeffs,
             "interp_dof": self.interp_dof,
+            "interp_positions_hash": self.interp_positions_hash,
             "box_x_lower_bounds": self.box_x_lower_bounds,
             "box_y_lower_bounds": self.box_y_lower_bounds,
             "dof_": self.dof_,
@@ -1506,6 +1532,8 @@ class TSNEEmbedding(_EmbeddingArray):
         self.kl_divergence_ = payload["kl_divergence_"]
         self.interp_coeffs = payload["interp_coeffs"]
         self.interp_dof = payload["interp_dof"]
+        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        self.interp_positions_hash = payload.get("interp_positions_hash")
         self.box_x_lower_bounds = payload["box_x_lower_bounds"]
         self.box_y_lower_bounds = payload["box_y_lower_bounds"]
         self.dof_ = payload["dof_"]
@@ -1532,6 +1560,8 @@ class TSNEEmbedding(_EmbeddingArray):
         self.dof_ = dof if isinstance(dof, (int, float)) else None
         # A stored grid was built with the embedding's own, fixed dof
         self.interp_dof = self.dof_
+        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        self.interp_positions_hash = None
 
         if len(state) == 12:
             self.optimizer = gradient_descent()
@@ -1729,10 +1759,9 @@ class TSNE(BaseEstimator):
         ``FFT`` or ``interpolation``. Alternatively, you can use ``auto`` to
         approximately select the faster method.
 
-        ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for 2-D or 3-D embeddings. It requires a build with a Rust
-        toolchain. ``auto`` never selects H2. During ``transform``, the hierarchy
-        is built only on the fitted points.
+        ``h2`` or ``H2`` selects the hierarchical matrix approximation for 2-D
+        or 3-D embeddings. ``auto`` never selects H2. During ``transform``, the
+        hierarchy is built only on the fitted points.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -2268,25 +2297,12 @@ def kl_divergence_fft(
     )
 
 
-def _import_h2():
-    try:
-        import openTSNE._h2 as _h2
-    except ModuleNotFoundError as e:
-        if e.name != "openTSNE._h2":
-            raise
-        raise RuntimeError(
-            "This build of openTSNE lacks H2. Build it with a Rust toolchain "
-            "(https://rustup.rs), or select `bh` or `fft`."
-        ) from e
-    return _h2
-
-
 def _get_h2_reference(reference_embedding, dof, tolerance, n_jobs):
     """The H2 tree of a reference embedding, kept on the embedding and built
     again only if its coordinates, the dof or the tolerance have changed."""
     reference = getattr(reference_embedding, "_h2_reference", None)
     if reference is None or not reference.matches(reference_embedding, dof, tolerance):
-        reference = _import_h2().H2Reference(
+        reference = _h2.H2Reference(
             reference_embedding, dof, tolerance=tolerance, num_threads=n_jobs
         )
         # A plain array cannot hold attributes
@@ -2310,7 +2326,7 @@ def kl_divergence_h2(
 
     if reference_embedding is None:
         reference_embedding = embedding
-        sum_Q, alpha_grad_neg = _import_h2().estimate_negative_gradient_h2(
+        sum_Q, alpha_grad_neg = _h2.estimate_negative_gradient_h2(
             embedding,
             gradient,
             dof=dof,
@@ -2328,7 +2344,7 @@ def kl_divergence_h2(
             raise ValueError("Expected one affinity per query and reference point pair.")
         reference = h2_params.get("reference")
         if reference is None:
-            reference = _import_h2().H2Reference(
+            reference = _h2.H2Reference(
                 reference_embedding, dof, num_threads=n_jobs, **h2_params
             )
         sum_Q = reference.subtract(embedding, gradient, n_jobs)
@@ -2611,6 +2627,9 @@ class gradient_descent:
                 stacklevel=2,
             )
 
+        if reference_embedding is not None:
+            reference_embedding._drop_outdated_interpolation_grid()
+
         # The interpolation grid encodes the kernel the new points are optimized
         # with, so it is rebuilt whenever they use a different dof
         if (
@@ -2624,13 +2643,17 @@ class gradient_descent:
             reference_embedding.prepare_interpolation_grid(dof=dof)
 
         # If we're running transform and using the interpolation scheme, then we
-        # should limit the range where new points can go to
+        # should limit the range where new points can go to. H2 has the same limit:
+        # its tree sums the forces on distant points one reference point at a time
         should_limit_range = False
         if reference_embedding is not None:
-            if reference_embedding.box_x_lower_bounds is not None:
+            if objective_function is kl_divergence_h2:
+                clip_center, clip_radius = reference_embedding._padded_ball()
+                # A reference without extent gives no scale to limit the range by
+                should_limit_range = clip_radius > 0
+            elif reference_embedding.box_x_lower_bounds is not None:
+                clip_center, clip_radius = reference_embedding._interpolation_grid_ball()
                 should_limit_range = True
-                lower_limit = reference_embedding.box_x_lower_bounds[0]
-                upper_limit = reference_embedding.box_x_lower_bounds[-1]
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2686,6 +2709,14 @@ class gradient_descent:
             compute_dof_grad = False
 
         initial_iter = getattr(embedding, "optimization_iters_", 0) or 0
+
+        # New points may start anywhere, but the interpolation is only valid on the
+        # grid, so limit them before the first gradient as well
+        if should_limit_range:
+            _, clipped = utils.clip_to_ball(
+                embedding, clip_radius, inplace=True, center=clip_center
+            )
+            self.optimizers["embedding"].reset_momentum(clipped)
 
         for iteration in range(n_iter):
             should_call_callback = (
@@ -2783,19 +2814,13 @@ class gradient_descent:
             if reference_embedding is None:
                 embedding -= np.mean(embedding, axis=0)
 
-            # Limit any new points within the circle defined by the interpolation grid
+            # Limit any new points to the range around the reference, and zero
+            # out the momentum terms for the points that hit the boundary
             if should_limit_range:
-                if embedding.shape[1] == 1:
-                    mask = (embedding < lower_limit) | (embedding > upper_limit)
-                    np.clip(embedding, lower_limit, upper_limit, out=embedding)
-                elif embedding.shape[1] == 2:
-                    r_limit = max(abs(lower_limit), abs(upper_limit))
-                    embedding, mask = utils.clip_point_to_disc(
-                        embedding, r_limit, inplace=True
-                    )
-
-                # Zero out the momentum terms for the points that hit the boundary
-                self.optimizers["embedding"].reset_momentum(mask)
+                _, clipped = utils.clip_to_ball(
+                    embedding, clip_radius, inplace=True, center=clip_center
+                )
+                self.optimizers["embedding"].reset_momentum(clipped)
 
             if verbose and (iteration + 1) % 50 == 0:
                 stop_time = time()

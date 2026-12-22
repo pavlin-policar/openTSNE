@@ -24,6 +24,7 @@ pub(crate) trait Simd: Copy {
     /// `self * b + c`
     fn mul_add(self, b: Self, c: Self) -> Self;
     fn plus(self, other: Self) -> Self;
+    fn times(self, other: Self) -> Self;
     fn sum(self) -> f64;
 }
 
@@ -58,6 +59,10 @@ impl Simd for Portable {
     #[inline(always)]
     fn plus(self, other: Self) -> Self {
         Self([self.0[0] + other.0[0], self.0[1] + other.0[1]])
+    }
+    #[inline(always)]
+    fn times(self, other: Self) -> Self {
+        Self([self.0[0] * other.0[0], self.0[1] * other.0[1]])
     }
     #[inline(always)]
     fn sum(self) -> f64 {
@@ -97,6 +102,10 @@ mod neon {
         #[inline(always)]
         fn plus(self, other: Self) -> Self {
             Self(unsafe { vaddq_f64(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn times(self, other: Self) -> Self {
+            Self(unsafe { vmulq_f64(self.0, other.0) })
         }
         #[inline(always)]
         fn sum(self) -> f64 {
@@ -142,6 +151,10 @@ mod avx2 {
         #[inline(always)]
         fn plus(self, other: Self) -> Self {
             Self(unsafe { _mm256_add_pd(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn times(self, other: Self) -> Self {
+            Self(unsafe { _mm256_mul_pd(self.0, other.0) })
         }
         #[inline(always)]
         fn sum(self) -> f64 {

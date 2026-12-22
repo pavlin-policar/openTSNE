@@ -141,10 +141,6 @@ jobs:
       - bash: pip freeze -v
         displayName: 'List packages'
 
-      # openTSNE builds without the H2 extension where Rust is missing, and its tests skip
-      - bash: python -c "import openTSNE._h2"
-        displayName: 'Check that the H2 extension was built'
-
       - script: pytest -v
         timeoutInMinutes: 15
         displayName: 'Run unit tests'
@@ -205,10 +201,6 @@ jobs:
 
       - bash: pip freeze -v
         displayName: 'List packages'
-
-      # openTSNE builds without the H2 extension where Rust is missing, and its tests skip
-      - bash: python -c "import openTSNE._h2"
-        displayName: 'Check that the H2 extension was built'
 
       - script: pytest -v
         timeoutInMinutes: 15

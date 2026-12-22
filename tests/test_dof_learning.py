@@ -4,7 +4,6 @@ import logging
 import unittest
 import warnings
 from functools import partial
-from importlib.util import find_spec
 
 import numpy as np
 from sklearn import datasets
@@ -309,7 +308,6 @@ class TestKLDivergenceFFTReturnType(_ObjectiveFnMixin, unittest.TestCase):
         self.assertLess(rel_err, 1e-3, f"fft={fft:.10g}, exact={exact:.10g}")
 
 
-@unittest.skipIf(find_spec("openTSNE._h2") is None, "openTSNE built without H2")
 class TestKLDivergenceH2ReturnType(_ObjectiveFnMixin, unittest.TestCase):
     """Below 2,000 points H2 sums over all pairs, so these check the plumbing of
     kl_divergence_h2 against exact values; tests/test_h2.py covers the H2 matrix."""

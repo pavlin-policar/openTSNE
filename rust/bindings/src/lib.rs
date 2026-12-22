@@ -257,6 +257,25 @@ impl H2Reference {
         slf
     }
 
+    /// Whether the far field is compressed. Otherwise sums run over all points.
+    #[getter]
+    fn compressed(&self) -> bool {
+        match &self.0 {
+            AnyReference::Two(r) => r.is_compressed(),
+            AnyReference::Three(r) => r.is_compressed(),
+        }
+    }
+
+    /// The order of the polynomials that stand for the far field in each box, or 0 where the
+    /// kernel falls too fast for any.
+    #[getter]
+    fn order(&self) -> usize {
+        match &self.0 {
+            AnyReference::Two(r) => r.order(),
+            AnyReference::Three(r) => r.order(),
+        }
+    }
+
     /// Whether this was built from exactly these coordinates and settings.
     fn matches(&self, reference: PyReadonlyArray2<f64>, dof: f64, tolerance: f64) -> PyResult<bool> {
         let (values, kernel) = (coordinates(&reference)?, kernel(dof)?);
@@ -295,8 +314,9 @@ impl H2Reference {
             gradient: &mut [f64],
         ) -> PyResult<f64> {
             let sums = reference.sums(as_points(values));
-            if !sums.iter().all(|(z, _)| z.is_finite() && *z > 0.0) {
-                return Err(PyRuntimeError::new_err("H2 requires positive, finite query normalizations."));
+            // A point so far out that all its kernel values underflow has no Z and no force
+            if !sums.iter().all(|(z, _)| z.is_finite() && *z >= 0.0) {
+                return Err(PyRuntimeError::new_err("H2 requires finite query normalizations."));
             }
             for (gradient, (z, force)) in gradient.as_chunks_mut::<D>().0.iter_mut().zip(&sums) {
                 for (gradient, force) in gradient.iter_mut().zip(force) {

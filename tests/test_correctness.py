@@ -1,6 +1,5 @@
 import unittest
 from functools import partial
-from importlib.util import find_spec
 
 from scipy.spatial.distance import pdist, squareform
 
@@ -63,10 +62,7 @@ class TestTSNECorrectness(unittest.TestCase):
         )
 
     def test_error_exaggeration_correction_with_learned_dof(self):
-        methods = ["bh", "fft", "auto"]
-        if find_spec("openTSNE._h2") is not None:
-            methods.append("h2")
-        for method in methods:
+        for method in ["bh", "fft", "auto", "h2"]:
             with self.subTest(method=method):
                 tsne = openTSNE.TSNE(
                     neighbors="exact", negative_gradient_method=method, dof="auto"
@@ -687,6 +683,152 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(gradient, reference, rtol=1e-10, atol=atol)
                     np.testing.assert_allclose(sum_q, results[0][1], rtol=1e-10)
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
+
+
+class TestFFTGradientPointOrder(unittest.TestCase):
+    """The grid spans the embedding whichever order the points come in."""
+
+    def test_1d(self):
+        from openTSNE import _tsne
+
+        ascending = np.sort(np.random.RandomState(0).normal(0, 10, 300))
+        center = (ascending[0] + ascending[-1]) / 2
+        half_width = 1.25 * (ascending[-1] - ascending[0]) / 2
+        diff = ascending[:, None] - ascending[None]
+        q = 1 / (1 + diff ** 2)
+        force = -np.sum(q ** 2 * diff, axis=1)
+        orders = {
+            "ascending": np.arange(300),
+            "descending": np.arange(300)[::-1],
+            "largest first": np.roll(np.arange(300), 1),
+        }
+        for name, order in orders.items():
+            with self.subTest(name, kind="fit"):
+                gradient = np.zeros(300)
+                _tsne.estimate_negative_gradient_fft_1d(
+                    ascending[order], gradient, ints_in_interval=0.2
+                )
+                expected = (force / (q.sum() - 300))[order]
+                error = np.linalg.norm(gradient - expected)
+                self.assertLess(error, 1e-2 * np.linalg.norm(expected))
+
+            with self.subTest(name, kind="grid"):
+                _, bounds = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d(
+                    ascending[order], padding=0.25
+                )
+                self.assertAlmostEqual(bounds[0], center - half_width)
+                self.assertAlmostEqual(
+                    2 * bounds[-1] - bounds[-2], center + half_width
+                )
+
+    def test_2d(self):
+        from openTSNE import _tsne
+
+        # Read point by point, x before y, the coordinates of the last case
+        # only ever decrease
+        random = np.random.RandomState(0).normal(0, 10, (300, 2))
+        random[0] = [60, 0]
+        line = np.linspace(-20, 20, 300)
+        line = np.column_stack([line, line - 0.01])
+        cases = {
+            "largest last": random[::-1],
+            "largest first": random,
+            "ascending": line,
+            "descending": line[::-1],
+        }
+        for name, embedding in cases.items():
+            with self.subTest(name):
+                embedding = np.ascontiguousarray(embedding)
+                diff = embedding[:, None] - embedding[None]
+                q = 1 / (1 + np.sum(diff ** 2, axis=2))
+                force = -np.sum((q ** 2)[:, :, None] * diff, axis=1)
+                expected = force / (q.sum() - 300)
+
+                gradient = np.zeros((300, 2))
+                _tsne.estimate_negative_gradient_fft_2d(
+                    embedding, gradient, ints_in_interval=0.25
+                )
+                error = np.linalg.norm(gradient - expected, axis=1).max()
+                self.assertLess(
+                    error, 1e-2 * np.linalg.norm(expected, axis=1).max()
+                )
+
+
+class TestInterpolationGridGeometry(unittest.TestCase):
+    def test_2d_grid_is_square_and_surrounds_the_embedding(self):
+        """The FFT needs equally spaced nodes, and the 2-D grid uses the same
+        spacing and number of boxes on both axes, also for embeddings that are
+        off-center and longer along one axis."""
+        from openTSNE import _tsne
+
+        rs = np.random.RandomState(0)
+        for scale, shift in [((5, 5), (0, 0)), ((20, 2), (40, -25)), ((2, 20), (-300, 7))]:
+            with self.subTest(scale=scale, shift=shift):
+                embedding = rs.normal(0, 1, (300, 2)) * scale + shift
+                _, x_bounds, y_bounds = (
+                    _tsne.prepare_negative_gradient_fft_interpolation_grid_2d(
+                        embedding, padding=0.25
+                    )
+                )
+                n_boxes = int(np.sqrt(len(x_bounds)))
+                self.assertEqual(n_boxes ** 2, len(x_bounds))
+                self.assertEqual(n_boxes ** 2, len(y_bounds))
+                # x varies along the columns and y along the rows
+                x_edges = x_bounds.reshape(n_boxes, n_boxes)[0]
+                y_edges = y_bounds.reshape(n_boxes, n_boxes)[:, 0]
+                np.testing.assert_array_equal(x_bounds, np.tile(x_edges, n_boxes))
+                np.testing.assert_array_equal(y_bounds, np.repeat(y_edges, n_boxes))
+
+                center = (embedding.max(axis=0) + embedding.min(axis=0)) / 2
+                side = 1.25 * np.ptp(embedding, axis=0).max()
+                box_width = side / n_boxes
+                np.testing.assert_allclose(np.diff(x_edges), box_width)
+                np.testing.assert_allclose(np.diff(y_edges), box_width)
+                np.testing.assert_allclose(
+                    [x_edges[0], y_edges[0]], center - side / 2
+                )
+
+
+class TestFFTGradientOutsideOfGrid(unittest.TestCase):
+    """New points may start out beyond any side of the interpolation grid. By
+    symmetry, points on opposite sides are pushed in opposite directions."""
+
+    def test_1d(self):
+        from openTSNE import _tsne
+
+        reference = np.random.RandomState(0).normal(0, 5, 200)
+        reference = np.concatenate([reference, -reference])
+        new = np.array([1.5, -1.5]) * reference.max()
+        grid = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d(
+            reference, padding=0.25
+        )
+        gradient = np.zeros(2)
+        _tsne.estimate_negative_gradient_fft_1d_with_grid(new, gradient, *grid, 3, 1)
+        self.assertNotEqual(gradient[0], 0)
+        np.testing.assert_allclose(gradient[1], -gradient[0], rtol=1e-6)
+
+    def test_2d(self):
+        from openTSNE import _tsne
+
+        reference = np.random.RandomState(0).normal(0, 5, (200, 2))
+        reference = np.concatenate([reference, -reference])
+        grid = _tsne.prepare_negative_gradient_fft_interpolation_grid_2d(
+            reference, padding=0.25
+        )
+        # A coordinate of 0 would lie on the edge between two boxes, where the
+        # interpolation is not symmetric
+        for direction in ([1, 0.01], [0.01, 1], [1, 1]):
+            with self.subTest(direction=direction):
+                new = np.array([direction, np.negative(direction)], dtype=float)
+                new *= 1.5 * reference.max()
+                gradient = np.zeros((2, 2))
+                _tsne.estimate_negative_gradient_fft_2d_with_grid(
+                    new, gradient, *grid, 3, 1
+                )
+                self.assertTrue(np.any(gradient[0] != 0))
+                np.testing.assert_allclose(
+                    gradient[1], -gradient[0], rtol=1e-6, atol=1e-10
+                )
 
 
 class TestFFTGradientMaxNumIntervals(unittest.TestCase):

@@ -1,5 +1,6 @@
 import copy
 import inspect
+import itertools
 import logging
 import pickle
 import unittest
@@ -953,12 +954,12 @@ class TestGradientDescentOptimizer(unittest.TestCase):
         )
 
     def test_gains_are_zeroed_only_for_points_hitting_grid_boundary(self):
-        for n_components in (1, 2):
-            tsne = TSNE(n_components=n_components, negative_gradient_method="fft")
+        for n_components, method in ((1, "fft"), (2, "fft"), (2, "h2")):
+            tsne = TSNE(n_components=n_components, negative_gradient_method=method)
             embedding = tsne.prepare_initial(self.x)
             embedding.optimize(10, inplace=True)
 
-            # Start the first point far outside of the interpolation grid, so
+            # Start the first point far outside of the range of new points, so
             # it is clipped to the boundary in every iteration
             initialization = np.array(embedding.prepare_partial(self.x_test))
             initialization[0] = 1e3
@@ -1497,7 +1498,327 @@ class TestTransformInitializationWithMissingNeighbors(unittest.TestCase):
             np.zeros((5, 3)), self.embedding, self.neighbors, self.distances
         )
         expected = [
-            np.average(self.embedding[n[n >= 0]], axis=0, weights=d[n >= 0])
+            np.average(self.embedding[n[n >= 0]], axis=0, weights=1 / d[n >= 0])
             for n, d in zip(self.neighbors, self.distances)
         ]
         np.testing.assert_allclose(result, expected)
+
+
+class TestWeightedMeanInitialization(unittest.TestCase):
+    def setUp(self):
+        self.embedding = np.array([[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]])
+        self.neighbors = np.array([[0, 1, 2]])
+
+    def weighted_mean(self, distances):
+        return initialization.weighted_mean(
+            np.zeros((1, 3)), self.embedding, self.neighbors, np.array([distances])
+        )
+
+    def test_closer_neighbors_weigh_more(self):
+        np.testing.assert_allclose(self.weighted_mean([1.0, 2.0, 2.0]), [[2, 2]])
+
+    def test_neighbors_at_distance_zero(self):
+        np.testing.assert_allclose(self.weighted_mean([0.0, 1.0, 2.0]), [[0, 0]])
+        np.testing.assert_allclose(self.weighted_mean([0.0, 0.0, 2.0]), [[4, 0]])
+        np.testing.assert_allclose(self.weighted_mean([0.0, 0.0, 0.0]), [[8 / 3, 8 / 3]])
+
+    def test_training_points_are_placed_at_their_position(self):
+        x = np.random.RandomState(0).normal(size=(100, 5))
+        embedding = openTSNE.TSNE(
+            early_exaggeration_iter=0, n_iter=10, perplexity=10, random_state=0
+        ).fit(x)
+        partial_embedding = embedding.prepare_partial(x, initialization="weighted")
+        np.testing.assert_allclose(partial_embedding, embedding)
+
+
+class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
+    """New points are placed relative to the reference embedding, so optimizing
+    them must not move the reference, wherever it lies."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.RandomState(0)
+        cls.x = np.vstack([rng.normal(0, 1, (250, 5)), rng.normal(6, 1, (50, 5))])
+        cls.x_new = cls.x[::30] + 0.01
+        cls.embeddings = {
+            n_components: TSNE(
+                n_components=n_components,
+                early_exaggeration_iter=25,
+                n_iter=75,
+                negative_gradient_method="h2" if n_components == 3 else "fft",
+                random_state=0,
+            ).fit(cls.x)
+            for n_components in (1, 2, 3)
+        }
+
+    def off_center_reference(self, n_components):
+        reference = copy.deepcopy(self.embeddings[n_components])
+        reference += np.array([40, -25, 30])[:n_components]
+        return reference
+
+    @staticmethod
+    def exact_gradient(partial, reference, dof):
+        """The gradient of the new points from all-pairs sums."""
+        diff = np.asarray(partial)[:, None] - np.asarray(reference)[None]
+        q = 1 / (1 + np.sum(diff ** 2, axis=2) / dof)
+        kernel = q ** dof
+        repulsion = kernel * q / kernel.sum(axis=1, keepdims=True)
+        attraction = partial.P.toarray() * q
+        return np.sum((attraction - repulsion)[:, :, None] * diff, axis=1)
+
+    def test_reference_does_not_move(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                before = np.array(reference)
+                partial = reference.prepare_partial(self.x_new)
+                partial.optimize(1, learning_rate=1e-4, negative_gradient_method="fft")
+                np.testing.assert_array_equal(reference, before)
+
+    def test_gradient_matches_all_pairs_sums(self):
+        for n_components, dof in itertools.product((1, 2), (1, 0.7)):
+            with self.subTest(n_components=n_components, dof=dof):
+                reference = self.off_center_reference(n_components)
+                partial = reference.prepare_partial(self.x_new, dof=dof)
+                expected = self.exact_gradient(partial, reference, dof)
+
+                states = []
+                partial.optimize(
+                    1,
+                    learning_rate=1e-4,
+                    negative_gradient_method="fft",
+                    callbacks=lambda state: states.append(state),
+                    callbacks_every_iters=1,
+                )
+                error = np.linalg.norm(states[0].gradient - expected)
+                self.assertLess(error, 1e-2 * np.linalg.norm(expected))
+
+    def test_boundary_surrounds_the_reference(self):
+        for n_components, method in ((1, "fft"), (2, "fft"), (2, "h2"), (3, "h2")):
+            with self.subTest(n_components=n_components, method=method):
+                reference = self.off_center_reference(n_components)
+                points = np.asarray(reference)
+                center = (points.max(axis=0) + points.min(axis=0)) / 2
+                radius = 1.25 * np.ptp(points, axis=0).max() / 2
+
+                start = np.array(reference.prepare_partial(self.x_new))
+                start[0] = center + 1e3
+                start[1] = center - 1e3
+                partial = reference.prepare_partial(self.x_new, initialization=start)
+                partial = partial.optimize(
+                    1, learning_rate=1e-4, negative_gradient_method=method
+                )
+
+                direction = np.ones(n_components) / np.sqrt(n_components)
+                np.testing.assert_allclose(
+                    partial[0], center + radius * direction, atol=1e-8
+                )
+                np.testing.assert_allclose(
+                    partial[1], center - radius * direction, atol=1e-8
+                )
+                # Points inside of the boundary hardly move in one tiny step
+                np.testing.assert_allclose(partial[2:], start[2:], atol=1e-2)
+
+    def test_first_gradient_is_evaluated_inside_the_boundary(self):
+        """Points that start outside of the range around the reference, where FFT
+        has no grid, are moved to the boundary before the first gradient."""
+        for n_components, method in ((1, "fft"), (2, "fft"), (2, "h2"), (3, "h2")):
+            with self.subTest(n_components=n_components, method=method):
+                reference = self.off_center_reference(n_components)
+                points = np.asarray(reference)
+                center = (points.max(axis=0) + points.min(axis=0)) / 2
+                radius = 1.25 * np.ptp(points, axis=0).max() / 2
+
+                start = np.array(reference.prepare_partial(self.x_new))
+                start[0] = center + 1e3
+                start[1] = center - 1e3
+                partial = reference.prepare_partial(self.x_new, initialization=start)
+
+                states = []
+                partial.optimize(
+                    1,
+                    learning_rate=1e-4,
+                    negative_gradient_method=method,
+                    callbacks=lambda state: states.append(state),
+                    callbacks_every_iters=1,
+                )
+                evaluated = np.asarray(states[0].embedding)
+                distances = np.linalg.norm(evaluated - center, axis=1)
+                self.assertLessEqual(distances.max(), radius + 1e-8)
+                np.testing.assert_array_equal(evaluated[2:], start[2:])
+
+                # The gradient belongs to the positions after clipping
+                clipped = reference.prepare_partial(
+                    self.x_new, initialization=evaluated.copy()
+                )
+                expected = self.exact_gradient(clipped, reference, 1)
+                error = np.linalg.norm(states[0].gradient - expected)
+                self.assertLess(error, 1e-2 * np.linalg.norm(expected))
+
+    def test_transform_does_not_move_the_reference(self):
+        for n_components, method in (
+            (1, "bh"), (2, "bh"), (1, "fft"), (2, "fft"), (2, "h2"), (3, "h2")
+        ):
+            with self.subTest(n_components=n_components, method=method):
+                reference = self.off_center_reference(n_components)
+                reference.gradient_descent_params["negative_gradient_method"] = method
+                before = np.array(reference)
+                first = reference.transform(self.x_new)
+                second = reference.transform(self.x_new)
+                np.testing.assert_array_equal(reference, before)
+                np.testing.assert_array_equal(first, second)
+
+    def test_pickled_grid_is_reused(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.off_center_reference(n_components)
+                expected = reference.prepare_partial(self.x_new).optimize(
+                    5, learning_rate=0.1
+                )
+                loaded = pickle.loads(pickle.dumps(reference))
+                with patch.object(
+                    TSNEEmbedding, "prepare_interpolation_grid"
+                ) as prepare_grid:
+                    actual = loaded.prepare_partial(self.x_new).optimize(
+                        5, learning_rate=0.1
+                    )
+                prepare_grid.assert_not_called()
+                np.testing.assert_array_equal(actual, expected)
+
+
+class TestInterpolationGridFollowsReference(unittest.TestCase):
+    """The interpolation grid describes the reference embedding at the positions
+    it was built from, so it must not outlive them."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.RandomState(0)
+        cls.x = np.vstack([rng.normal(0, 1, (250, 5)), rng.normal(6, 1, (50, 5))])
+        cls.x_new = cls.x[::30] + 0.01
+        cls.embeddings = {
+            n_components: TSNE(
+                n_components=n_components,
+                early_exaggeration_iter=25,
+                n_iter=75,
+                negative_gradient_method="fft",
+                random_state=0,
+            ).fit(cls.x)
+            for n_components in (1, 2)
+        }
+
+    def reference_with_grid(self, n_components):
+        reference = copy.deepcopy(self.embeddings[n_components])
+        reference.transform(self.x_new, n_iter=1)
+        self.assertIsNotNone(reference.interp_coeffs)
+        return reference
+
+    def first_gradient(self, reference):
+        states = []
+        reference.prepare_partial(self.x_new).optimize(
+            1,
+            learning_rate=1e-4,
+            negative_gradient_method="fft",
+            callbacks=lambda state: states.append(state),
+            callbacks_every_iters=1,
+        )
+        return states[0].gradient
+
+    def assert_grid_is_current(self, reference):
+        fresh = copy.deepcopy(reference)
+        fresh._drop_interpolation_grid()
+        np.testing.assert_array_equal(
+            self.first_gradient(reference), self.first_gradient(fresh)
+        )
+
+    def test_inplace_optimization(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                reference.optimize(100, inplace=True, exaggeration=0.5)
+                self.assert_grid_is_current(reference)
+
+    def test_interrupted_inplace_optimization(self):
+        for n_components, propagate in itertools.product((1, 2), (False, True)):
+            with self.subTest(n_components=n_components, propagate=propagate):
+                reference = self.reference_with_grid(n_components)
+                before = np.array(reference)
+                params = dict(
+                    inplace=True,
+                    exaggeration=0.5,
+                    callbacks=lambda state: True,
+                    callbacks_every_iters=50,
+                    propagate_exception=propagate,
+                )
+                if propagate:
+                    with self.assertRaises(openTSNE.tsne.OptimizationInterrupt):
+                        reference.optimize(100, **params)
+                else:
+                    reference.optimize(100, **params)
+                self.assertFalse(np.array_equal(reference, before))
+                self.assert_grid_is_current(reference)
+
+    def test_callback_snapshot_of_inplace_optimization(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                states = []
+                reference.optimize(
+                    50,
+                    inplace=True,
+                    exaggeration=0.5,
+                    callbacks=lambda state: states.append(state),
+                    callbacks_every_iters=50,
+                )
+                self.assert_grid_is_current(states[0].embedding)
+
+    def test_positions_changed_by_hand(self):
+        def shift(embedding):
+            embedding += 5
+
+        def move_one_point(embedding):
+            embedding[0] += 5
+
+        def scale_through_a_view(embedding):
+            view = np.asarray(embedding)
+            np.multiply(view, 1.5, out=view)
+
+        for n_components, change in itertools.product(
+            (1, 2), (shift, move_one_point, scale_through_a_view)
+        ):
+            with self.subTest(n_components=n_components, change=change.__name__):
+                reference = self.reference_with_grid(n_components)
+                change(reference)
+                self.assert_grid_is_current(reference)
+
+    def test_outdated_grid_does_not_limit_barnes_hut(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                reference += 1000
+                start = np.array(reference.prepare_partial(self.x_new))
+                partial = reference.prepare_partial(self.x_new).optimize(
+                    1, learning_rate=1e-4, negative_gradient_method="bh"
+                )
+                np.testing.assert_allclose(partial, start, atol=1e-2)
+
+    def test_pickled_grid_without_positions_hash_is_rebuilt(self):
+        """Pickles from before the hash was stored may hold an outdated grid."""
+        reference = self.reference_with_grid(2)
+        expected = self.first_gradient(reference)
+        constructor, args, state = reference.__reduce__()
+        payload = dict(state[-1])
+        payload.pop("interp_positions_hash", None)
+        payload["interp_coeffs"] = np.zeros_like(payload["interp_coeffs"])
+        loaded = constructor(*args)
+        loaded.__setstate__(state[:-1] + (payload,))
+        np.testing.assert_array_equal(self.first_gradient(loaded), expected)
+
+    def test_repeated_transform_reuses_the_grid(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                with patch.object(
+                    TSNEEmbedding, "prepare_interpolation_grid"
+                ) as prepare_grid:
+                    reference.transform(self.x_new, n_iter=1)
+                prepare_grid.assert_not_called()

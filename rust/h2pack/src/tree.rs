@@ -106,6 +106,11 @@ impl<const D: usize> Tree<D> {
         &self.order
     }
 
+    /// The number of points in the largest leaf.
+    pub(crate) fn largest_leaf(&self) -> usize {
+        self.leaves.iter().map(|&i| self.nodes[i].points.len()).max().unwrap_or(0)
+    }
+
     pub fn root(&self) -> usize {
         self.nodes.len() - 1
     }

@@ -37,9 +37,7 @@ If you wish to install openTSNE from source, please run
 
 in the root directory to install the appropriate dependencies and compile the necessary binary files.
 
-Please note that openTSNE requires a C/C++ compiler to be available on the system. Additionally, numpy must be pre-installed in the active environment.
-
-The H2 approximation (``negative_gradient_method="h2"``) is written in Rust. It is built if a `Rust toolchain <https://rustup.rs>`_, version 1.89 or newer, is available, and left out otherwise.
+Please note that openTSNE requires a C/C++ compiler and a `Rust toolchain <https://rustup.rs>`_, version 1.89 or newer, to be available on the system. Additionally, numpy must be pre-installed in the active environment.
 
 In order for openTSNE to utilize multiple threads, the C/C++ compiler must support ``OpenMP``. In practice, almost all compilers implement this with the exception of older version of ``clang`` on OSX systems.
 

@@ -417,18 +417,16 @@ else:
     extensions.append(extension_)
 
 
-# The H2 extension is written in Rust. Without a Rust toolchain, openTSNE is built without it
-rust_extensions = []
-if not os.environ.get("OPENTSNE_NO_H2"):
-    rust_extensions.append(
-        RustExtension(
-            "openTSNE._h2",
-            path="rust/bindings/Cargo.toml",
-            binding=Binding.PyO3,
-            args=["--locked"],
-            optional=True,
-        )
+rust_extensions = [
+    RustExtension(
+        "openTSNE._h2",
+        path="rust/bindings/Cargo.toml",
+        binding=Binding.PyO3,
+        args=["--locked"],
+        # Editable installs are unoptimized otherwise, and many times slower
+        debug=False,
     )
+]
 
 
 def readme():
