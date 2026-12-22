@@ -4,20 +4,18 @@
    pair of points, and one call of the math library per pair costs several times the rest
    of the row. h2_log and h2_exp use nothing but arithmetic and operations on the bits, so
    every compiler can turn a loop over them into vector instructions, with SSE2 or NEON and
-   up. Both are within 3 units in the last place. macOS has array functions of its own in
-   Accelerate, which are part of the system and somewhat faster still. */
+   up. Both are within 3 units in the last place. */
 #pragma once
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-
-#ifdef __APPLE__
-#include <Accelerate/Accelerate.h>
-#endif
+#include <string.h>
 
 #define H2_CHUNK 256
 
-typedef union { double d; uint64_t u; } h2_bits;
+/* The bits of a double and back. A union would keep gcc from vectorizing the loops */
+static inline uint64_t h2_to_bits(double d) { uint64_t u; memcpy(&u, &d, sizeof u); return u; }
+static inline double h2_from_bits(uint64_t u) { double d; memcpy(&d, &u, sizeof d); return d; }
 
 /* a * b + c, in one instruction where there is one: the build turns off the contraction of
    expressions, and without it the polynomials take twice as long */
@@ -30,14 +28,11 @@ typedef union { double d; uint64_t u; } h2_bits;
 /* log(u) for u >= 1, after fdlibm's e_log.c: u = 2^k (1 + f) with 1 + f in
    [sqrt(1/2), sqrt(2)) */
 static inline double h2_log(double u) {
-    h2_bits b, m, k;
-    b.d = u;
-    k.u = (b.u - 0x3FE6A09E667F3BCDull) >> 52;
-    m.u = b.u - (k.u << 52);
+    const uint64_t b = h2_to_bits(u);
+    const uint64_t k = (b - 0x3FE6A09E667F3BCDull) >> 52;
     /* The integer k as a double: the low bits of 2^52 + k hold it */
-    k.u |= 0x4330000000000000ull;
-    const double kd = k.d - 4503599627370496.0;
-    const double f = m.d - 1.0;
+    const double kd = h2_from_bits(k | 0x4330000000000000ull) - 4503599627370496.0;
+    const double f = h2_from_bits(b - (k << 52)) - 1.0;
     const double s = f / (2.0 + f), z = s * s, h = 0.5 * f * f;
     const double w = z * z;
     const double r1 = H2_FMA(w, H2_FMA(w, 1.531383769920937332e-01, 2.222219843214978396e-01),
@@ -51,44 +46,33 @@ static inline double h2_log(double u) {
 /* exp(y) for y <= 700, with 0 for what would be subnormal: y = k log(2) + r with
    |r| <= log(2) / 2, and the Taylor polynomial of exp(r) */
 static inline double h2_exp(double y) {
-    h2_bits t, scale;
     /* Adding 1.5 * 2^52 rounds to an integer, which the low bits of the sum then hold */
-    t.d = y * 1.44269504088896338700e+00 + 6755399441055744.0;
-    const double kd = t.d - 6755399441055744.0;
+    const double t = y * 1.44269504088896338700e+00 + 6755399441055744.0;
+    const double kd = t - 6755399441055744.0;
     const double r = H2_FMA(kd, -1.90821492927058770002e-10, H2_FMA(kd, -6.93147180369123816490e-01, y));
     const double r2 = r * r, r4 = r2 * r2;
-    scale.u = (t.u + 1023u) << 52;
+    const double scale = h2_from_bits((h2_to_bits(t) + 1023u) << 52);
     /* 1 + r + r² / 2 + ... + r^12 / 12!, in pairs of terms, which do not wait for each other */
     const double p1 = H2_FMA(r2, H2_FMA(r, 1.0 / 6, 1.0 / 2), r);
     const double p2 = H2_FMA(r2, H2_FMA(r, 1.0 / 5040, 1.0 / 720), H2_FMA(r, 1.0 / 120, 1.0 / 24));
     const double p3 = H2_FMA(r2, H2_FMA(r, 1.0 / 39916800, 1.0 / 3628800), H2_FMA(r, 1.0 / 362880, 1.0 / 40320));
     const double p4 = H2_FMA(r4, 1.0 / 479001600, p3);
     const double p = 1.0 + H2_FMA(r4, H2_FMA(r4, p4, p2), p1);
-    return y < -708.0 ? 0.0 : p * scale.d;
+    return y < -708.0 ? 0.0 : p * scale;
 }
 
 /* t[j] = log(1 + x[j]) for x[j] >= 0 */
 static inline void h2_log_row(const double *x, int n, double *t) {
-#ifdef __APPLE__
-    vvlog1p(t, x, &n);
-#else
     int j;
     #pragma omp simd
     for (j = 0; j < n; j++) t[j] = h2_log(1.0 + x[j]);
-#endif
 }
 
 /* k[j] = exp(a t[j]) */
 static inline void h2_exp_row(const double *t, int n, double a, double *k) {
     int j;
-#ifdef __APPLE__
-    #pragma omp simd
-    for (j = 0; j < n; j++) k[j] = a * t[j];
-    vvexp(k, k, &n);
-#else
     #pragma omp simd
     for (j = 0; j < n; j++) k[j] = h2_exp(a * t[j]);
-#endif
 }
 
 /* x[j] = c |p - q_j|² for the point p = i of coord0 and the n points q_j from j0 on of

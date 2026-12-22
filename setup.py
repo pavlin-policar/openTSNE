@@ -371,8 +371,11 @@ class CythonBuildExt(build_ext):
             else:
                 extension.extra_compile_args += omp_compile_args
             if compiler == "unix" and is_h2:
+                # The last two change no result. Without them gcc does not vectorize the
+                # exponential of _h2_kernels.h
                 extension.extra_compile_args += [
-                    "-std=gnu11", "-fno-fast-math", "-ffp-contract=off"]
+                    "-std=gnu11", "-fno-fast-math", "-ffp-contract=off",
+                    "-fno-trapping-math", "-fno-math-errno"]
 
         # Add numpy and system include directories
         for extension in self.extensions:
@@ -438,8 +441,6 @@ extensions.append(Extension(
     depends=["openTSNE/_h2_kernels.h", *sorted(str(path) for path in h2_path.rglob("*.h"))],
     include_dirs=["openTSNE", str(h2_path)],
     libraries=["m"] if os.name == "posix" else [],
-    # Array versions of log and exp, part of macOS
-    extra_link_args=["-framework", "Accelerate"] if platform.system() == "Darwin" else [],
     language="c",
 ))
 

@@ -5,11 +5,11 @@ The reference needs a BLAS, Accelerate or OpenBLAS, and runs in a separate proce
 strict floating point arithmetic. The comparison covers fresh forces, not optimizer
 schedules.
 
-Run it from the root of the openTSNE checkout, or with openTSNE installed. Where
-both sum over all pairs, they agree to rounding. Through an H2 matrix they agree to 3 times
-its tolerance, as two approximations that each keep to it: openTSNE draws the candidates for the proxy points from a generator of its own,
-which selects other proxy points. Up to that change (openTSNE 42966fb) the two agreed to
-rounding there as well.
+Run it from the root of the openTSNE checkout, or with openTSNE installed. Where both
+sum over all pairs, they agree to rounding. Through an H2 matrix they agree to 3 times
+its tolerance, as two approximations that each keep to it: openTSNE draws the candidates
+for the proxy points from a generator of its own, which selects other proxy points. Up to
+that change (openTSNE 42966fb) the two agreed to rounding there as well.
 """
 import ctypes as ct
 import os
