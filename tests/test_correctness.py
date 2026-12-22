@@ -685,6 +685,48 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
 
 
+class TestFFTGradientOutsideOfGrid(unittest.TestCase):
+    """New points may start out beyond any side of the interpolation grid. By
+    symmetry, points on opposite sides are pushed in opposite directions."""
+
+    def test_1d(self):
+        from openTSNE import _tsne
+
+        reference = np.random.RandomState(0).normal(0, 5, 200)
+        reference = np.concatenate([reference, -reference])
+        new = np.array([1.5, -1.5]) * reference.max()
+        grid = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d(
+            reference, padding=0.25
+        )
+        gradient = np.zeros(2)
+        _tsne.estimate_negative_gradient_fft_1d_with_grid(new, gradient, *grid, 3, 1)
+        self.assertNotEqual(gradient[0], 0)
+        np.testing.assert_allclose(gradient[1], -gradient[0], rtol=1e-6)
+
+    def test_2d(self):
+        from openTSNE import _tsne
+
+        reference = np.random.RandomState(0).normal(0, 5, (200, 2))
+        reference = np.concatenate([reference, -reference])
+        grid = _tsne.prepare_negative_gradient_fft_interpolation_grid_2d(
+            reference, padding=0.25
+        )
+        # A coordinate of 0 would lie on the edge between two boxes, where the
+        # interpolation is not symmetric
+        for direction in ([1, 0.01], [0.01, 1], [1, 1]):
+            with self.subTest(direction=direction):
+                new = np.array([direction, np.negative(direction)], dtype=float)
+                new *= 1.5 * reference.max()
+                gradient = np.zeros((2, 2))
+                _tsne.estimate_negative_gradient_fft_2d_with_grid(
+                    new, gradient, *grid, 3, 1
+                )
+                self.assertTrue(np.any(gradient[0] != 0))
+                np.testing.assert_allclose(
+                    gradient[1], -gradient[0], rtol=1e-6, atol=1e-10
+                )
+
+
 class TestFFTGradientMaxNumIntervals(unittest.TestCase):
     """The FFT gradient uses grid cells ``ints_in_interval`` wide, but at most
     ``max_num_intervals`` of them per dimension. Past that the cells widen and

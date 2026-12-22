@@ -1630,6 +1630,9 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
         # belong to the last box
         if box_idx >= n_boxes:
             box_idx = n_boxes - 1
+        # New points may start out below the grid
+        elif box_idx < 0:
+            box_idx = 0
 
         point_box_idx[i] = box_idx
 
@@ -2205,6 +2208,11 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
             box_x_idx = n_boxes_1d - 1
         if box_y_idx >= n_boxes_1d:
             box_y_idx = n_boxes_1d - 1
+        # New points may start out below the grid
+        if box_x_idx < 0:
+            box_x_idx = 0
+        if box_y_idx < 0:
+            box_y_idx = 0
 
         point_box_idx[i] = box_y_idx * n_boxes_1d + box_x_idx
 
