@@ -226,6 +226,13 @@ def _per_iteration(value, n_iter, name):
     return values
 
 
+def _format_schedule(value):
+    """Format a scalar as is, and a per-iteration sequence as first->last."""
+    if np.ndim(value) == 0:
+        return "%.2f" % value
+    return "->".join("%.2f" % v for v in [*value[:1], *value[-1:]])
+
+
 def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     """Convert the user-friendly params into something the optimizer can
     understand."""
@@ -1894,7 +1901,9 @@ class TSNE(BaseEstimator):
 
         """
         if self.verbose:
-            print("-" * 80, repr(self), "-" * 80, sep="\n")
+            # Abbreviate per-iteration schedules
+            with np.printoptions(threshold=10):
+                print("-" * 80, repr(self), "-" * 80, sep="\n")
 
         embedding = self.prepare_initial(X, affinities, initialization)
 
@@ -2578,8 +2587,8 @@ class gradient_descent:
         timer = utils.Timer(
             "Running optimization with exaggeration=%s, lr=%s for %d iterations..."
             % (
-                "schedule" if np.ndim(exaggeration) else "%.2f" % exaggeration,
-                "schedule" if np.ndim(learning_rate) else "%.2f" % learning_rate,
+                _format_schedule(exaggeration),
+                _format_schedule(learning_rate),
                 n_iter,
             ),
             verbose=verbose,
