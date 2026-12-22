@@ -145,8 +145,9 @@ void H2P_build_H2_UJ_proxy(H2Pack_p h2pack)
             {
                 DTYPE box_center_k = node_box[k] + 0.5 * node_box[pt_dim + k];
                 DTYPE *node_skel_coord_k = node_skel_coord->data + k * node_skel_npt;
+                int l;
                 #pragma omp simd
-                for (int l = 0; l < node_skel_npt; l++)
+                for (l = 0; l < node_skel_npt; l++)
                     node_skel_coord_k[l] -= box_center_k;
             }
 
@@ -162,14 +163,16 @@ void H2P_build_H2_UJ_proxy(H2Pack_p h2pack)
 
             // The interpolative decomposition does not depend on the scale of the block, but
             // its column norms do: they square the entries, and the square of a kernel value
-            // below 1e-162 is 0. Scale the largest entry to 1. A block whose entries are all
-            // 0 carries nothing; any basis serves it.
+            // below 1e-162 is 0. Scale a block of small entries to a sum of 1. A block whose
+            // entries are all 0 carries nothing; any basis serves it.
             {
-                const size_t A_size = (size_t) A_block->nrow * A_block->ncol;
-                DTYPE A_max = 0.0;
-                for (size_t k = 0; k < A_size; k++) A_max = MAX(A_max, DABS(A_block->data[k]));
-                if (A_max > 0.0) for (size_t k = 0; k < A_size; k++) A_block->data[k] /= A_max;
-                else for (size_t k = 0; k < A_size; k++) A_block->data[k] = 1.0;
+                const int A_size = A_block->nrow * A_block->ncol;
+                DTYPE *A = A_block->data, A_sum = 0.0;
+                int k;
+                #pragma omp simd reduction(+:A_sum)
+                for (k = 0; k < A_size; k++) A_sum += DABS(A[k]);
+                if (A_sum == 0.0) for (k = 0; k < A_size; k++) A[k] = 1.0;
+                else if (A_sum < 1e-100) for (k = 0; k < A_size; k++) A[k] /= A_sum;
             }
 
             // (5) ID compress

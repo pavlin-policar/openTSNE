@@ -60,21 +60,19 @@ void H2P_generate_proxy_point_nlayer(
     H2P_int_vec_init(&skel_idx, X0_size);
     H2P_int_vec_init(&ID_buff,  4 * Y0_size);
 
-    // If srand48() is not called before here, the generated proxy points may be too
-    // few (I see this with ICC but not GCC). I will just do a dirty hack here.
-    srand(1924);
-    srand48(1112);
+    // A fixed seed, for the same proxy points on every call and platform
+    uint64_t rng = H2P_rand_seed(1112);
 
     // 2. Generate initial candidate points in X and Y
     //    For Y0, we generate it layer by layer. Each layer has the same number of candidate
     //    points but different volume. Therefore a inner layer has a higher point density.
-    H2P_gen_coord_in_ring(X0_size, pt_dim, 0.0, L1, X0_coord->data, X0_coord->ld);
+    H2P_gen_coord_in_ring(X0_size, pt_dim, 0.0, L1, X0_coord->data, X0_coord->ld, &rng);
     DTYPE Y0_layer_width = (L3 - L2) / (DTYPE) n_layer;
     for (int i = 0; i < n_layer; i++)
     {
         DTYPE layer_L0 = L2 + Y0_layer_width * (DTYPE) i;
         DTYPE layer_L1 = L2 + Y0_layer_width * (DTYPE) (i + 1);
-        H2P_gen_coord_in_ring(Y0_lsize, pt_dim, layer_L0, layer_L1, Y0_coord->data + i * Y0_lsize, Y0_coord->ld);
+        H2P_gen_coord_in_ring(Y0_lsize, pt_dim, layer_L0, layer_L1, Y0_coord->data + i * Y0_lsize, Y0_coord->ld, &rng);
     }
 
     // 3. Select skeleton points in domain X
@@ -92,7 +90,7 @@ void H2P_generate_proxy_point_nlayer(
     H2P_dense_mat_p rndmat_val = QR_buff;
     H2P_dense_mat_p tmpA1      = min_dist;
     int max_nnz_col = 32;
-    H2P_gen_rand_sparse_mat_trans(max_nnz_col, tmpA->ncol, tmpA->nrow, rndmat_val, rndmat_idx);
+    H2P_gen_rand_sparse_mat_trans(max_nnz_col, tmpA->ncol, tmpA->nrow, rndmat_val, rndmat_idx, &rng);
     H2P_dense_mat_resize(tmpA1, tmpA->nrow, tmpA->nrow);
     H2P_calc_sparse_mm_trans(
         tmpA->nrow, tmpA->nrow, tmpA->ncol, rndmat_val, rndmat_idx,
@@ -195,7 +193,7 @@ void H2P_generate_proxy_point_nlayer(
                 DTYPE radius_1 = 0.0;
                 for (int j = 0; j < pt_dim; j++)
                 {
-                    tmp_coord1[j] = drand48() - 0.5;
+                    tmp_coord1[j] = H2P_rand_uniform(&rng) - 0.5;
                     radius_1 += tmp_coord1[j] * tmp_coord1[j];
                 }
                 DTYPE inv_radius_1 = 1.0 / DSQRT(radius_1);
@@ -248,7 +246,7 @@ void H2P_write_proxy_point_file(
     const DTYPE minL, const int num_pp, H2P_dense_mat_p *pp
 )
 {
-    FILE *ouf = fopen(fname, "w");
+    FILE *ouf = H2P_fopen(fname, "w");
 
     // Line 1: parameters
     fprintf(ouf, "%d %.3e %d %16.12f %d\n", pt_dim, reltol, L3_nlayer, minL, num_pp);
@@ -298,7 +296,7 @@ void H2P_generate_proxy_point_ID_file(
 
     // Determine min & max box radius in the file & for current points
     FILE *inf = NULL;
-    if (fname != NULL) inf = fopen(fname, "r");
+    if (fname != NULL) inf = H2P_fopen(fname, "r");
     if (inf != NULL)
     {
         const char *fmt_str = (DTYPE_SIZE == 8) ? "%d %lf %d %lf %d" : "%d %f %d %f %d";

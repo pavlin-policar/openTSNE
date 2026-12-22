@@ -146,10 +146,14 @@ static H2P_tree_node_p H2P_bisect_recursive(
             int i_s = (int) ((long long) node_npts * k / n_chunk);
             int i_e = (int) ((long long) node_npts * (k + 1) / n_chunk);
             int *sub_cnt_k = sub_cnt + k * max_child;
+#if H2P_OMP_TASKS
             #pragma omp task firstprivate(i_s, i_e, sub_cnt_k)
+#endif
             H2P_bisect_count_chunk(i_s, i_e, pt_dim, n_point, enbox, src_coord_s, child_idx, sub_cnt_k);
         }
+#if H2P_OMP_TASKS
         #pragma omp taskwait
+#endif
     }
 
     // 3. Bucket sort all points according to the sub-box a point in.
@@ -186,13 +190,17 @@ static H2P_tree_node_p H2P_bisect_recursive(
             int i_s = (int) ((long long) node_npts * k / n_chunk);
             int i_e = (int) ((long long) node_npts * (k + 1) / n_chunk);
             int *sub_pos_k = sub_cnt + k * max_child;
+#if H2P_OMP_TASKS
             #pragma omp task firstprivate(i_s, i_e, sub_pos_k)
+#endif
             H2P_bisect_scatter_chunk(
                 i_s, i_e, xpt_dim, n_point, child_idx, sub_pos_k,
                 src_coord_s, src_idx_s, dst_coord, dst_idx
             );
         }
+#if H2P_OMP_TASKS
         #pragma omp taskwait
+#endif
     }
 
     // 4. Prepare enclosing box data for each sub-box
@@ -227,8 +235,10 @@ static H2P_tree_node_p H2P_bisect_recursive(
         int coord_e_i = sub_coord_se[2 * i + 1];
         DTYPE *sub_box_i = sub_box + i * pt_dim * 2;
         int *child_idx_i = child_idx + (coord_s_i - coord_s);
+#if H2P_OMP_TASKS
         #pragma omp task firstprivate(i, coord_s_i, coord_e_i, sub_box_i, child_idx_i) \
                          if(n_thread > 1 && coord_e_i - coord_s_i + 1 >= BISECT_TASK_NPTS)
+#endif
         node->children[i] = H2P_bisect_recursive(
             level + 1, coord_s_i, coord_e_i, pt_dim, xpt_dim, n_point,
             max_leaf_size, max_leaf_points, sub_box_i,
@@ -236,7 +246,9 @@ static H2P_tree_node_p H2P_bisect_recursive(
             child_idx_i, n_thread
         );
     }
+#if H2P_OMP_TASKS
     #pragma omp taskwait
+#endif
 
     // 6. Store information of this node
     int n_node = 1, max_child_height = 0;
@@ -339,10 +351,10 @@ static H2P_tree_node_p H2P_bisection_partition_points(
         // Give the center a small random shift to prevent highly symmetric point distributions
         // Use a fixed random seed here to get the same partitioning for repeated tests
         DTYPE shift_scale = semi_box_size * 1e-3;
-        srand48(19241112);
+        uint64_t rng = H2P_rand_seed(19241112);
         for (int j = 0; j < pt_dim; j++)
         {
-            DTYPE shift_j = (DTYPE) drand48() * 0.5 + 0.25;
+            DTYPE shift_j = (DTYPE) H2P_rand_uniform(&rng) * 0.5 + 0.25;
             center[j] += shift_j * shift_scale;
         }
         // Recalculate the box size

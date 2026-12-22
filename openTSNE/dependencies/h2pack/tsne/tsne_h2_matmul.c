@@ -25,10 +25,12 @@
 // once. Each block is evaluated here into a small per-thread buffer that stays in cache and
 // is applied at once.
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <omp.h>
 
+#include "portable.h"
 #include "tsne_h2pack.h"
 
 typedef struct {
@@ -41,7 +43,7 @@ typedef struct {
     size_t *off;     // n_node            offset of each node's block in y0/y1 (units of DTYPE)
 } mm_ws_t;
 
-#define MM_INLINE static inline __attribute__((always_inline))
+#define MM_INLINE H2P_FORCE_INLINE
 
 // out0 (nrow) += M * in0 (ncol), for nv columns; column c of a vector block lives at base + c * ld
 MM_INLINE void mm_apply(
@@ -55,8 +57,9 @@ MM_INLINE void mm_apply(
         for (int i = 0; i < nrow; i++) {
             const DTYPE *m = M + (size_t)i * ldM;
             DTYPE s0 = 0, s1 = 0, s2 = 0;
+            int j;
             #pragma omp simd reduction(+:s0,s1,s2)
-            for (int j = 0; j < ncol; j++) {
+            for (j = 0; j < ncol; j++) {
                 s0 += m[j] * x0[j];
                 s1 += m[j] * x1[j];
                 s2 += m[j] * x2[j];
@@ -71,8 +74,9 @@ MM_INLINE void mm_apply(
         for (int i = 0; i < nrow; i++) {
             const DTYPE *m = M + (size_t)i * ldM;
             DTYPE s = 0;
+            int j;
             #pragma omp simd reduction(+:s)
-            for (int j = 0; j < ncol; j++) s += m[j] * x[j];
+            for (j = 0; j < ncol; j++) s += m[j] * x[j];
             o[i] += s;
         }
     }
@@ -90,8 +94,9 @@ MM_INLINE void mm_apply_trans(
         for (int i = 0; i < nrow; i++) {
             const DTYPE *m = M + (size_t)i * ldM;
             const DTYPE b0 = a0[i], b1 = a1[i], b2 = a2[i];
+            int j;
             #pragma omp simd
-            for (int j = 0; j < ncol; j++) {
+            for (j = 0; j < ncol; j++) {
                 o0[j] += m[j] * b0;
                 o1[j] += m[j] * b1;
                 o2[j] += m[j] * b2;
@@ -105,8 +110,9 @@ MM_INLINE void mm_apply_trans(
         for (int i = 0; i < nrow; i++) {
             const DTYPE *m = M + (size_t)i * ldM;
             const DTYPE b = a[i];
+            int j;
             #pragma omp simd
-            for (int j = 0; j < ncol; j++) o[j] += m[j] * b;
+            for (j = 0; j < ncol; j++) o[j] += m[j] * b;
         }
     }
 }
@@ -134,8 +140,9 @@ MM_INLINE void mm_apply_bi(
         const DTYPE b00 = a0[i], b01 = a1[i], b02 = a2[i];
         const DTYPE b10 = a0[i + 1], b11 = a1[i + 1], b12 = a2[i + 1];
         DTYPE s00 = 0, s01 = 0, s02 = 0, s10 = 0, s11 = 0, s12 = 0;
+        int j;
         #pragma omp simd reduction(+:s00,s01,s02,s10,s11,s12)
-        for (int j = 0; j < ncol; j++) {
+        for (j = 0; j < ncol; j++) {
             const DTYPE r0 = m0[j], r1 = m1[j];
             const DTYPE u0 = x0[j], u1 = x1[j], u2 = x2[j];
             s00 += r0 * u0; s01 += r0 * u1; s02 += r0 * u2;
@@ -151,8 +158,9 @@ MM_INLINE void mm_apply_bi(
         const DTYPE *m = M + (size_t)i * ldM;
         const DTYPE b0 = a0[i], b1 = a1[i], b2 = a2[i];
         DTYPE s0 = 0, s1 = 0, s2 = 0;
+        int j;
         #pragma omp simd reduction(+:s0,s1,s2)
-        for (int j = 0; j < ncol; j++) {
+        for (j = 0; j < ncol; j++) {
             const DTYPE r = m[j];
             s0 += r * x0[j]; s1 += r * x1[j]; s2 += r * x2[j];
             q0[j] += r * b0; q1[j] += r * b1; q2[j] += r * b2;
@@ -358,19 +366,21 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
     {
         DTYPE *blk = (DTYPE*)malloc(sizeof(DTYPE) * (blk_max + 1));
         if (blk == NULL) {
-            #pragma omp atomic write
-            alloc_failed = 1;
+            #pragma omp atomic
+            alloc_failed += 1;
         }
 
         // 1. Permute the input into H2Pack's tree order; clear the accumulators
         for (int c = 0; c < nv; c++) {
             const DTYPE *src = X[c];
             DTYPE *dst = xp + (size_t)c * n;
+            int i;
             #pragma omp for schedule(static) nowait
-            for (int i = 0; i < n; i++) dst[i] = src[fwd_pmt[i]];
+            for (i = 0; i < n; i++) dst[i] = src[fwd_pmt[i]];
         }
+        int part;
         #pragma omp for schedule(static, 1)
-        for (int part = 0; part < n_part; part++) {
+        for (part = 0; part < n_part; part++) {
             memset(yp + (size_t)part * y_len, 0, sizeof(DTYPE) * y_len);
             memset(y1 + (size_t)part * y1_len, 0, sizeof(DTYPE) * y1_len);
         }
@@ -378,8 +388,9 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         // 2. Upward pass: y0[node] = U[node]^T * (x rows | children's y0)
         for (int lvl = max_level; lvl >= min_adm_lvl; lvl--) {
             const int *lvl_nodes = level_nodes + (size_t)lvl * n_leaf;
+            int j;
             #pragma omp for schedule(dynamic, 8)
-            for (int j = 0; j < level_n_node[lvl]; j++) {
+            for (j = 0; j < level_n_node[lvl]; j++) {
                 const int node = lvl_nodes[j];
                 const int rank = U[node]->ncol;
                 if (rank == 0) continue;
@@ -404,7 +415,7 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
 
         // 3 and 4, one part of the block lists after the other into its accumulator
         #pragma omp for schedule(static, 1)
-        for (int part = 0; part < n_part; part++) {
+        for (part = 0; part < n_part; part++) {
             DTYPE *yp_t = yp + (size_t)part * y_len;
             DTYPE *y1_t = y1 + (size_t)part * y1_len;
             DTYPE second_acc = 0;
@@ -469,14 +480,15 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
 
         // 5. Reduce the accumulators into the first, in order
         if (n_thread > 1) {
+            ptrdiff_t i;
             #pragma omp for schedule(static) nowait
-            for (size_t i = 0; i < y_len; i++) {
+            for (i = 0; i < (ptrdiff_t) y_len; i++) {
                 DTYPE s = yp[i];
                 for (int t = 1; t < n_part; t++) s += yp[(size_t)t * y_len + i];
                 yp[i] = s;
             }
             #pragma omp for schedule(static)
-            for (size_t i = 0; i < y1_len; i++) {
+            for (i = 0; i < (ptrdiff_t) y1_len; i++) {
                 DTYPE s = y1[i];
                 for (int t = 1; t < n_part; t++) s += y1[(size_t)t * y1_len + i];
                 y1[i] = s;
@@ -486,8 +498,9 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         // 6. Downward pass: push y1 to the children, expand onto the points at the leaves
         for (int lvl = min_adm_lvl; lvl <= max_level; lvl++) {
             const int *lvl_nodes = level_nodes + (size_t)lvl * n_leaf;
+            int j;
             #pragma omp for schedule(dynamic, 8)
-            for (int j = 0; j < level_n_node[lvl]; j++) {
+            for (j = 0; j < level_n_node[lvl]; j++) {
                 const int node = lvl_nodes[j];
                 const int rank = U[node]->ncol;
                 if (rank == 0) continue;
@@ -513,8 +526,9 @@ int tsne_h2_matmul(H2Pack_p h2, const int nv, const DTYPE *const *X, DTYPE *cons
         for (int c = 0; c < nv; c++) {
             const DTYPE *src = yp + (size_t)c * n;
             DTYPE *dst = Y[c];
+            int i;
             #pragma omp for schedule(static) nowait
-            for (int i = 0; i < n; i++) dst[i] = src[bwd_pmt[i]];
+            for (i = 0; i < n; i++) dst[i] = src[bwd_pmt[i]];
         }
         free(blk);
     }

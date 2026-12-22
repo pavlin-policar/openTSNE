@@ -74,7 +74,7 @@ int H2P_point_in_box(const int pt_dim, DTYPE *coord, DTYPE L);
 //   ldc    : Leading dimension of coord
 // Output parameter:
 //   coord : Size pt_dim-by-ldc, each column is a point coordinate
-void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, const DTYPE L1, DTYPE *coord, const int ldc);
+void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, const DTYPE L1, DTYPE *coord, const int ldc, uint64_t *rng);
 
 // Ramdonly sample k different integers in [0, n-1]
 // Input parameters:
@@ -82,7 +82,7 @@ void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, cons
 //   workbuf : Optional, size n bytes, work buffer, can be NULL
 // Output parameter:
 //   samples : Size k, sampled integers
-void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf);
+void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf, uint64_t *rng);
 
 // Generate a random sparse matrix A for calculating y^T := A^T * x^T,
 // where A is a random sparse matrix that has no more than max_nnz_col
@@ -99,7 +99,7 @@ void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf);
 //              stores col_idx.
 void H2P_gen_rand_sparse_mat_trans(
     const int max_nnz_col, const int k, const int n,
-    H2P_dense_mat_p A_valbuf, H2P_int_vec_p A_idxbuf
+    H2P_dense_mat_p A_valbuf, H2P_int_vec_p A_idxbuf, uint64_t *rng
 );
 
 // Calculate y^T := A^T * x^T, where A is a sparse matrix,

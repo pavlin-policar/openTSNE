@@ -67,3 +67,22 @@ void copy_matrix(
     }
 }
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+FILE *H2P_fopen(const char *name, const char *mode)
+{
+    wchar_t wmode[8];
+    int len = MultiByteToWideChar(CP_UTF8, 0, name, -1, NULL, 0);
+    if (len == 0 || MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode, 8) == 0) return NULL;
+    wchar_t *wname = (wchar_t *) malloc(sizeof(wchar_t) * len);
+    if (wname == NULL) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, len);
+    FILE *file = _wfopen(wname, wmode);
+    free(wname);
+    return file;
+}
+#else
+FILE *H2P_fopen(const char *name, const char *mode) { return fopen(name, mode); }
+#endif

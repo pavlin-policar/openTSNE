@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "portable.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

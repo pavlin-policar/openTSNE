@@ -55,7 +55,7 @@ void H2P_eval_kernel_matrix_OMP(
     {
         int tid = omp_get_thread_num();
         int n0_blk_start, n0_blk_len;
-        calc_block_spos_len(n0, n_thread, tid, &n0_blk_start, &n0_blk_len);
+        calc_block_spos_len(n0, omp_get_num_threads(), tid, &n0_blk_start, &n0_blk_len);
         DTYPE *kmat_srow = kmat + n0_blk_start * ldk;
         const DTYPE *coord0_spos = coord0 + n0_blk_start;
         krnl_eval(
@@ -84,7 +84,7 @@ int H2P_point_in_box(const int pt_dim, DTYPE *coord, DTYPE L)
 
 // Generate npt uniformly distributed random points in a ring
 // [-L1/2, L1/2]^pt_dim excluding [-L0/2, L0/2]^pt_dim
-void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, const DTYPE L1, DTYPE *coord, const int ldc)
+void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, const DTYPE L1, DTYPE *coord, const int ldc, uint64_t *rng)
 {
     const DTYPE semi_L1 = 0.5 * L1;
     DTYPE coord_i[8];
@@ -94,7 +94,7 @@ void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, cons
         int flag = 0;
         while (flag == 0)
         {
-            for (int j = 0; j < pt_dim; j++) coord_i[j] = (DTYPE) drand48() * L1 - semi_L1;
+            for (int j = 0; j < pt_dim; j++) coord_i[j] = (DTYPE) H2P_rand_uniform(rng) * L1 - semi_L1;
             if ((H2P_point_in_box(pt_dim, coord_i, L1) == 1) && (H2P_point_in_box(pt_dim, coord_i, L0) == 0))
             {
                 flag = 1;
@@ -105,7 +105,7 @@ void H2P_gen_coord_in_ring(const int npt, const int pt_dim, const DTYPE L0, cons
 }
 
 // Ramdonly sample k different integers in [0, n-1]
-void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf)
+void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf, uint64_t *rng)
 {
     // TODO: replace this with a bitmap implementation
     uint8_t *flag = NULL;
@@ -114,8 +114,8 @@ void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf)
     memset(flag, 0, n);
     for (int i = 0; i < k; i++)
     {
-        int idx = rand() % n;
-        while (flag[idx] == 1) idx = rand() % n;
+        int idx = H2P_rand_int(rng, n);
+        while (flag[idx] == 1) idx = H2P_rand_int(rng, n);
         samples[i] = idx;
         flag[idx] = 1;
     }
@@ -125,7 +125,7 @@ void H2P_rand_sample(const int n, const int k, int *samples, void *workbuf)
 // Generate a random sparse matrix A for calculating y^T := A^T * x^T
 void H2P_gen_rand_sparse_mat_trans(
     const int max_nnz_col, const int k, const int n,
-    H2P_dense_mat_p A_valbuf, H2P_int_vec_p A_idxbuf
+    H2P_dense_mat_p A_valbuf, H2P_int_vec_p A_idxbuf, uint64_t *rng
 )
 {
     // Note: we calculate y^T := A^T * x^T. Since x/y is row-major,
@@ -141,12 +141,12 @@ void H2P_gen_rand_sparse_mat_trans(
     int *flag = col_idx + nnz;
     memset(flag, 0, sizeof(int) * k);
     for (int i = 0; i < nnz; i++)
-        val[i] = (DTYPE) (2.0 * (rand() & 1) - 1.0);
+        val[i] = (DTYPE) (2.0 * H2P_rand_int(rng, 2) - 1.0);
     for (int i = 0; i < n; i++)
     {
         row_ptr[i] = i * rand_nnz_col;
         int *row_i_cols = col_idx + i * rand_nnz_col;
-        H2P_rand_sample(k, rand_nnz_col, row_i_cols, flag);
+        H2P_rand_sample(k, rand_nnz_col, row_i_cols, flag, rng);
     }
     row_ptr[n] = nnz;
     A_idxbuf->length = (n + 1) + nnz;
@@ -164,8 +164,9 @@ void H2P_calc_sparse_mm_trans(
     const int *col_idx = row_ptr + (n + 1);  // A is k-by-n
     // Doing a naive OpenMP CSR SpMM here is good enough, using MKL SpBLAS is actually
     // slower, probably due to the cost of optimizing the storage of sparse matrix
+    int i;
     #pragma omp parallel for schedule(static)
-    for (int i = 0; i < m; i++)
+    for (i = 0; i < m; i++)
     {
         DTYPE *x_i = x + i * ldx;
         DTYPE *y_i = y + i * ldy;
@@ -173,8 +174,9 @@ void H2P_calc_sparse_mm_trans(
         for (int j = 0; j < n; j++)
         {
             DTYPE res = 0.0;
+            int l;
             #pragma omp simd
-            for (int l = row_ptr[j]; l < row_ptr[j+1]; l++)
+            for (l = row_ptr[j]; l < row_ptr[j+1]; l++)
                 res += val[l] * x_i[col_idx[l]];
             y_i[j] = res;
         }

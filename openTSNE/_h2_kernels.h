@@ -137,6 +137,18 @@ static void h2_kernel_rows(const double *coord0, int ld0, int n0, const double *
     double x[H2_CHUNK];
     for (int i = 0; i < n0; i++) {
         double *row = mat + (size_t) i * ldm;
+        if (unit && dim == 2) {
+            /* The common case, dof 1 and so c = 1, without the detour over x */
+            const double px = coord0[i], py = coord0[(size_t) ld0 + i], *y1 = coord1 + ld1;
+            int j;
+            #pragma omp simd
+            for (j = 0; j < n1; j++) {
+                const double dx = px - coord1[j], dy = py - y1[j];
+                const double b = 1.0 + dx * dx + dy * dy;
+                row[j] = 1.0 / (b * b);
+            }
+            continue;
+        }
         for (int j0 = 0; j0 < n1; j0 += H2_CHUNK) {
             const int n = n1 - j0 < H2_CHUNK ? n1 - j0 : H2_CHUNK;
             h2_scaled_r2(coord0, ld0, i, coord1, ld1, j0, n, dim, c, x);

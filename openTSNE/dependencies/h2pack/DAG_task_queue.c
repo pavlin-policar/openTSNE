@@ -2,9 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-#include <unistd.h>
 
 #include "DAG_task_queue.h"
+#include "portable.h"
 
 // Initialize a DAG_task_queue structure with a DAG stored in CSR format.
 // DAG(i, j) is nonzero means that task j relies on task i. If DAG(i, i) is
@@ -77,16 +77,15 @@ int  DAG_task_queue_get_task(DAG_task_queue_p tq)
 
     // Get current task queue head index and increment it
     // If all tasks are finished, return directly
-    int task_head = __atomic_fetch_add(&tq->task_head, 1, __ATOMIC_SEQ_CST);
+    int task_head = H2P_atomic_fetch_add(&tq->task_head, 1);
     if (task_head >= tq->num_task) return -1;
 
     // Atomic load the task id, task_id = -1 means the task_head-th task is not
     // available yet, otherwise we have a valid task_id and return
-    int task_id = __atomic_load_n(&tq->task_queue[task_head], __ATOMIC_SEQ_CST);
+    int task_id = H2P_atomic_load(&tq->task_queue[task_head]);
     while (task_id == -1)
     {
-        //usleep(10);
-        task_id = __atomic_load_n(&tq->task_queue[task_head], __ATOMIC_SEQ_CST);
+        task_id = H2P_atomic_load(&tq->task_queue[task_head]);
     }
     //if (task_id == -1) printf("[Warning] task_head = %d, task_id = -1\n", task_head);
     return task_id;
@@ -102,13 +101,13 @@ void DAG_task_queue_finish_task(DAG_task_queue_p tq, const int task_id)
         // For a destination vertex, subtract its current indegree count by 1
         // and get its new indegree count to see if it is available now
         int dst = tq->DAG_dst_idx[j];
-        int dst_indeg = __atomic_sub_fetch(tq->curr_indeg + dst, 1, __ATOMIC_SEQ_CST);
+        int dst_indeg = H2P_atomic_fetch_add(tq->curr_indeg + dst, -1) - 1;
 
         // If the destination vertex is now available, push it to task queue
         if (dst_indeg == 0)
         {
-            int task_tail = __atomic_fetch_add(&tq->task_tail, 1, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&tq->task_queue[task_tail], dst, __ATOMIC_SEQ_CST);
+            int task_tail = H2P_atomic_fetch_add(&tq->task_tail, 1);
+            H2P_atomic_store(&tq->task_queue[task_tail], dst);
         }
         //if (dst_indeg < 0) printf("Warning: from task %d, set %d indeg = %d\n", task_id, dst, dst_indeg);
     }

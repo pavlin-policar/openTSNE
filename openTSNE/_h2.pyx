@@ -38,12 +38,12 @@ import numpy as np
 from libc.float cimport DBL_EPSILON
 from libc.stdlib cimport malloc, free
 from libc.math cimport log, log1p, exp, log2, ceil, pow, fabs, sqrt, isfinite
-from libc.stdio cimport FILE, fopen, fclose, fscanf
+from libc.stdio cimport FILE, fclose, fscanf
 from cython.parallel cimport prange
 cimport openmp
 
 
-# H2Pack's proxy generator uses process-global scratch and random state.
+# One call at a time: each one sets the thread count of the process and uses all of them.
 _native_lock = threading.Lock()
 
 cdef extern from *:
@@ -394,7 +394,7 @@ cdef class _Kernel:
                 tmp = fabs(Y[<size_t> j * n + i] - center)
                 if tmp > radius:
                     radius = tmp
-        inf = fopen(self._pp_c, "r")
+        inf = H2P_fopen(self._pp_c, "r")
         if inf != NULL:
             if fscanf(inf, "%d %lf %d %lf %d", &pt_dim_, &reltol, &n_layer, &min_L, &n_pp) == 5 \
                     and pt_dim_ == d and isfinite(min_L) and min_L > 0 and radius > 0:

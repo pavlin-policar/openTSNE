@@ -36,13 +36,13 @@ static inline void swap_DTYPE(DTYPE *x, DTYPE *y, int len)
 static inline DTYPE H2P_vec_dot(const int n, const DTYPE *x, const DTYPE *y)
 {
     DTYPE s = 0.0;
+    int i;
     #pragma omp simd reduction(+:s)
-    for (int i = 0; i < n; i++) s += x[i] * y[i];
+    for (i = 0; i < n; i++) s += x[i] * y[i];
     return s;
 }
 
-// Plain 2-norm: the caller scales the matrix so that its squares neither overflow nor
-// underflow
+// Plain 2-norm: the caller sees to it that the squares neither overflow nor underflow
 static inline DTYPE H2P_vec_nrm2(const int n, const DTYPE *x)
 {
     return DSQRT(H2P_vec_dot(n, x, x));
@@ -58,8 +58,9 @@ static inline void H2P_ppqr_update_column(
     DTYPE h_Rj = 2.0 * H2P_vec_dot(h_len, h_vec, R_block_j);
 
     // 4. Orthogonalize columns right to the i-th column
+    int k;
     #pragma omp simd
-    for (int k = 0; k < h_len; k++)
+    for (k = 0; k < h_len; k++)
         R_block_j[k] -= h_Rj * h_vec[k];
 
     // 5. Update i-th column's 2-norm
@@ -124,8 +125,9 @@ void H2P_partial_pivot_QR(
     // is called with n_thread == 1 from inside the parallel H2 build, once per tree node.
     if (n_thread > 1)
     {
+        int j;
         #pragma omp parallel for num_threads(n_thread) schedule(static)
-        for (int j = 0; j < ncol; j++)
+        for (j = 0; j < ncol; j++)
         {
             p[j] = j;
             col_norm[j] = H2P_vec_nrm2(nrow, R + j * ldR);
@@ -180,8 +182,9 @@ void H2P_partial_pivot_QR(
         DTYPE h_norm = H2P_vec_nrm2(h_len, h_vec);
         h_vec[0] = h_vec[0] + sign * h_norm;
         DTYPE inv_h_norm = 1.0 / H2P_vec_nrm2(h_len, h_vec);
+        int j;
         #pragma omp simd
-        for (int j = 0; j < h_len; j++) h_vec[j] *= inv_h_norm;
+        for (j = 0; j < h_len; j++) h_vec[j] *= inv_h_norm;
 
         // 4. & 5. Householder update & column norm update
         DTYPE *R_block = R + (i + 1) * ldR + i;
@@ -189,8 +192,9 @@ void H2P_partial_pivot_QR(
         int R_block_ncol = ncol - i - 1;
         if (n_thread > 1)
         {
+            int j;
             #pragma omp parallel for num_threads(n_thread) schedule(guided)
-            for (int j = 0; j < R_block_ncol; j++)
+            for (j = 0; j < R_block_ncol; j++)
             {
                 H2P_ppqr_update_column(
                     R_block_nrow, h_vec, R_block + j * ldR, col_norm + j + i + 1,
@@ -351,8 +355,9 @@ void H2P_ID_compress(
                     const DTYPE *R11_k = R11 + (size_t) k * R->ld;
                     const DTYPE x_k = x[k] / R11_k[k];
                     x[k] = x_k;
+                    int i;
                     #pragma omp simd
-                    for (int i = 0; i < k; i++) x[i] -= x_k * R11_k[i];
+                    for (i = 0; i < k; i++) x[i] -= x_k * R11_k[i];
                 }
             }
             // (3) Reorder E^T's columns according to the sorted J

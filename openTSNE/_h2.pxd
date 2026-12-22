@@ -1,3 +1,5 @@
+from libc.stdio cimport FILE
+
 cdef extern from "H2Pack.h" nogil:
     ctypedef void (*kernel_eval_fptr)(
         const double *coord0, const int ld0, const int n0,
@@ -45,6 +47,9 @@ cdef extern from "H2Pack.h" nogil:
     void H2P_build(H2Pack_p h2pack, H2P_dense_mat_p *pp, void *krnl_param,
                    kernel_eval_fptr krnl_eval)
     void H2P_dense_mat_destroy(H2P_dense_mat_p *mat_)
+
+cdef extern from "portable.h" nogil:
+    FILE *H2P_fopen(const char *name, const char *mode)
 
 cdef extern from "tsne/tsne_h2pack.h" nogil:
     ctypedef double (*tsne_h2_second_fptr)(
