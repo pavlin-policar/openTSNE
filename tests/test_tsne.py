@@ -1583,10 +1583,8 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 )
 
                 direction = np.ones(n_components) / np.sqrt(n_components)
-                # In 1-D, the upper limit is the lower bound of the last box
-                atol = 1.5 if n_components == 1 else 1e-8
                 np.testing.assert_allclose(
-                    partial[0], center + radius * direction, atol=atol
+                    partial[0], center + radius * direction, atol=1e-8
                 )
                 np.testing.assert_allclose(
                     partial[1], center - radius * direction, atol=1e-8

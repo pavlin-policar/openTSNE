@@ -2481,16 +2481,15 @@ class gradient_descent:
             and reference_embedding.box_x_lower_bounds is not None
         )
         if should_limit_range:
-            x_bounds = reference_embedding.box_x_lower_bounds
-            if embedding.shape[1] == 1:
-                clip_radius = (x_bounds[-1] - x_bounds[0]) / 2
-                clip_center = x_bounds[0] + clip_radius
-            else:
-                # The largest disc that fits into the square grid
-                y_bounds = reference_embedding.box_y_lower_bounds
-                box_width = x_bounds[1] - x_bounds[0]
-                clip_radius = (x_bounds[-1] + box_width - x_bounds[0]) / 2
-                clip_center = np.array([x_bounds[0], y_bounds[0]]) + clip_radius
+            # The largest ball that fits into the grid, which is equally wide along
+            # each dimension: the whole interval in 1-D, a disc in 2-D
+            grid_bounds = [reference_embedding.box_x_lower_bounds]
+            if embedding.shape[1] == 2:
+                grid_bounds.append(reference_embedding.box_y_lower_bounds)
+            x_bounds = grid_bounds[0]
+            box_width = x_bounds[1] - x_bounds[0]
+            clip_radius = (x_bounds[-1] + box_width - x_bounds[0]) / 2
+            clip_center = np.array([b[0] for b in grid_bounds]) + clip_radius
 
         bh_params = {"theta": theta}
         fft_params = {
