@@ -1,8 +1,10 @@
 """Independent checks of the optional H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import gc
 from importlib.util import find_spec
 import os
+import pickle
 import subprocess
 import sys
 import unittest
@@ -246,6 +248,43 @@ class TestH2(unittest.TestCase):
                 np.testing.assert_allclose(batch, single, rtol=1e-10, atol=1e-12)
                 np.testing.assert_allclose(batch, reversed_batch[::-1], rtol=1e-10, atol=1e-12)
                 self.assertFalse(np.allclose(batch, y.prepare_partial(points, perplexity=5)))
+
+    def test_transforms_reuse_the_reference_tree(self):
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(2110, 6))
+        for n in (100, 2100):
+            with self.subTest(n=n):
+                y = TSNE(negative_gradient_method="h2", neighbors="exact",
+                         random_state=42).prepare_initial(x[:n])
+                y[:] = rng.normal(size=y.shape) * 5
+                params = dict(n_iter=3, early_exaggeration_iter=2)
+                with mock.patch.object(_h2, "H2Reference", wraps=_h2.H2Reference) as build:
+                    first = y.transform(x[-4:], **params)
+                    self.assertEqual(build.call_count, 1)
+                    np.testing.assert_array_equal(y.transform(x[-4:], **params), first)
+                    copy.deepcopy(y).transform(x[-4:], **params)
+                    y.copy().transform(x[-4:], **params)
+                    self.assertEqual(build.call_count, 1)
+
+                    # Anything the tree depends on builds it again, and the result is
+                    # that of an embedding that never had one
+                    def move(y):
+                        y[0] += 0.5
+
+                    def tighten(y):
+                        y.gradient_descent_params["h2_tol"] = 1e-4
+
+                    for count, change, kwargs in (
+                        (2, move, {}), (3, tighten, {}), (4, lambda y: None, {"dof": 0.7}),
+                    ):
+                        change(y)
+                        result = y.transform(x[-4:], **params, **kwargs)
+                        self.assertEqual(build.call_count, count)
+                        restored = pickle.loads(pickle.dumps(y))
+                        self.assertIsNone(restored._h2_reference)
+                        with mock.patch.object(_h2, "H2Reference", _h2.H2Reference._mock_wraps):
+                            np.testing.assert_array_equal(
+                                restored.transform(x[-4:], **params, **kwargs), result)
 
     def test_dof_gradient_term(self):
         # Direct below 2,000 points, from the blocks of the H2 product from there on

@@ -946,6 +946,10 @@ class TSNEEmbedding(_EmbeddingArray):
 
         return obj
 
+    # The H2 tree that new points are optimized against, see `_get_h2_reference`.
+    # Pickles leave it out, and the class attribute stands in for it.
+    _h2_reference = None
+
     def optimize(
         self,
         n_iter,
@@ -2277,6 +2281,20 @@ def _import_h2():
     return _h2
 
 
+def _get_h2_reference(reference_embedding, dof, tolerance, n_jobs):
+    """The H2 tree of a reference embedding, kept on the embedding and built
+    again only if its coordinates, the dof or the tolerance have changed."""
+    reference = getattr(reference_embedding, "_h2_reference", None)
+    if reference is None or not reference.matches(reference_embedding, dof, tolerance):
+        reference = _import_h2().H2Reference(
+            reference_embedding, dof, tolerance=tolerance, num_threads=n_jobs
+        )
+        # A plain array cannot hold attributes
+        if isinstance(reference_embedding, TSNEEmbedding):
+            reference_embedding._h2_reference = reference
+    return reference
+
+
 def kl_divergence_h2(
     embedding,
     P,
@@ -2623,10 +2641,8 @@ class gradient_descent:
         }
         h2_params = {"tolerance": h2_tol}
         if reference_embedding is not None and objective_function is kl_divergence_h2:
-            # Keep the tree for this optimization only: the reference may move
-            # or the degrees of freedom may change between calls.
-            h2_params["reference"] = _import_h2().H2Reference(
-                reference_embedding, dof, tolerance=h2_tol, num_threads=n_jobs
+            h2_params["reference"] = _get_h2_reference(
+                reference_embedding, dof, h2_tol, n_jobs
             )
 
         # Lie about the P values for bigger attraction forces

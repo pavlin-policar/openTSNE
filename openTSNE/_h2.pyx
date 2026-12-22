@@ -834,7 +834,9 @@ cdef class H2Repulsion:
 
 
 cdef class H2Reference:
-    """The fixed source side of a rectangular H2 product, for one partial optimization."""
+    """The fixed source side of a rectangular H2 product. It holds its own copy of the
+    reference and never changes, so that evaluations, threads and copies of an embedding
+    can share it."""
     cdef H2Pack_p tree
     cdef _Kernel kernel
     cdef const double[:, ::1] points
@@ -854,7 +856,7 @@ cdef class H2Reference:
             raise OverflowError("Reference exceeds H2Pack's integer index range.")
         if not np.isfinite(reference).all():
             raise ValueError("H2 requires finite reference coordinates.")
-        self.points = reference
+        self.points = np.array(reference)
         if n < MIN_H2_POINTS:
             return
         self.center = np.asarray(reference).mean(axis=0)
@@ -882,6 +884,23 @@ cdef class H2Reference:
     def __dealloc__(self):
         if self.tree != NULL:
             H2P_destroy(&self.tree)
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def matches(self, const double[:, ::1] reference not None, double dof, double tolerance):
+        """Whether this was built from exactly these coordinates and settings."""
+        cdef Py_ssize_t i, j, n = self.points.shape[0]
+        cdef int k, d = self.kernel.n_dim
+        if (reference.shape[0] != n or reference.shape[1] != d or dof != self.kernel.kp.dof
+                or tolerance != self.kernel.tolerance):
+            return False
+        for i in range(n):
+            j = i if self.tree == NULL else self.tree.coord_idx[i]
+            for k in range(d):
+                if self.points[i, k] != reference[j, k]:
+                    return False
+        return True
 
     cdef void _project(self, int node) noexcept nogil:
         """Apply the nested U^T to [1, y, |y|²], relative to each node's first point."""
