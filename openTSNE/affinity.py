@@ -679,6 +679,21 @@ def _knn_matrix(values, neighbors, shape):
     return sp.csr_matrix((values[found], neighbors[found], indptr), shape=shape)
 
 
+def _fixed_sigma_probabilities(distances, sigma):
+    """Gaussian kernel of bandwidth ``sigma``, normalized over each row.
+
+    The squared distances are taken relative to the nearest neighbor of the row,
+    which leaves the normalized row unchanged and keeps it from underflowing.
+
+    """
+    sq_distances = distances ** 2
+    nearest = np.min(sq_distances, axis=1, keepdims=True)
+    # A row without any neighbor has nothing to subtract
+    nearest = np.where(np.isfinite(nearest), nearest, 0)
+    kernel = np.exp(-(sq_distances - nearest) / (2 * sigma ** 2))
+    return kernel / np.sum(kernel, axis=1, keepdims=True)
+
+
 def joint_probabilities_nn(
     neighbors,
     distances,
@@ -908,8 +923,7 @@ class FixedSigmaNN(Affinities):
 
         with utils.Timer("Calculating affinity matrix...", verbose):
             # Compute asymmetric pairwise input similarities
-            conditional_P = np.exp(-(distances ** 2) / (2 * sigma ** 2))
-            conditional_P /= np.sum(conditional_P, axis=1)[:, np.newaxis]
+            conditional_P = _fixed_sigma_probabilities(distances, sigma)
 
             n_samples = self.knn_index.n_samples
             P = _knn_matrix(conditional_P, neighbors, shape=(n_samples, n_samples))
@@ -1001,10 +1015,7 @@ class FixedSigmaNN(Affinities):
 
         with utils.Timer("Calculating affinity matrix...", self.verbose):
             # Compute asymmetric pairwise input similarities
-            conditional_P = np.exp(-(distances ** 2) / (2 * sigma ** 2))
-
-            # Convert weights to probabilities
-            conditional_P /= np.sum(conditional_P, axis=1)[:, np.newaxis]
+            conditional_P = _fixed_sigma_probabilities(distances, sigma)
 
             P = _knn_matrix(
                 conditional_P, neighbors, shape=(n_samples, n_reference_samples)
