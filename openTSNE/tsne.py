@@ -923,13 +923,17 @@ class TSNEEmbedding(_EmbeddingArray):
             obj.dof_ = dof
         obj.optimization_iters_ = 0
 
-        # Interpolation grid variables
-        obj.interp_coeffs = None
-        obj.interp_dof = None
-        obj.box_x_lower_bounds = None
-        obj.box_y_lower_bounds = None
+        obj._drop_interpolation_grid()
 
         return obj
+
+    def _drop_interpolation_grid(self):
+        """Forget the grid, so that the next FFT optimization of new points
+        builds one from the current positions."""
+        self.interp_coeffs = None
+        self.interp_dof = None
+        self.box_x_lower_bounds = None
+        self.box_y_lower_bounds = None
 
     def optimize(
         self,
@@ -2639,6 +2643,9 @@ class gradient_descent:
             )
             if max_step_norm is not None:
                 clip_step_norm(step, max_step_norm, inplace=True)
+            # A grid for new points describes the positions it was built from
+            if isinstance(embedding, TSNEEmbedding):
+                embedding._drop_interpolation_grid()
             embedding += step
 
             # Zero-mean the embedding only if we're not adding new data points,

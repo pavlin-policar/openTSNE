@@ -1655,3 +1655,99 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                     )
                 prepare_grid.assert_not_called()
                 np.testing.assert_array_equal(actual, expected)
+
+
+class TestInterpolationGridFollowsReference(unittest.TestCase):
+    """The interpolation grid describes the reference embedding at the positions
+    it was built from, so it must not outlive them."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.RandomState(0)
+        cls.x = np.vstack([rng.normal(0, 1, (250, 5)), rng.normal(6, 1, (50, 5))])
+        cls.x_new = cls.x[::30] + 0.01
+        cls.embeddings = {
+            n_components: TSNE(
+                n_components=n_components,
+                early_exaggeration_iter=25,
+                n_iter=75,
+                negative_gradient_method="fft",
+                random_state=0,
+            ).fit(cls.x)
+            for n_components in (1, 2)
+        }
+
+    def reference_with_grid(self, n_components):
+        reference = copy.deepcopy(self.embeddings[n_components])
+        reference.transform(self.x_new, n_iter=1)
+        self.assertIsNotNone(reference.interp_coeffs)
+        return reference
+
+    def first_gradient(self, reference):
+        states = []
+        reference.prepare_partial(self.x_new).optimize(
+            1,
+            learning_rate=1e-4,
+            negative_gradient_method="fft",
+            callbacks=lambda state: states.append(state),
+            callbacks_every_iters=1,
+        )
+        return states[0].gradient
+
+    def assert_grid_is_current(self, reference):
+        fresh = copy.deepcopy(reference)
+        fresh._drop_interpolation_grid()
+        np.testing.assert_array_equal(
+            self.first_gradient(reference), self.first_gradient(fresh)
+        )
+
+    def test_inplace_optimization(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                reference.optimize(100, inplace=True, exaggeration=0.5)
+                self.assert_grid_is_current(reference)
+
+    def test_interrupted_inplace_optimization(self):
+        for n_components, propagate in itertools.product((1, 2), (False, True)):
+            with self.subTest(n_components=n_components, propagate=propagate):
+                reference = self.reference_with_grid(n_components)
+                before = np.array(reference)
+                params = dict(
+                    inplace=True,
+                    exaggeration=0.5,
+                    callbacks=lambda state: True,
+                    callbacks_every_iters=50,
+                    propagate_exception=propagate,
+                )
+                if propagate:
+                    with self.assertRaises(openTSNE.tsne.OptimizationInterrupt):
+                        reference.optimize(100, **params)
+                else:
+                    reference.optimize(100, **params)
+                self.assertFalse(np.array_equal(reference, before))
+                self.assert_grid_is_current(reference)
+
+    def test_callback_snapshot_of_inplace_optimization(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                states = []
+                reference.optimize(
+                    50,
+                    inplace=True,
+                    exaggeration=0.5,
+                    callbacks=lambda state: states.append(state),
+                    callbacks_every_iters=50,
+                )
+                self.assert_grid_is_current(states[0].embedding)
+
+    def test_repeated_transform_reuses_the_grid(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = self.reference_with_grid(n_components)
+                with patch.object(
+                    TSNEEmbedding, "prepare_interpolation_grid"
+                ) as prepare_grid:
+                    reference.transform(self.x_new, n_iter=1)
+                prepare_grid.assert_not_called()
