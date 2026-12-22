@@ -1497,7 +1497,34 @@ class TestTransformInitializationWithMissingNeighbors(unittest.TestCase):
             np.zeros((5, 3)), self.embedding, self.neighbors, self.distances
         )
         expected = [
-            np.average(self.embedding[n[n >= 0]], axis=0, weights=d[n >= 0])
+            np.average(self.embedding[n[n >= 0]], axis=0, weights=1 / d[n >= 0])
             for n, d in zip(self.neighbors, self.distances)
         ]
         np.testing.assert_allclose(result, expected)
+
+
+class TestWeightedMeanInitialization(unittest.TestCase):
+    def setUp(self):
+        self.embedding = np.array([[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]])
+        self.neighbors = np.array([[0, 1, 2]])
+
+    def weighted_mean(self, distances):
+        return initialization.weighted_mean(
+            np.zeros((1, 3)), self.embedding, self.neighbors, np.array([distances])
+        )
+
+    def test_closer_neighbors_weigh_more(self):
+        np.testing.assert_allclose(self.weighted_mean([1.0, 2.0, 2.0]), [[2, 2]])
+
+    def test_neighbors_at_distance_zero(self):
+        np.testing.assert_allclose(self.weighted_mean([0.0, 1.0, 2.0]), [[0, 0]])
+        np.testing.assert_allclose(self.weighted_mean([0.0, 0.0, 2.0]), [[4, 0]])
+        np.testing.assert_allclose(self.weighted_mean([0.0, 0.0, 0.0]), [[8 / 3, 8 / 3]])
+
+    def test_training_points_are_placed_at_their_position(self):
+        x = np.random.RandomState(0).normal(size=(100, 5))
+        embedding = openTSNE.TSNE(
+            early_exaggeration_iter=0, n_iter=10, perplexity=10, random_state=0
+        ).fit(x)
+        partial_embedding = embedding.prepare_partial(x, initialization="weighted")
+        np.testing.assert_allclose(partial_embedding, embedding)
