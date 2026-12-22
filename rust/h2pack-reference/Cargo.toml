@@ -1,0 +1,11 @@
+[package]
+name = "h2pack-reference"
+description = "The vendored C H2Pack behind a safe interface, to check the Rust port against"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+cc = "1"
