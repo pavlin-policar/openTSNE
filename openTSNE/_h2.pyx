@@ -994,13 +994,14 @@ cdef class H2Reference:
             g[k] += h2_expansion(&self.expansions[node, k + 1, 0], self.order, d, T)
         return h2_expansion(&self.expansions[node, 0, 0], self.order, d, T)
 
-    cdef bint _contains(self, int node, const double *x) noexcept nogil:
+    cdef bint _contains(self, int node, const double *x, double margin=0) noexcept nogil:
+        """Whether x is in the box of a node, widened on every side by margin box widths."""
         cdef int d = self.tree.pt_dim, k
         cdef const double *box = self.tree.enbox + <size_t> node * 2 * d
         cdef double dx
         for k in range(d):
             dx = x[k] - self.center[k] - box[k]
-            if dx < 0 or dx > box[d + k]:
+            if dx < -margin * box[d + k] or dx > (1 + margin) * box[d + k]:
                 return False
         return True
 
@@ -1009,12 +1010,14 @@ cdef class H2Reference:
         cdef H2Pack_p t = self.tree
         cdef int node, child, j
         cdef double z
-        # Outside the reference box the coarsest bases can extrapolate beyond their
-        # proxy points and bias the entire row mass.
-        if t == NULL or not self._contains(t.root_idx, x):
+        # The proxy points of a node reach 4 of its widths out, and the largest compressed
+        # nodes are a quarter of the root box wide. So the bases hold up to a quarter of the
+        # root box outside of it, which covers the ball that `gradient_descent` limits new
+        # points to. Beyond, the coarsest ones can extrapolate and bias the entire row mass.
+        if t == NULL or not self._contains(t.root_idx, x, 0.25):
             return self._direct(0, self.points.shape[1], x, g)
         node = t.root_idx
-        if self.order == 0:
+        if self.order == 0 or not self._contains(node, x):
             return self._visit(node, x, g)
         # The smallest box around x. A quadrant without reference points has none
         j = 0

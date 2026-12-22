@@ -240,6 +240,9 @@ class TestH2(unittest.TestCase):
             ("strict", normal, normal[:150] + 0.3, 1, 1e-5, True),
             ("3-D", solid, solid[:150] + 0.3, 0.8, 1e-3, True),
             ("empty corner", corner, rng.uniform(1, 59, size=(150, 2)), 1, 1e-3, True),
+            # On the ball that new points are limited to, partly outside of the root box
+            ("edge", normal, normal.mean(axis=0) + 1.2 * np.abs(normal).max() * np.stack(
+                [np.cos(np.arange(150.0)), np.sin(np.arange(150.0))], axis=1), 0.6, 1e-3, True),
             ("outside", normal, normal[:150] + 300, 1, 1e-3, True),
             # The kernel falls too fast across a box for a polynomial
             ("high dof", normal, normal[:150] + 0.3, 10, 1e-3, False),

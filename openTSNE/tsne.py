@@ -1469,6 +1469,13 @@ class TSNEEmbedding(_EmbeddingArray):
         radius = (bounds[0][-1] + box_width - lower[0]) / 2
         return lower + radius, radius
 
+    def _padded_ball(self, padding=0.25):
+        """The center and radius of the ball that `_interpolation_grid_ball` finds in a
+        grid with this padding, for methods without a grid."""
+        lower, upper = np.min(self, axis=0), np.max(self, axis=0)
+        center = np.asarray((lower + upper) / 2)
+        return center, np.max(upper - lower) / 2 * (1 + padding)
+
     # Sentinel marking the start of openTSNE-specific pickle state. The
     # numpy ndarray pickle state is a tuple of opaque values, so we append a
     # single tagged dict as the last element. This lets us evolve the schema
@@ -2636,13 +2643,17 @@ class gradient_descent:
             reference_embedding.prepare_interpolation_grid(dof=dof)
 
         # If we're running transform and using the interpolation scheme, then we
-        # should limit the range where new points can go to
-        should_limit_range = (
-            reference_embedding is not None
-            and reference_embedding.box_x_lower_bounds is not None
-        )
-        if should_limit_range:
-            clip_center, clip_radius = reference_embedding._interpolation_grid_ball()
+        # should limit the range where new points can go to. H2 has the same limit:
+        # its tree sums the forces on distant points one reference point at a time
+        should_limit_range = False
+        if reference_embedding is not None:
+            if objective_function is kl_divergence_h2:
+                clip_center, clip_radius = reference_embedding._padded_ball()
+                # A reference without extent gives no scale to limit the range by
+                should_limit_range = clip_radius > 0
+            elif reference_embedding.box_x_lower_bounds is not None:
+                clip_center, clip_radius = reference_embedding._interpolation_grid_ball()
+                should_limit_range = True
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2803,7 +2814,7 @@ class gradient_descent:
             if reference_embedding is None:
                 embedding -= np.mean(embedding, axis=0)
 
-            # Limit any new points to the range of the interpolation grid, and zero
+            # Limit any new points to the range around the reference, and zero
             # out the momentum terms for the points that hit the boundary
             if should_limit_range:
                 _, clipped = utils.clip_to_ball(
