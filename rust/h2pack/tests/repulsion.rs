@@ -69,6 +69,11 @@ fn repulsions_are_those_of_all_pairs() {
         }
     }
     check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, true, 5e-6);
+    for dof in [1.0, 0.5] {
+        // A normal layout, whose forces are small next to their terms
+        let tight = points::<3>(3, 4000, 2.0);
+        check(&tight, dof, 1e-5, true, 3e-5);
+    }
 }
 
 #[test]

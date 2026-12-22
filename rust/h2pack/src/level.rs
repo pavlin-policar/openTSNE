@@ -176,7 +176,7 @@ impl<T: Real, const D: usize> Level<T, D> {
 
     fn new(kernel: Kernel, tolerance: f64, with_dof: bool, width: f64) -> Option<Self> {
         let half = 0.5 * width;
-        let sources = sources::<D>().map(|x| x.iter().map(|v| v * half).collect::<Vec<_>>());
+        let sources = sources::<D>(tolerance).map(|x| x.iter().map(|v| v * half).collect::<Vec<_>>());
         // The mirror images of a source, in the axes and the diagonals, have those of its
         // field, so that it is enough to approximate one of them
         let is_first = |i: &usize| {
@@ -202,7 +202,7 @@ impl<T: Real, const D: usize> Level<T, D> {
         let kernels = if with_dof { 2 } else { 1 };
 
         let tests: [Vec<f64>; D] = {
-            let n = [9usize, 5][D - 2];
+            let n = [9usize, if tolerance < 1e-4 { 7 } else { 5 }][D - 2];
             array::from_fn(|d| {
                 let place = |i: usize| 2.0 * (i / n.pow(d as u32) % n) as f64 / (n - 1) as f64 - 1.0;
                 (0..n.pow(D as u32)).map(place).collect()
@@ -358,9 +358,11 @@ fn largest(values: &[f64]) -> f64 {
 
 /// Points around the box [-1, 1], from one box width away on. What lies beyond them looks like
 /// what lies among the last ones.
-fn sources<const D: usize>() -> [Vec<f64>; D] {
+fn sources<const D: usize>(tolerance: f64) -> [Vec<f64>; D] {
+    // Polynomials of a high order need more points to be told apart
+    let near = if tolerance < 1e-4 { 8 } else { 6 };
     // Farther away, the kernel changes less with the direction
-    shells([(3.0, [9, 6]), (4.0, [9, 6]), (5.5, [9, 6]), (8.0, [7, 5]), (14.0, [5, 4]), (30.0, [5, 3])])
+    shells([(3.0, [9, near]), (4.0, [9, 6]), (5.5, [9, 6]), (8.0, [7, 5]), (14.0, [5, 4]), (30.0, [5, 3])])
 }
 
 /// Out of more of these, around a box of this width, some that stand for all, for kernels that
