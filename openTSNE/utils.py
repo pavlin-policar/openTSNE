@@ -46,11 +46,28 @@ def is_package_installed(libname):
         return False
 
 
-def clip_point_to_disc(points, radius, inplace=False, center=(0, 0)):
-    """Move points outside of a disc to the closest point on its boundary.
+def clip_points_to_ball(points, radius, inplace=False, center=0):
+    """Move points outside of a ball to the closest point on its boundary.
 
-    Points inside of the disc are left as they are. Returns the points and a
-    mask of the ones that were moved.
+    The ball has as many dimensions as the points: an interval in 1-D, a disc in
+    2-D. Points inside of it are left as they are.
+
+    Parameters
+    ----------
+    points: np.ndarray
+        An array of shape (n_points, n_dims).
+    radius: float
+    inplace: bool
+    center: Union[float, np.ndarray]
+        One coordinate for each dimension, or a single one for all of them.
+
+    Returns
+    -------
+    np.ndarray
+        The clipped points.
+    np.ndarray
+        A boolean mask of shape (n_points,), marking the points that were moved.
+
     """
     if not inplace:
         points = points.copy()

@@ -2476,33 +2476,21 @@ class gradient_descent:
 
         # If we're running transform and using the interpolation scheme, then we
         # should limit the range where new points can go to
-        should_limit_range = False
-        if reference_embedding is not None:
-            if reference_embedding.box_x_lower_bounds is not None:
-                should_limit_range = True
-                lower_limit = reference_embedding.box_x_lower_bounds[0]
-                upper_limit = reference_embedding.box_x_lower_bounds[-1]
-                if embedding.shape[1] == 2:
-                    # The largest disc that fits into the square grid
-                    x_bounds = reference_embedding.box_x_lower_bounds
-                    y_bounds = reference_embedding.box_y_lower_bounds
-                    box_width = x_bounds[1] - x_bounds[0]
-                    r_limit = (x_bounds[-1] + box_width - x_bounds[0]) / 2
-                    disc_center = np.array([x_bounds[0], y_bounds[0]]) + r_limit
-
-        def limit_range(embedding):
-            """Move new points outside of the interpolation grid's range to its
-            boundary, in place."""
+        should_limit_range = (
+            reference_embedding is not None
+            and reference_embedding.box_x_lower_bounds is not None
+        )
+        if should_limit_range:
+            x_bounds = reference_embedding.box_x_lower_bounds
             if embedding.shape[1] == 1:
-                mask = (embedding < lower_limit) | (embedding > upper_limit)
-                np.clip(embedding, lower_limit, upper_limit, out=embedding)
-            elif embedding.shape[1] == 2:
-                _, mask = utils.clip_point_to_disc(
-                    embedding, r_limit, inplace=True, center=disc_center
-                )
-
-            # Zero out the momentum terms for the points that hit the boundary
-            self.optimizers["embedding"].reset_momentum(mask)
+                clip_radius = (x_bounds[-1] - x_bounds[0]) / 2
+                clip_center = x_bounds[0] + clip_radius
+            else:
+                # The largest disc that fits into the square grid
+                y_bounds = reference_embedding.box_y_lower_bounds
+                box_width = x_bounds[1] - x_bounds[0]
+                clip_radius = (x_bounds[-1] + box_width - x_bounds[0]) / 2
+                clip_center = np.array([x_bounds[0], y_bounds[0]]) + clip_radius
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2557,7 +2545,10 @@ class gradient_descent:
         # New points may start anywhere, but the interpolation is only valid on the
         # grid, so limit them before the first gradient as well
         if should_limit_range:
-            limit_range(embedding)
+            _, clipped = utils.clip_points_to_ball(
+                embedding, clip_radius, inplace=True, center=clip_center
+            )
+            self.optimizers["embedding"].reset_momentum(clipped)
 
         for iteration in range(n_iter):
             should_call_callback = (
@@ -2654,9 +2645,13 @@ class gradient_descent:
             if reference_embedding is None:
                 embedding -= np.mean(embedding, axis=0)
 
-            # Limit any new points within the circle defined by the interpolation grid
+            # Limit any new points to the range of the interpolation grid, and zero
+            # out the momentum terms for the points that hit the boundary
             if should_limit_range:
-                limit_range(embedding)
+                _, clipped = utils.clip_points_to_ball(
+                    embedding, clip_radius, inplace=True, center=clip_center
+                )
+                self.optimizers["embedding"].reset_momentum(clipped)
 
             if verbose and (iteration + 1) % 50 == 0:
                 stop_time = time()
