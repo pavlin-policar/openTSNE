@@ -141,4 +141,3 @@ void H2P_destroy(H2Pack_p *h2pack_)
     free(h2pack);
     *h2pack_ = NULL;
 }
-

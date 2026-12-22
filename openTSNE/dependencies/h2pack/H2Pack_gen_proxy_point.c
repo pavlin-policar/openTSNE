@@ -401,4 +401,3 @@ void H2P_generate_proxy_point_ID_file(
     free(pp0);
     *pp_ = pp;
 }
-
