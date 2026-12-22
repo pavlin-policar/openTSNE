@@ -226,18 +226,6 @@ def _per_iteration(value, n_iter, name):
     return values
 
 
-def _format_per_iteration(value):
-    """Format a scalar or a per-iteration sequence for log messages."""
-    values = np.asarray(value, dtype=float)
-    if values.ndim == 0:
-        return "%.2f" % values
-    if values.size == 0:
-        return "[]"
-    if np.all(values == values[0]):
-        return "%.2f" % values[0]
-    return "%.2f->%.2f" % (values[0], values[-1])
-
-
 def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     """Convert the user-friendly params into something the optimizer can
     understand."""
@@ -2531,12 +2519,11 @@ class gradient_descent:
             if np.any(np.asarray(exaggeration) != 1):
                 warnings.warn(
                     "Learning the degrees of freedom (`dof='auto'`) with "
-                    "exaggeration=%s is not well defined: exaggeration rescales "
+                    "exaggeration other than 1 is not well defined: it rescales "
                     "the attractive term of the dof gradient but not the "
                     "repulsive one, so the learned value does not minimize the "
                     "KL divergence. Learn dof with `exaggeration=1`, or pass a "
-                    "fixed `dof` for exaggerated phases."
-                    % _format_per_iteration(exaggeration),
+                    "fixed `dof` for exaggerated phases.",
                     stacklevel=2,
                 )
         elif initial_dof is not None:
@@ -2591,8 +2578,8 @@ class gradient_descent:
         timer = utils.Timer(
             "Running optimization with exaggeration=%s, lr=%s for %d iterations..."
             % (
-                _format_per_iteration(exaggeration),
-                _format_per_iteration(learning_rate),
+                "schedule" if np.ndim(exaggeration) else "%.2f" % exaggeration,
+                "schedule" if np.ndim(learning_rate) else "%.2f" % learning_rate,
                 n_iter,
             ),
             verbose=verbose,
