@@ -133,10 +133,10 @@ fn largest(values: &[f64]) -> (usize, f64) {
 }
 
 dispatch! {
-    fn norm<>(values: &[f64]) -> f64 = norm_body
+    fn norm<f64:>(values: &[f64]) -> f64 = norm_body
 }
 #[inline(always)]
-fn norm_body<S: Simd>(values: &[f64]) -> f64 {
+fn norm_body<S: Simd<Real = f64>>(values: &[f64]) -> f64 {
     dot::<S>(values, values).sqrt()
 }
 
@@ -144,11 +144,11 @@ dispatch! {
     /// Apply the reflection I - 2 h hᵀ to the entries of each row from `start` on, and update
     /// the norm of what is left after `start`. A norm below the first limit becomes 0: such a
     /// row is never a pivot. A square below the second one is computed anew.
-    fn reflect<>(h: &[f64], rows: &mut [f64], columns: usize, start: usize, norms: &mut [f64], limits: [f64; 2])
+    fn reflect<f64:>(h: &[f64], rows: &mut [f64], columns: usize, start: usize, norms: &mut [f64], limits: [f64; 2])
     = reflect_body
 }
 #[inline(always)]
-fn reflect_body<S: Simd>(
+fn reflect_body<S: Simd<Real = f64>>(
     h: &[f64],
     rows: &mut [f64],
     columns: usize,
@@ -173,10 +173,10 @@ fn reflect_body<S: Simd>(
 
 dispatch! {
     /// Solve R x = b in place, with column i of the upper triangular R in row i of `triangle`.
-    fn solve<>(triangle: &[f64], columns: usize, b: &mut [f64]) = solve_body
+    fn solve<f64:>(triangle: &[f64], columns: usize, b: &mut [f64]) = solve_body
 }
 #[inline(always)]
-fn solve_body<S: Simd>(triangle: &[f64], columns: usize, b: &mut [f64]) {
+fn solve_body<S: Simd<Real = f64>>(triangle: &[f64], columns: usize, b: &mut [f64]) {
     for i in (0..b.len()).rev() {
         let column = &triangle[i * columns..][..=i];
         let x = b[i] / column[i];

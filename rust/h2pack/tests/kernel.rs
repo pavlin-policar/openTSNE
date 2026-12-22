@@ -27,20 +27,17 @@ fn largest_error(ours: &[f64], exact: &[f64]) -> f64 {
 
 fn compare<const D: usize>(rows: &[f64], columns: &[f64]) {
     let (m, n) = (rows.len() / D, columns.len() / D);
-    let mut random = Random(9);
-    let weights: Vec<f64> = (0..m + n).map(|_| random.uniform()).collect();
-    let (row_weights, column_weights) = weights.split_at(m);
     for dof in DOFS {
         let kernel = Kernel::new(dof);
         let mut block = vec![f64::NAN; m * n];
         kernel.block::<D>(split(rows), split(columns), &mut block);
         let point = |values: &[f64], i| split::<D>(values).map(|x| x[i]);
-        let (mut expected, mut expected_sum) = (Vec::new(), 0.0);
-        for (i, row_weight) in row_weights.iter().enumerate() {
-            for (j, column_weight) in column_weights.iter().enumerate() {
-                let (k, m) = exact(dof, point(rows, i), point(columns, j));
+        let (mut expected, mut expected_terms) = (Vec::new(), Vec::new());
+        for i in 0..m {
+            for j in 0..n {
+                let (k, factor) = exact(dof, point(rows, i), point(columns, j));
                 expected.push(k);
-                expected_sum += row_weight * column_weight * k * m;
+                expected_terms.push(k * factor);
             }
         }
         let error = largest_error(&block, &expected);
@@ -49,14 +46,14 @@ fn compare<const D: usize>(rows: &[f64], columns: &[f64]) {
         let limit = 1e-15 * (4.0 + (dof + 1.0) * 14.0);
         assert!(error < limit, "{D}-D dof {dof}: {error:e} {limit:e}");
 
-        let mut both = vec![f64::NAN; m * n];
-        let sum =
-            kernel.block_with_dof::<D>(split(rows), split(columns), row_weights, column_weights, &mut both);
+        let (mut both, mut terms) = (vec![f64::NAN; m * n], vec![f64::NAN; m * n]);
+        kernel.blocks::<D>(split(rows), split(columns), &mut both, &mut terms);
         let error = largest_error(&both, &expected);
         assert!(error < limit, "{D}-D dof {dof} with M: {error:e}");
-        let sum_error = (sum / expected_sum - 1.0).abs();
-        assert!(sum_error < 1e-11, "{D}-D dof {dof} M: {sum_error:e}");
-        println!("{D}-D dof {dof}: K {error:.1e}, sum of M {sum_error:.1e}");
+        // The reference loses digits to a difference where x is small
+        let terms_error = largest_error(&terms, &expected_terms);
+        assert!(terms_error < 1e-11, "{D}-D dof {dof} M: {terms_error:e}");
+        println!("{D}-D dof {dof}: K {error:.1e}, M {terms_error:.1e}");
     }
 }
 
@@ -83,9 +80,12 @@ fn distances_that_overflow_give_zero() {
     let (rows, columns) = ([0.0, 0.0], [1e200, 0.0]);
     for dof in DOFS {
         let mut block = [f64::NAN];
-        let sum =
-            Kernel::new(dof).block_with_dof::<2>(split(&rows), split(&columns), &[1.0], &[1.0], &mut block);
-        assert!((0.0..1e-300).contains(&block[0]) && (0.0..1e-20).contains(&sum), "{dof}: {block:?} {sum}");
+        let mut term = [f64::NAN];
+        Kernel::new(dof).blocks::<2>(split(&rows), split(&columns), &mut block, &mut term);
+        assert!(
+            (0.0..1e-300).contains(&block[0]) && (0.0..1e-20).contains(&term[0]),
+            "{dof}: {block:?} {term:?}"
+        );
         Kernel::new(dof).block::<2>(split(&rows), split(&columns), &mut block);
         assert!((0.0..1e-300).contains(&block[0]), "{dof}: {block:?}");
     }

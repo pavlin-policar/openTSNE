@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::geometry::{Aabb, MIN_LEAF_WIDTH};
+use crate::geometry::Aabb;
 
 /// A box of at least this many points is divided by several threads, each taking a chunk
 /// of at least `CHUNK_POINTS`.
@@ -59,7 +59,7 @@ impl<const D: usize> Tree<D> {
     /// # Panics
     ///
     /// If `D` is not 2 or 3, there are no points or 2³² or more, the dimensions differ in
-    /// length, `max_leaf_points` is 0, `min_leaf_width` is below [`MIN_LEAF_WIDTH`], or the
+    /// length, `max_leaf_points` is 0, `min_leaf_width` is not positive, or the
     /// root box is not finite.
     pub fn new(points: [&[f64]; D], root: Aabb<D>, max_leaf_points: usize, min_leaf_width: f64) -> Self {
         const { assert!(D == 2 || D == 3) };
@@ -67,14 +67,14 @@ impl<const D: usize> Tree<D> {
         assert!(n > 0 && u32::try_from(n).is_ok(), "unsupported number of points: {n}");
         assert!(points.iter().all(|x| x.len() == n), "dimensions differ in length");
         assert!(max_leaf_points > 0, "a leaf holds at least one point");
-        assert!(min_leaf_width >= MIN_LEAF_WIDTH, "boxes never get as narrow as {min_leaf_width}");
+        assert!(min_leaf_width > 0.0, "points in one place cannot be divided");
         assert!(root.corner.iter().chain(&root.width).all(|v| v.is_finite()), "the root box is not finite");
 
         let mut coords = points.map(<[f64]>::to_vec);
         let mut order: Vec<u32> = (0..n as u32).collect();
         let mut spare_coords: [Vec<f64>; D] = array::from_fn(|_| vec![0.0; n]);
         let mut spare_order = vec![0; n];
-        let mut child_of = vec![0; n];
+        let mut part_of = vec![0; n];
         let divider = Divider { max_leaf_points, min_leaf_width };
         let branch = divider.divide(
             root,
@@ -82,7 +82,7 @@ impl<const D: usize> Tree<D> {
             Points { coords: coords.each_mut().map(Vec::as_mut_slice), order: &mut order },
             Points { coords: spare_coords.each_mut().map(Vec::as_mut_slice), order: &mut spare_order },
             Location::Output,
-            &mut child_of,
+            &mut part_of,
         );
 
         let mut nodes = Vec::new();
@@ -104,11 +104,6 @@ impl<const D: usize> Tree<D> {
     /// The original index of each point in tree order.
     pub fn order(&self) -> &[u32] {
         &self.order
-    }
-
-    /// The number of points in the largest leaf.
-    pub(crate) fn largest_leaf(&self) -> usize {
-        self.leaves.iter().map(|&i| self.nodes[i].points.len()).max().unwrap_or(0)
     }
 
     pub fn root(&self) -> usize {
@@ -184,12 +179,16 @@ struct Divider {
     min_leaf_width: f64,
 }
 
-/// The largest number of children, 2³.
-const MAX_CHILDREN: usize = 8;
+/// The largest number of parts that a box is divided into at once
+const MAX_PARTS: usize = 64;
 
 impl Divider {
+    fn is_leaf<const D: usize>(&self, bounds: &Aabb<D>, n: usize) -> bool {
+        n <= self.max_leaf_points || bounds.width[0] <= self.min_leaf_width
+    }
+
     /// Divide a box whose points, from `start` on in tree order, are in `points`. `other` is
-    /// the same range of the other buffer, and `child_of` scratch space.
+    /// the same range of the other buffer, and `part_of` scratch space.
     #[allow(clippy::too_many_arguments)]
     fn divide<const D: usize>(
         &self,
@@ -198,114 +197,154 @@ impl Divider {
         mut points: Points<D>,
         mut other: Points<D>,
         location: Location,
-        child_of: &mut [u8],
+        part_of: &mut [u8],
     ) -> Branch<D> {
         let n = points.len();
-        let range = start..start + n;
-        if n <= self.max_leaf_points || bounds.width[0] <= self.min_leaf_width {
-            if location == Location::Spare {
-                other.copy_from(&points);
-            }
-            return Branch { bounds, points: range, children: Vec::new() };
+        if self.is_leaf(&bounds, n) {
+            return leaf(bounds, start, points, other, location);
         }
-
-        let counts = sort_by_child(&bounds, points.reborrow(), other.reborrow(), child_of);
+        // Several levels at a time, as many as it takes for leaves if the points are spread
+        // evenly: each time, all points move
+        let mut levels = 1;
+        while MAX_PARTS >> (D * (levels + 1)) > 0 && n >> (D * levels) > self.max_leaf_points {
+            levels += 1;
+        }
+        let counts = sort_by_part(&bounds, levels, points.reborrow(), other.reborrow(), part_of);
         let location = match location {
             Location::Output => Location::Spare,
             Location::Spare => Location::Output,
         };
-        let mut start = start;
-        let mut child_of = child_of;
+        self.group(bounds, start, other, points, location, part_of, &counts[..1 << (D * levels)])
+    }
+
+    /// The branch of a box whose points are sorted by its parts of some level below, with
+    /// `counts` points in each.
+    #[allow(clippy::too_many_arguments)]
+    fn group<const D: usize>(
+        &self,
+        bounds: Aabb<D>,
+        start: usize,
+        mut points: Points<D>,
+        mut other: Points<D>,
+        location: Location,
+        mut part_of: &mut [u8],
+        counts: &[usize],
+    ) -> Branch<D> {
+        let n = points.len();
+        if counts.len() == 1 {
+            return self.divide(bounds, start, points, other, location, part_of);
+        }
+        if self.is_leaf(&bounds, n) {
+            return leaf(bounds, start, points, other, location);
+        }
+        let mut first = start;
         let mut parts = Vec::with_capacity(1 << D);
-        for (child, &count) in counts[..1 << D].iter().enumerate() {
+        for (child, counts) in counts.chunks_exact(counts.len() >> D).enumerate() {
+            let count = counts.iter().sum();
             if count > 0 {
-                parts.push((
-                    bounds.child(child),
-                    start,
-                    other.take_front(count),
-                    points.take_front(count),
-                    child_of.split_off_mut(..count).unwrap(),
-                ));
-                start += count;
+                let part_of = part_of.split_off_mut(..count).unwrap();
+                let points = (points.take_front(count), other.take_front(count));
+                parts.push((bounds.child(child), first, points, part_of, counts));
+                first += count;
             }
         }
-        let divide = |(bounds, start, points, other, child_of): (_, _, _, _, &mut [u8])| {
-            self.divide(bounds, start, points, other, location, child_of)
+        let group = |(bounds, start, (points, other), part_of, counts): (_, _, _, &mut [u8], &[usize])| {
+            self.group(bounds, start, points, other, location, part_of, counts)
         };
         let children = if n >= TASK_POINTS {
-            parts.into_par_iter().with_max_len(1).map(divide).collect()
+            parts.into_par_iter().with_max_len(1).map(group).collect()
         } else {
-            parts.into_iter().map(divide).collect()
+            parts.into_iter().map(group).collect()
         };
-        Branch { bounds, points: range, children }
+        Branch { bounds, points: start..start + n, children }
     }
 }
 
-/// Move the points of a box to `to`, those of its first child first, keeping their order
-/// within a child. Returns how many each child has.
-fn sort_by_child<const D: usize>(
+fn leaf<const D: usize>(
+    bounds: Aabb<D>,
+    start: usize,
+    points: Points<D>,
+    mut other: Points<D>,
+    location: Location,
+) -> Branch<D> {
+    if location == Location::Spare {
+        other.copy_from(&points);
+    }
+    Branch { bounds, points: start..start + points.len(), children: Vec::new() }
+}
+
+/// Move the points of a box to `to`, sorted by its parts `levels` levels below: those of its
+/// first child first, and among these those of the first child of that. The points of a part
+/// keep their order. Returns how many each part has.
+fn sort_by_part<const D: usize>(
     bounds: &Aabb<D>,
+    levels: usize,
     from: Points<D>,
     to: Points<D>,
-    child_of: &mut [u8],
-) -> [usize; MAX_CHILDREN] {
+    part_of: &mut [u8],
+) -> [usize; MAX_PARTS] {
     let n = from.len();
     let chunk =
         if n < PARALLEL_POINTS { n } else { n.div_ceil(rayon::current_num_threads()).max(CHUNK_POINTS) };
     let coords = from.coords.each_ref().map(|x| &**x);
     let order = &*from.order;
 
-    // The points of each child in each chunk
-    let count = |(i, child_of): (usize, &mut [u8])| {
-        let points = i * chunk..i * chunk + child_of.len();
-        child_of.fill(0);
+    // The points of each part in each chunk
+    let count = |(i, part_of): (usize, &mut [u8])| {
+        let points = i * chunk..i * chunk + part_of.len();
+        part_of.fill(0);
         for (j, x) in coords.iter().enumerate() {
-            let (corner, width) = (bounds.corner[j], bounds.width[j]);
-            for (child, x) in child_of.iter_mut().zip(&x[points.clone()]) {
-                *child |= u8::from(2.0 * (x - corner) >= width) << j;
+            let (corner, scale) = (bounds.corner[j], (1 << levels) as f64 / bounds.width[j]);
+            let last = (1 << levels) - 1;
+            for (part, x) in part_of.iter_mut().zip(&x[points.clone()]) {
+                let place = (((x - corner) * scale) as u32).min(last);
+                // Bit l of the place is bit D l + j of the part
+                let place = (place & 1) | (place & 2) << (D - 1) | (place & 4) << (2 * (D - 1));
+                *part |= (place << j) as u8;
             }
         }
-        let mut counts = [0; MAX_CHILDREN];
-        for &child in &*child_of {
-            counts[child as usize] += 1;
+        let mut counts = [0; MAX_PARTS];
+        for &part in &*part_of {
+            counts[part as usize] += 1;
         }
         counts
     };
-    let counts: Vec<[usize; MAX_CHILDREN]> = if chunk == n {
-        vec![count((0, &mut *child_of))]
+    let counts: Vec<[usize; MAX_PARTS]> = if chunk == n {
+        vec![count((0, &mut *part_of))]
     } else {
-        child_of.par_chunks_mut(chunk).enumerate().map(count).collect()
+        part_of.par_chunks_mut(chunk).enumerate().map(count).collect()
     };
 
-    // Where the points of each chunk go: child by child, and in each child chunk by chunk
+    // Where the points of each chunk go: part by part, and in each part chunk by chunk
+    let parts = 1 << (D * levels);
     let mut rest = to;
-    let mut targets: Vec<Vec<Points<D>>> = counts.iter().map(|_| Vec::with_capacity(MAX_CHILDREN)).collect();
-    for child in 0..MAX_CHILDREN {
+    let mut targets: Vec<Vec<Points<D>>> = counts.iter().map(|_| Vec::with_capacity(parts)).collect();
+    for part in 0..parts {
         for (targets, counts) in targets.iter_mut().zip(&counts) {
-            targets.push(rest.take_front(counts[child]));
+            targets.push(rest.take_front(counts[part]));
         }
     }
 
-    let scatter = |(i, (mut targets, child_of)): (usize, (Vec<Points<D>>, &[u8]))| {
-        let mut next = [0; MAX_CHILDREN];
-        for (k, &child) in child_of.iter().enumerate() {
-            let child = child as usize;
-            let (from, to) = (i * chunk + k, next[child]);
-            let target = &mut targets[child];
+    let scatter = |(i, (mut targets, part_of)): (usize, (Vec<Points<D>>, &[u8]))| {
+        let mut next = [0; MAX_PARTS];
+        for (k, &part) in part_of.iter().enumerate() {
+            let part = part as usize;
+            let (from, to) = (i * chunk + k, next[part]);
+            let target = &mut targets[part];
             for j in 0..D {
                 target.coords[j][to] = coords[j][from];
             }
             target.order[to] = order[from];
-            next[child] += 1;
+            next[part] += 1;
         }
     };
     if chunk == n {
-        scatter((0, (targets.pop().unwrap(), &*child_of)));
+        scatter((0, (targets.pop().unwrap(), &*part_of)));
     } else {
-        targets.into_par_iter().zip(child_of.par_chunks(chunk)).enumerate().for_each(scatter);
+        targets.into_par_iter().zip(part_of.par_chunks(chunk)).enumerate().for_each(scatter);
     }
 
-    array::from_fn(|child| counts.iter().map(|c| c[child]).sum())
+    array::from_fn(|part| counts.iter().map(|c| c[part]).sum())
 }
 
 /// Sorts the blocks of the matrix into compressed and dense ones.

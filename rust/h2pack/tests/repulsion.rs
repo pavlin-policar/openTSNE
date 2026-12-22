@@ -62,7 +62,7 @@ fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, compress
 #[test]
 fn repulsions_are_those_of_all_pairs() {
     for dof in [1.0, 0.6, 3.0] {
-        for (n, compressed) in [(1999, false), (4000, true)] {
+        for (n, compressed) in [(999, false), (4000, true)] {
             let limit = if compressed { 5e-3 } else { 1e-11 };
             check(&points::<2>(1, n, 20.0), dof, 1e-3, compressed, limit);
             check(&points::<3>(2, n, 8.0), dof, 1e-3, compressed, limit);
@@ -76,32 +76,108 @@ fn layouts_of_any_extent() {
     for extent in [1e-9, 1e-3, 1e3, 1e6, 1e12] {
         check(&points::<2>(4, 2500, extent), 1.0, 1e-3, true, 5e-3);
     }
-    // Too narrow to divide, and without any extent
-    check(&points::<2>(4, 2500, 1e-13), 1.0, 1e-3, false, 1e-11);
+    // Narrower than any box needs to be, and without any extent
+    check(&points::<2>(4, 2500, 1e-13), 1.0, 1e-3, true, 5e-3);
     let one_place = repulsion(&[[2.5, -1.0]; 2500], Kernel::new(1.0), 1e-3, true).unwrap();
-    assert_eq!((one_place.z, one_place.dof_term, one_place.compressed), (2500.0 * 2499.0, 0.0, false));
+    assert!((one_place.z / (2500.0 * 2499.0) - 1.0).abs() < 1e-12, "{}", one_place.z);
+    assert!(
+        one_place.dof_term.abs() < 1e-12 && one_place.force.as_flattened().iter().all(|g| g.abs() < 1e-12)
+    );
     // Far from the origin
     let shifted: Vec<[f64; 2]> = points::<2>(4, 2500, 20.0).iter().map(|p| p.map(|v| v + 1e6)).collect();
     check(&shifted, 1.0, 1e-3, true, 5e-3);
 }
 
+/// Any number of points in one place, or almost, cost no more than others and no accuracy.
 #[test]
 fn points_in_one_place() {
-    let mut layout = points::<2>(5, 4300, 20.0);
-    layout[..2048].fill([1.0, 2.0]);
+    for spread in [0.0, 1e-12, 1e-7, 1e-4] {
+        for dof in [1.0, 0.6] {
+            let mut layout = points::<2>(5, 4300, 20.0);
+            let offsets = points::<2>(6, 3000, spread);
+            for (p, offset) in layout.iter_mut().zip(&offsets) {
+                *p = [1.0 + offset[0], 2.0 + offset[1]];
+            }
+            check(&layout, dof, 1e-3, true, 5e-3);
+        }
+    }
+    let mut layout = points::<3>(5, 4300, 8.0);
+    layout[..3000].fill([1.0, 2.0, -1.0]);
     check(&layout, 1.0, 1e-3, true, 5e-3);
-    layout[..2049].fill([1.0, 2.0]);
-    check(&layout, 1.0, 1e-3, false, 1e-11);
+}
+
+/// The forces within a tight group are small differences of large sums. They have to be
+/// accurate on their own, not only next to those of the rest of the layout.
+#[test]
+fn forces_within_tight_groups() {
+    for (tolerance, dof) in [(1e-3, 1.0), (1e-3, 0.6), (1e-5, 1.0)] {
+        for distance in [1e3, 1e6, 1e9] {
+            let mut layout = points::<2>(6, 3000, 1.0);
+            layout[..1500].iter_mut().for_each(|p| *p = p.map(|v| 0.01 * v + distance));
+            let actual = repulsion(&layout, Kernel::new(dof), tolerance, true).unwrap();
+            let expected = exact(&layout, dof);
+            for group in [0..1500, 1500..3000] {
+                let error = relative_error(
+                    actual.force[group.clone()].as_flattened(),
+                    expected.force[group.clone()].as_flattened(),
+                );
+                println!("{distance:e} dof {dof} {group:?} at {tolerance:e}: {error:.1e}");
+                assert!(error < 10.0 * tolerance, "{distance:e} {dof} {group:?}: {error:e}");
+            }
+        }
+    }
+}
+
+/// The dof term's kernel is tiny next to the diagonal on small layouts and at high dof.
+#[test]
+fn dof_terms_are_accurate_relative_to_themselves() {
+    fn check<const D: usize>(extent: f64, dof: f64, tolerance: f64) {
+        let layout = points::<D>(11, 3000, extent);
+        let actual = repulsion(&layout, Kernel::new(dof), tolerance, true).unwrap().dof_term;
+        let expected = exact(&layout, dof).dof_term;
+        let error = (actual / expected - 1.0).abs();
+        println!("{D}-D extent {extent} dof {dof} at {tolerance:e}: {error:.1e}");
+        assert!(error < 5.0 * tolerance, "{D}-D {extent} {dof}: {error:e}");
+    }
+    for extent in [0.01, 1.0, 20.0] {
+        for dof in [0.5, 1.0, 5.0] {
+            check::<2>(extent, dof, 1e-3);
+            check::<3>(extent, dof, 1e-3);
+        }
+        check::<2>(extent, 1.0, 1e-5);
+    }
+}
+
+/// The kernel falls too fast across the larger boxes for bases that all boxes of a level share.
+#[test]
+fn kernels_that_fall_fast() {
+    // The last is 0 a box width away from the larger boxes
+    for dof in [10.0, 50.0, 200.0, 1e3] {
+        check(&points::<2>(12, 4000, 60.0), dof, 1e-3, true, 5e-3);
+        check(&points::<3>(12, 4000, 20.0), dof, 1e-3, true, 5e-3);
+    }
+}
+
+/// Threads that wait for the bases of a new kernel must not hold up those that make them.
+#[test]
+fn new_kernels_on_many_threads() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        let layout = points::<3>(13, 5000, 8.0);
+        pool.install(|| {
+            for i in 0..12 {
+                repulsion(&layout, Kernel::new(1.0 + 0.01 * i as f64), 1e-3, i % 2 == 0).unwrap();
+            }
+        });
+        done.send(()).unwrap();
+    });
+    finished.recv_timeout(std::time::Duration::from_secs(120)).expect("no deadlock");
 }
 
 #[test]
 fn layouts_without_a_repulsion() {
-    let kernel = Kernel::new(1.0);
-    let run = |points: &[[f64; 2]]| repulsion(points, kernel, 1e-3, false).unwrap_err();
-    // Two tight groups a billion apart leave no digits
-    let mut apart = points::<2>(6, 2100, 1.0);
-    apart[..1050].iter_mut().for_each(|p| *p = p.map(|v| v + 1e9));
-    assert_eq!(run(&apart), Error::Rounding(1e-3));
+    let run = |points: &[[f64; 2]]| repulsion(points, Kernel::new(1.0), 1e-3, false).unwrap_err();
     assert_eq!(run(&[[0.0; 2], [1e200; 2]]), Error::Normalization);
     let mut wide = points::<2>(6, 2100, 1.0);
     (wide[0], wide[1]) = ([1.7e308; 2], [-1.7e308; 2]);

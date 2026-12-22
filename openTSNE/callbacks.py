@@ -75,6 +75,9 @@ class VerifyExaggerationError(Callback):
                     dof=state.dof,
                     h2_params={"tolerance": params.get("h2_tol", 1e-3)},
                     should_eval_error=True,
+                    # With the dof gradient, H2 matrices have other bases, and
+                    # sums differ within the tolerance
+                    compute_dof_grad=state.dof_grad != 0,
                 ).error
         else:
             raise ValueError(

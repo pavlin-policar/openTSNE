@@ -1,14 +1,13 @@
 //! `openTSNE._h2`: the repulsion of t-SNE from H2 matrices.
 
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use h2pack::{Error, Kernel, MAX_COINCIDENT_POINTS, MIN_COMPRESSED_POINTS, Reference};
+use h2pack::{Error, Kernel, Reference};
 use numpy::{
     PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods, ToPyArray,
 };
-use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyRuntimeWarning, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -101,22 +100,17 @@ fn contiguous<'a>(gradient: &'a mut PyReadwriteArray2<f64>) -> PyResult<&'a mut 
     gradient.as_slice_mut().map_err(|_| invalid("H2 requires a C-contiguous gradient."))
 }
 
-/// What an evaluation returns, with the forces one after the other.
-struct Repulsion {
-    force: Vec<f64>,
-    z: f64,
-    dof_term: f64,
-    compressed: bool,
-}
-
+/// Subtract the repulsion on each point from `gradient`. Returns Z, the dof term, and whether
+/// the sums came from an H2 matrix.
 fn evaluate(
     py: Python,
     embedding: &PyReadonlyArray2<f64>,
+    gradient: &mut [f64],
     dof: f64,
     tolerance: f64,
     num_threads: usize,
     compute_dof_grad: bool,
-) -> PyResult<Repulsion> {
+) -> PyResult<(f64, f64, bool)> {
     let &[n, n_dim] = embedding.shape() else { unreachable!("two dimensions") };
     check_dimension(n_dim)?;
     check_tolerance(tolerance)?;
@@ -129,31 +123,25 @@ fn evaluate(
 
     fn run<const D: usize>(
         values: &[f64],
+        gradient: &mut [f64],
         kernel: Kernel,
         tolerance: f64,
         with_dof: bool,
-    ) -> PyResult<Repulsion> {
-        let h2pack::Repulsion { force, z, dof_term, compressed } =
-            h2pack::repulsion(as_points::<D>(values), kernel, tolerance, with_dof).map_err(failed)?;
-        Ok(Repulsion { force: force.into_flattened(), z, dof_term, compressed })
+    ) -> PyResult<(f64, f64, bool)> {
+        let gradient = gradient.as_chunks_mut().0;
+        let r = h2pack::subtract_repulsion(as_points::<D>(values), kernel, tolerance, with_dof, gradient)
+            .map_err(failed)?;
+        Ok((r.z, r.dof_term, r.compressed))
     }
-    let result = py.detach(|| {
+    py.detach(|| {
         pool.install(|| {
             check_finite(values)?;
             match n_dim {
-                2 => run::<2>(values, kernel, tolerance, compute_dof_grad),
-                _ => run::<3>(values, kernel, tolerance, compute_dof_grad),
+                2 => run::<2>(values, gradient, kernel, tolerance, compute_dof_grad),
+                _ => run::<3>(values, gradient, kernel, tolerance, compute_dof_grad),
             }
         })
-    })?;
-    if n >= MIN_COMPRESSED_POINTS && !result.compressed {
-        let message = format!(
-            "H2 summed over all pairs of points, which takes time quadratic in their number: the embedding \
-             has no extent, or more than {MAX_COINCIDENT_POINTS} points in one place."
-        );
-        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &CString::new(message)?, 1)?;
-    }
-    Ok(result)
+    })
 }
 
 /// Raise a ValueError if H2 does not support embeddings of `n_dim` dimensions or this
@@ -179,9 +167,12 @@ fn repulsion<'py>(
     num_threads: usize,
     compute_dof_grad: bool,
 ) -> PyResult<(Bound<'py, PyArray2<f64>>, f64, f64, bool)> {
-    let r = evaluate(py, &embedding, dof, tolerance, num_threads, compute_dof_grad)?;
-    let force = r.force.to_pyarray(py).reshape([embedding.shape()[0], embedding.shape()[1]])?;
-    Ok((force, r.z, r.dof_term, r.compressed))
+    let mut force = vec![0.0; embedding.len()];
+    let (z, dof_term, compressed) =
+        evaluate(py, &embedding, &mut force, dof, tolerance, num_threads, compute_dof_grad)?;
+    force.iter_mut().for_each(|v| *v = -*v);
+    let force = force.to_pyarray(py).reshape([embedding.shape()[0], embedding.shape()[1]])?;
+    Ok((force, z, dof_term, compressed))
 }
 
 /// Subtract the repulsion on each point divided by Z from `gradient`, as the other
@@ -200,11 +191,8 @@ fn estimate_negative_gradient_h2(
 ) -> PyResult<(f64, f64)> {
     check_gradient(&gradient, &embedding)?;
     let gradient = contiguous(&mut gradient)?;
-    let r = evaluate(py, &embedding, dof, tolerance, num_threads, compute_dof_grad)?;
-    for (gradient, force) in gradient.iter_mut().zip(&r.force) {
-        *gradient -= force;
-    }
-    Ok((r.z, r.dof_term))
+    let (z, dof_term, _) = evaluate(py, &embedding, gradient, dof, tolerance, num_threads, compute_dof_grad)?;
+    Ok((z, dof_term))
 }
 
 enum AnyReference {

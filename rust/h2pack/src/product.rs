@@ -1,213 +1,253 @@
-//! The product of a kernel matrix with a few columns.
+//! The sums over all pairs of points, from a tree and its bases.
 
 use std::array;
 use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::apply::{apply, apply_both, apply_transposed};
-use crate::basis::Basis;
-use crate::kernel::{Kernel, Points};
+use crate::basis::Bases;
+use crate::kernel::Kernel;
+use crate::pairs::{Leaf, flat_leaves, leaf_leaf, leaf_skeleton, padded, within_flat_leaf, within_leaf};
+use crate::panels::Panels;
+use crate::real::Real;
 use crate::tree::Tree;
 
-/// The blocks of the matrix are divided into this many tasks at most, whatever the number of
+/// The pairs of nodes are divided into this many tasks at most, whatever the number of
 /// threads: the order in which blocks are added up decides the rounding of the result.
 const TASKS: usize = 128;
-/// Entries that a task evaluates at least
-const TASK_ENTRIES: usize = 1 << 16;
+/// The cost of a task at least, in pairs of points
+const TASK_COST: usize = 1 << 16;
 
-/// Y = (K - diag(K)) X for `N` columns, and x₀ᵀ M x₀ for the first of them if `with_dof`,
-/// otherwise 0.
-///
-/// The diagonal is left out rather than subtracted from the result: next to K_ii = 1, the
-/// rest of a row of a spread-out layout is below rounding.
-///
-/// X and Y are divided by leaf: the part of a leaf with the points `a..b` starts at `N * a`
-/// and holds its first column, then its second one, and so on.
-///
-/// Blocks are evaluated when they are needed and not kept, since a layout moves after one
-/// product. In the far field, M is taken in the bases of K. That turns its sum into one over
-/// the skeletons, weighted with the first column's coefficients.
-///
-/// # Panics
-///
-/// If the size of `x` is not that of `N` columns.
-pub(crate) fn product<const D: usize, const N: usize>(
-    tree: &Tree<D>,
-    bases: &[Basis<D>],
-    kernel: Kernel,
-    x: &[f64],
-    with_dof: bool,
-) -> (Vec<f64>, f64) {
-    assert_eq!(x.len(), N * tree.coords[0].len());
-    assert_eq!(bases.len(), tree.nodes.len());
-    let layout = Layout::new(tree, bases, N);
-    let up = layout.upward::<N>(x);
-
-    let task =
-        |scratch: &mut Scratch, task: &Task| layout.sweep::<N>(kernel, x, &up, with_dof, task, scratch);
-    let scratch = || Scratch { place: vec![usize::MAX; 2 * tree.nodes.len()], block: Vec::new() };
-    let tasks = layout.tasks();
-    let parts: Vec<Part> = tasks.par_iter().with_max_len(1).map_init(scratch, task).collect();
-    let sum = parts.iter().map(|part| part.sum).sum();
-    (layout.downward::<N>(&parts), sum)
+/// The coordinates of the points of each leaf relative to the center of its box, as `Leaf`
+/// takes them.
+pub(crate) struct Local<T> {
+    values: Vec<T>,
+    /// Where each leaf starts, by node, in units of the columns of a leaf
+    start: Vec<usize>,
 }
 
-/// Consecutive blocks of one kind.
+impl<T: Real> Local<T> {
+    pub(crate) fn new<const D: usize>(tree: &Tree<D>) -> Self {
+        let mut start = vec![0; tree.nodes.len()];
+        let mut end = 0;
+        for &leaf in &tree.leaves {
+            start[leaf] = end;
+            end += padded(tree.nodes[leaf].points.len());
+        }
+        let mut values = vec![T::ZERO; D * end];
+        by_leaf(tree, D, padded, &mut values).into_par_iter().with_min_len(16).for_each(|(leaf, out)| {
+            let node = &tree.nodes[leaf];
+            let center = node.bounds.center();
+            for (k, column) in out.chunks_exact_mut(padded(node.points.len())).enumerate() {
+                let points = &tree.coords[k][node.points.clone()];
+                Leaf::<T, D>::fill(column, points.iter().map(|x| T::of(x - center[k])));
+            }
+        });
+        Self { values, start }
+    }
+}
+
+/// The parts of `values` that belong to each leaf: `columns` columns with `size` values for a
+/// number of points.
+pub(crate) fn by_leaf<'a, T, const D: usize>(
+    tree: &Tree<D>,
+    columns: usize,
+    size: impl Fn(usize) -> usize,
+    mut values: &'a mut [T],
+) -> Vec<(usize, &'a mut [T])> {
+    // Leaves are numbered in the order of their points
+    let size = |leaf: usize| columns * size(tree.nodes[leaf].points.len());
+    tree.leaves.iter().map(|&i| (i, values.split_off_mut(..size(i)).unwrap())).collect()
+}
+
+/// Σ_j K_ij and Σ_j K_ij (x_i - x_j) over j ≠ i for each point, and Σ_ij M_ij if `with_dof`,
+/// otherwise 0. `N` is `D` + 1.
+///
+/// The sums are divided by leaf, with N columns of `padded` values for each.
+///
+/// Leaves of up to `flat_width` count as points in one place, with K = 1 between them.
+///
+/// Blocks between points are evaluated when they are needed and not kept, since a layout moves
+/// after one product.
+///
+/// What stands for a node in the far field are coefficients at its skeleton: going up the tree
+/// Σ 1 and Σ x, and going down Σ K and Σ K x. Here, too, x is relative to the center of the box
+/// of the node, since the sums over K (x - y) are differences of these: relative to anything
+/// far away, they would lose the accuracy of their terms.
+pub(crate) fn product<T: Real, const D: usize, const N: usize>(
+    tree: &Tree<D>,
+    bases: &Bases<T, D>,
+    kernel: Kernel,
+    local: &Local<T>,
+    flat_width: f64,
+    with_dof: bool,
+) -> (Vec<T>, f64) {
+    assert_eq!(N, D + 1);
+    let layout = Layout::<T, D, N>::new(tree, bases, kernel, local, flat_width, with_dof);
+    let up = layout.upward();
+    let scratch = || Scratch { place: vec![usize::MAX; 2 * tree.nodes.len()], ..Scratch::default() };
+    let task = |scratch: &mut Scratch<T>, task: &Task| layout.sweep(&up, task, scratch);
+    let tasks = layout.tasks();
+    let parts: Vec<Part<T>> = tasks.par_iter().with_max_len(1).map_init(scratch, task).collect();
+    let sum = parts.iter().map(|part| part.sum).sum();
+    (layout.downward(&parts), sum)
+}
+
+/// Consecutive pairs of one kind.
 enum Task {
-    /// Of the far pairs
     Far(Range<usize>),
-    /// Of the leaves with themselves
+    /// Leaves with themselves
     Leaves(Range<usize>),
-    /// Of the near pairs
     Near(Range<usize>),
 }
 
 /// What the blocks of a task add to the result. The vectors they add to are the coefficients
-/// of a node, which `slot` counts first, or the values at the points of a leaf.
-struct Part {
-    values: Vec<f64>,
+/// of a node, which `slot` counts first, or the sums of the points of a leaf.
+struct Part<T> {
+    values: Vec<T>,
     /// Slots, and where each starts in `values`
     places: Vec<(usize, usize)>,
     sum: f64,
 }
 
-struct Scratch {
+#[derive(Default)]
+struct Scratch<T> {
     /// Where a slot starts in the values of the current part, or `usize::MAX`
     place: Vec<usize>,
-    block: Vec<f64>,
+    k: Vec<T>,
+    m: Vec<T>,
+    /// K, its transpose, and M
+    panels: [Panels<T>; 3],
+    sums: Vec<T>,
 }
 
-struct Layout<'a, const D: usize> {
+struct Layout<'a, T, const D: usize, const N: usize> {
     tree: &'a Tree<D>,
-    bases: &'a [Basis<D>],
-    n_columns: usize,
+    bases: &'a Bases<T, D>,
+    kernel: Kernel,
+    local: &'a Local<T>,
+    with_dof: bool,
+    flat_width: f64,
+    /// What a pair of points costs, in entries of the block between two skeletons, relative to
+    /// the cheapest kernel
+    weight: usize,
     /// Where the coefficients of a node start among those of its level
     start: Vec<usize>,
-    /// The first row of its parent's matrix that belongs to a node
-    row: Vec<usize>,
+    /// The size of the skeleton of each node
+    rank: Vec<usize>,
 }
 
-/// One side of a block: a node's skeleton, or its points.
-struct Side<'a, const D: usize> {
-    points: Points<'a, D>,
-    input: &'a [f64],
-    slot: usize,
-}
-
-impl<'a, const D: usize> Layout<'a, D> {
-    fn new(tree: &'a Tree<D>, bases: &'a [Basis<D>], n_columns: usize) -> Self {
+impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
+    fn new(
+        tree: &'a Tree<D>,
+        bases: &'a Bases<T, D>,
+        kernel: Kernel,
+        local: &'a Local<T>,
+        flat_width: f64,
+        with_dof: bool,
+    ) -> Self {
+        let rank: Vec<usize> = (0..tree.nodes.len()).map(|i| bases.places(tree, i)[0].len()).collect();
         let mut start = vec![0; tree.nodes.len()];
         for level in &tree.levels {
             let mut next = 0;
             for &node in level {
                 start[node] = next;
-                next += n_columns * bases[node].rank();
+                next += N * rank[node];
             }
         }
-        let mut row = vec![0; tree.nodes.len()];
-        for node in &tree.nodes {
-            let mut next = 0;
-            for &child in &node.children {
-                row[child] = next;
-                next += bases[child].rank();
-            }
-        }
-        Self { tree, bases, n_columns, start, row }
+        let weight = if kernel.dof() == 1.0 && !with_dof { 1 } else { 2 };
+        Self { tree, bases, kernel, local, with_dof, flat_width, weight, start, rank }
     }
 
     fn far_levels(&self) -> Range<usize> {
         self.tree.min_far_level..self.tree.levels.len()
     }
 
-    /// The part of a node's matrix that belongs to one of its children.
-    fn child_rows(&self, node: usize, child: usize) -> &'a [f64] {
-        let (basis, rank) = (&self.bases[node], self.bases[child].rank());
-        &basis.matrix[self.row[child] * basis.rank()..][..rank * basis.rank()]
-    }
-
-    fn coefficients<'b>(&self, level: &'b [f64], node: usize) -> &'b [f64] {
-        &level[self.start[node]..][..self.n_columns * self.bases[node].rank()]
-    }
-
-    fn values<'b>(&self, values: &'b [f64], leaf: usize) -> &'b [f64] {
-        let points = &self.tree.nodes[leaf].points;
-        &values[self.n_columns * points.start..self.n_columns * points.end]
+    fn coefficients<'b>(&self, levels: &'b [Vec<T>], node: usize) -> &'b [T] {
+        let level = self.tree.nodes[node].level;
+        &levels[level][self.start[node]..][..N * self.rank[node]]
     }
 
     /// The coefficients of the nodes of a level, each a slice of its own.
-    fn coefficients_mut<'b>(&self, level: usize, mut values: &'b mut [f64]) -> Vec<(usize, &'b mut [f64])> {
+    fn coefficients_mut<'b>(&self, level: usize, mut values: &'b mut [T]) -> Vec<(usize, &'b mut [T])> {
         let nodes = self.tree.levels[level].iter();
-        nodes.map(|&i| (i, values.split_off_mut(..self.n_columns * self.bases[i].rank()).unwrap())).collect()
+        nodes.map(|&i| (i, values.split_off_mut(..N * self.rank[i]).unwrap())).collect()
     }
 
     fn level_size(&self, level: usize) -> usize {
-        self.tree.levels[level].iter().map(|&i| self.n_columns * self.bases[i].rank()).sum()
+        self.tree.levels[level].iter().map(|&i| N * self.rank[i]).sum()
     }
 
-    /// The coefficients Uᵀ x of all nodes, by level.
-    fn upward<const N: usize>(&self, x: &[f64]) -> Vec<Vec<f64>> {
-        let mut up = vec![Vec::new(); self.tree.levels.len() + 1];
+    fn leaf(&self, leaf: usize) -> Leaf<'a, T, D> {
+        let n = self.tree.nodes[leaf].points.len();
+        Leaf::new(&self.local.values[D * self.local.start[leaf]..][..D * padded(n)], n)
+    }
+
+    /// The center of the box of `a` less that of `b`.
+    fn offset(&self, a: usize, b: usize) -> [f64; D] {
+        let [a, b] = [a, b].map(|i| self.tree.nodes[i].bounds.center());
+        array::from_fn(|k| a[k] - b[k])
+    }
+
+    /// The coefficients of all nodes, by level.
+    fn upward(&self) -> Vec<Vec<T>> {
+        let mut up = vec![Vec::new(); self.tree.levels.len()];
         for level in self.far_levels().rev() {
-            let mut values = vec![0.0; self.level_size(level)];
-            let below = &up[level + 1];
-            self.coefficients_mut(level, &mut values).into_par_iter().with_min_len(8).for_each(|(i, out)| {
+            let mut values = vec![T::ZERO; self.level_size(level)];
+            let below = &up;
+            let gather = |scratch: &mut Vec<T>, (i, out): (usize, &mut [T])| {
                 let node = &self.tree.nodes[i];
                 if node.children.is_empty() {
-                    apply_transposed::<N>(&self.bases[i].matrix, self.values(x, i), out);
+                    self.bases.leaf_to_skeleton::<N>(self.tree, i, self.leaf(i).points(), out, scratch);
                 }
-                for &child in &node.children {
-                    apply_transposed::<N>(self.child_rows(i, child), self.coefficients(below, child), out);
+                for (number, &child) in node.children.iter().enumerate() {
+                    let step = self.bases.child(self.tree, i, number);
+                    let shift = shift(self.offset(child, i));
+                    step.up.add_product::<N>(self.coefficients(below, child), shift, out);
                 }
-            });
+            };
+            self.coefficients_mut(level, &mut values)
+                .into_par_iter()
+                .with_min_len(16)
+                .for_each_init(Vec::new, gather);
             up[level] = values;
         }
         up
     }
 
-    /// The two sides of a far block. A leaf next to a node of a deeper level is taken point
-    /// by point: it is too close to the parent of that node for its basis.
-    fn far_sides<'b>(&'b self, pair: [usize; 2], x: &'b [f64], up: &'b [Vec<f64>]) -> [Side<'b, D>; 2] {
-        let levels = pair.map(|i| self.tree.nodes[i].level);
-        array::from_fn(|side| {
-            let (i, level) = (pair[side], levels[side]);
-            if level < levels[1 - side] {
-                return self.near_side(i, x);
-            }
-            Side {
-                points: self.bases[i].coords.each_ref().map(Vec::as_slice),
-                input: self.coefficients(&up[level], i),
-                slot: i,
-            }
-        })
+    /// Whether a node is taken point by point next to another one: a leaf that has so few
+    /// points that this is faster than its skeleton, or one next to a node of a deeper level, which is too close
+    /// for the basis of the leaf.
+    fn is_exact(&self, node: usize, other: usize) -> bool {
+        let nodes = &self.tree.nodes;
+        nodes[node].level < nodes[other].level
+            || (nodes[node].children.is_empty() && self.weight * nodes[node].points.len() <= self.rank[node])
     }
 
-    fn near_side<'b>(&'b self, leaf: usize, x: &'b [f64]) -> Side<'b, D> {
-        let points = self.tree.nodes[leaf].points.clone();
-        Side {
-            points: self.tree.coords.each_ref().map(|x| &x[points.clone()]),
-            input: self.values(x, leaf),
-            slot: self.tree.nodes.len() + leaf,
-        }
+    /// Whether K is 1 between any points of the leaf, and to those of another such leaf next to
+    /// it. There may be any number of points.
+    fn is_flat(&self, leaf: usize) -> bool {
+        self.tree.nodes[leaf].bounds.width[0] <= self.flat_width
     }
 
     fn tasks(&self) -> Vec<Task> {
         let tree = self.tree;
         let points = |i: usize| tree.nodes[i].points.len();
         let far = |&[a, b]: &[usize; 2]| {
-            let (level_a, level_b) = (tree.nodes[a].level, tree.nodes[b].level);
-            let rows = if level_a < level_b { points(a) } else { self.bases[a].rank() };
-            let columns = if level_b < level_a { points(b) } else { self.bases[b].rank() };
-            rows * columns
+            let size = |i, other| if self.is_exact(i, other) { points(i) } else { self.rank[i] };
+            size(a, b) * size(b, a)
         };
-        // A call and its loops cost about as much as this many entries
+        let near = |[a, b]: [usize; 2]| {
+            if self.is_flat(a) && self.is_flat(b) { points(a) + points(b) } else { points(a) * points(b) }
+        };
+        // A call and its loops cost about as much as this many pairs
         const CALL: usize = 32;
         let costs = [
             tree.far.iter().map(|pair| far(pair) + CALL).collect::<Vec<_>>(),
-            tree.leaves.iter().map(|&i| points(i) * points(i) + CALL).collect(),
-            tree.near.iter().map(|&[a, b]| points(a) * points(b) + CALL).collect(),
+            tree.leaves.iter().map(|&i| near([i, i]) / 2 + CALL).collect(),
+            tree.near.iter().map(|&pair| near(pair) + CALL).collect(),
         ];
-        let share = (costs.iter().flatten().sum::<usize>() / TASKS).max(TASK_ENTRIES);
+        let share = (costs.iter().flatten().sum::<usize>() / TASKS).max(TASK_COST);
         let mut tasks = Vec::new();
         for (costs, kind) in costs.iter().zip([Task::Far, Task::Leaves, Task::Near]) {
             let (mut start, mut cost) = (0, 0);
@@ -223,77 +263,143 @@ impl<'a, const D: usize> Layout<'a, D> {
     }
 
     /// Evaluate and apply the blocks of a task.
-    fn sweep<const N: usize>(
-        &self,
-        kernel: Kernel,
-        x: &[f64],
-        up: &[Vec<f64>],
-        with_dof: bool,
-        task: &Task,
-        scratch: &mut Scratch,
-    ) -> Part {
-        let Scratch { place, block } = scratch;
+    fn sweep(&self, up: &[Vec<T>], task: &Task, scratch: &mut Scratch<T>) -> Part<T> {
         let mut part = Part { values: Vec::new(), places: Vec::new(), sum: 0.0 };
-        let evaluate = |rows: &Side<D>, columns: &Side<D>, block: &mut Vec<f64>| {
-            let (m, n) = (rows.points[0].len(), columns.points[0].len());
-            block.resize(m * n, 0.0);
-            if with_dof {
-                let weights = (&rows.input[..m], &columns.input[..n]);
-                kernel.block_with_dof(rows.points, columns.points, weights.0, weights.1, block)
-            } else {
-                kernel.block(rows.points, columns.points, block);
-                0.0
-            }
-        };
-        let mut start = |side: &Side<D>, part: &mut Part| {
-            let start = &mut place[side.slot];
-            if *start == usize::MAX {
-                *start = part.values.len();
-                part.places.push((side.slot, *start));
-                part.values.resize(*start + side.input.len(), 0.0);
-            }
-            *start..*start + side.input.len()
-        };
-        // A pair stands for its block and the transpose
-        let mut both = |[a, b]: [Side<D>; 2], part: &mut Part, block: &mut Vec<f64>| {
-            if a.input.is_empty() || b.input.is_empty() {
-                return;
-            }
-            part.sum += 2.0 * evaluate(&a, &b, block);
-            let places = [start(&a, part), start(&b, part)];
-            let [y, z] = part.values.get_disjoint_mut(places).expect("a pair has two different sides");
-            apply_both::<N>(block, b.input, a.input, y, z);
-        };
         match task {
             Task::Far(range) => {
                 for &pair in &self.tree.far[range.clone()] {
-                    both(self.far_sides(pair, x, up), &mut part, block);
+                    self.far(up, pair, &mut part, scratch);
                 }
             }
             Task::Near(range) => {
                 for &pair in &self.tree.near[range.clone()] {
-                    both(pair.map(|leaf| self.near_side(leaf, x)), &mut part, block);
+                    self.near(pair, &mut part, scratch);
                 }
             }
             Task::Leaves(range) => {
                 for &leaf in &self.tree.leaves[range.clone()] {
-                    let side = self.near_side(leaf, x);
-                    // M is 0 on the diagonal
-                    part.sum += evaluate(&side, &side, block);
-                    block.iter_mut().step_by(side.points[0].len() + 1).for_each(|v| *v = 0.0);
-                    let place = start(&side, &mut part);
-                    apply::<N>(block, side.input, &mut part.values[place]);
+                    let place = self.leaf_place(leaf, &mut part, scratch);
+                    let (points, out) = (self.leaf(leaf), &mut part.values[place]);
+                    if self.is_flat(leaf) {
+                        within_flat_leaf(points, out);
+                    } else {
+                        part.sum += 2.0 * within_leaf(self.kernel, points, out, self.with_dof);
+                    }
                 }
             }
         }
         for &(slot, _) in &part.places {
-            place[slot] = usize::MAX;
+            scratch.place[slot] = usize::MAX;
         }
         part
     }
 
+    /// Where a node or leaf adds to in a part.
+    fn place(slot: usize, size: usize, part: &mut Part<T>, scratch: &mut Scratch<T>) -> Range<usize> {
+        let start = &mut scratch.place[slot];
+        if *start == usize::MAX {
+            *start = part.values.len();
+            part.places.push((slot, *start));
+            part.values.resize(*start + size, T::ZERO);
+        }
+        *start..*start + size
+    }
+
+    fn node_place(&self, node: usize, part: &mut Part<T>, scratch: &mut Scratch<T>) -> Range<usize> {
+        Self::place(node, N * self.rank[node], part, scratch)
+    }
+
+    fn leaf_place(&self, leaf: usize, part: &mut Part<T>, scratch: &mut Scratch<T>) -> Range<usize> {
+        let size = N * padded(self.tree.nodes[leaf].points.len());
+        Self::place(self.tree.nodes.len() + leaf, size, part, scratch)
+    }
+
+    fn near(&self, [a, b]: [usize; 2], part: &mut Part<T>, scratch: &mut Scratch<T>) {
+        let places = [self.leaf_place(a, part, scratch), self.leaf_place(b, part, scratch)];
+        let out = part.values.get_disjoint_mut(places).expect("a pair has two different sides");
+        let shift = self.offset(a, b).map(T::of);
+        if self.is_flat(a) && self.is_flat(b) {
+            return flat_leaves(self.leaf(a), shift, self.leaf(b), out);
+        }
+        let sum = leaf_leaf::<T, D>(self.kernel, self.leaf(a), shift, self.leaf(b), out, self.with_dof);
+        // A pair stands for its block and the transpose
+        part.sum += 2.0 * sum;
+    }
+
+    fn far(&self, up: &[Vec<T>], [a, b]: [usize; 2], part: &mut Part<T>, scratch: &mut Scratch<T>) {
+        match [self.is_exact(a, b), self.is_exact(b, a)] {
+            [true, true] => self.near([a, b], part, scratch),
+            [true, false] => self.leaf_far(up, a, b, part, scratch),
+            [false, true] => self.leaf_far(up, b, a, part, scratch),
+            [false, false] => self.nodes_far(up, a, b, part, scratch),
+        }
+    }
+
+    fn leaf_far(
+        &self,
+        up: &[Vec<T>],
+        leaf: usize,
+        node: usize,
+        part: &mut Part<T>,
+        scratch: &mut Scratch<T>,
+    ) {
+        if self.rank[node] == 0 {
+            return;
+        }
+        let places = [self.leaf_place(leaf, part, scratch), self.node_place(node, part, scratch)];
+        let out = part.values.get_disjoint_mut(places).expect("a pair has two different sides");
+        let sum = leaf_skeleton::<T, D>(
+            self.kernel,
+            self.leaf(leaf),
+            self.offset(leaf, node).map(T::of),
+            self.bases.places(self.tree, node),
+            self.coefficients(up, node),
+            out,
+            self.with_dof,
+        );
+        part.sum += 2.0 * sum;
+    }
+
+    fn nodes_far(&self, up: &[Vec<T>], a: usize, b: usize, part: &mut Part<T>, scratch: &mut Scratch<T>) {
+        let (rows, columns) = (self.rank[a], self.rank[b]);
+        if rows == 0 || columns == 0 {
+            return;
+        }
+        let places = [self.node_place(a, part, scratch), self.node_place(b, part, scratch)];
+        let offset = self.offset(a, b);
+        let Scratch { k, m, panels, sums, .. } = scratch;
+        let [k, transposed, m] = if let Some(level) = self.bases.level(self.tree, a) {
+            let [k, m] = level.block(offset);
+            // All boxes of a level have the same skeleton
+            [k, &level.block(offset.map(|v| -v))[0], m]
+        } else {
+            k.resize(rows * columns, T::ZERO);
+            m.resize(if self.with_dof { k.len() } else { 0 }, T::ZERO);
+            let [a, b] = [a, b].map(|i| self.bases.places(self.tree, i));
+            self.kernel.shifted_block(a, offset.map(T::of), b, k, m);
+            panels[0].fill(rows, columns, |i, j| k[i * columns + j]);
+            panels[1].fill(columns, rows, |i, j| k[j * columns + i]);
+            if self.with_dof {
+                panels[2].fill(rows, columns, |i, j| m[i * columns + j]);
+            }
+            [&panels[0], &panels[1], &panels[2]]
+        };
+        let [from_a, from_b] = [a, b].map(|i| self.coefficients(up, i));
+        if self.with_dof {
+            sums.clear();
+            sums.resize(rows, T::ZERO);
+            m.add_product::<1>(&from_b[..columns], [T::ZERO], sums);
+            let sum: f64 = sums.iter().zip(from_a).map(|(v, w)| v.wide() * w.wide()).sum();
+            part.sum += 2.0 * sum;
+        }
+        // Each side takes the sums relative to its own center
+        let [y, z] = part.values.get_disjoint_mut(places).expect("a pair has two different sides");
+        k.add_product::<N>(from_b, shift(offset.map(|v| -v)), y);
+        transposed.add_product::<N>(from_a, shift(offset), z);
+    }
+
     /// Add up the parts, and take the coefficients down to the points.
-    fn downward<const N: usize>(&self, parts: &[Part]) -> Vec<f64> {
+    fn downward(&self, parts: &[Part<T>]) -> Vec<T> {
         let n_nodes = self.tree.nodes.len();
         // The parts that add to each slot, in the order of the tasks
         let mut first = vec![0; 2 * n_nodes + 1];
@@ -311,42 +417,57 @@ impl<'a, const D: usize> Layout<'a, D> {
                 next[slot] += 1;
             }
         }
-        let add_up = |slot: usize, out: &mut [f64]| {
+        let add_up = |slot: usize, out: &mut [T]| {
             for &(part, start) in &contributions[first[slot]..first[slot + 1]] {
                 for (out, v) in out.iter_mut().zip(&parts[part].values[start..]) {
-                    *out += v;
+                    *out += *v;
                 }
             }
         };
 
         let mut down = vec![Vec::new(); self.tree.levels.len()];
         for level in self.far_levels() {
-            let mut values = vec![0.0; self.level_size(level)];
-            let above = level.checked_sub(1).map(|above| &down[above]);
-            self.coefficients_mut(level, &mut values).into_par_iter().with_min_len(8).for_each(|(i, out)| {
-                add_up(i, out);
-                if let (Some(parent), Some(above)) = (self.tree.nodes[i].parent, above)
-                    && self.bases[parent].rank() > 0
-                {
-                    apply::<N>(self.child_rows(parent, i), self.coefficients(above, parent), out);
+            let mut values = vec![T::ZERO; self.level_size(level)];
+            let above = &down;
+            let spread = |(i, out): (usize, &mut [T])| {
+                if level > self.tree.min_far_level {
+                    let parent = self.tree.nodes[i].parent.expect("only the root has none");
+                    let siblings = &self.tree.nodes[parent].children;
+                    let number = siblings.iter().position(|&child| child == i).unwrap();
+                    let step = self.bases.child(self.tree, parent, number);
+                    let shift = shift(self.offset(parent, i));
+                    step.down.add_product::<N>(self.coefficients(above, parent), shift, out);
                 }
-            });
+                add_up(i, out);
+            };
+            self.coefficients_mut(level, &mut values).into_par_iter().with_min_len(16).for_each(spread);
             down[level] = values;
         }
 
-        let mut y = vec![0.0; N * self.tree.coords[0].len()];
-        let mut rest = &mut y[..];
-        // Leaves are numbered in the order of their points
-        let leaves: Vec<(usize, &mut [f64])> = (self.tree.leaves.iter())
-            .map(|&i| (i, rest.split_off_mut(..N * self.tree.nodes[i].points.len()).unwrap()))
-            .collect();
-        leaves.into_par_iter().with_min_len(8).for_each(|(i, out)| {
+        let mut y = vec![T::ZERO; self.local.values.len() / D * N];
+        let finish = |scratch: &mut Vec<T>, (i, out): (usize, &mut [T])| {
             add_up(n_nodes + i, out);
-            if self.bases[i].rank() > 0 {
-                let coefficients = self.coefficients(&down[self.tree.nodes[i].level], i);
-                apply::<N>(&self.bases[i].matrix, coefficients, out);
+            if self.tree.nodes[i].level >= self.tree.min_far_level {
+                self.bases.skeleton_to_leaf::<N>(
+                    self.tree,
+                    i,
+                    self.leaf(i).points(),
+                    self.coefficients(&down, i),
+                    out,
+                    scratch,
+                );
             }
-        });
+        };
+        by_leaf(self.tree, N, padded, &mut y)
+            .into_par_iter()
+            .with_min_len(16)
+            .for_each_init(Vec::new, finish);
         y
     }
+}
+
+/// The shift for `Panels::add_product` that makes coordinates relative to a point `offset`
+/// before the current one.
+fn shift<T: Real, const D: usize, const N: usize>(offset: [f64; D]) -> [T; N] {
+    array::from_fn(|c| if c == 0 { T::ZERO } else { T::of(offset[c - 1]) })
 }

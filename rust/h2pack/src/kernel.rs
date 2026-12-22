@@ -1,16 +1,14 @@
-use std::ops::Range;
-
-use crate::math::{exp, log1p};
-use crate::simd::{Simd, dispatch, dot};
+use crate::real::Real;
+use crate::simd::{Simd, dispatch, mul_add};
 
 /// Points, one slice per dimension.
-pub type Points<'a, const D: usize> = [&'a [f64]; D];
+pub type Points<'a, const D: usize> = Places<'a, f64, D>;
+/// Points in either precision.
+pub(crate) type Places<'a, T, const D: usize> = [&'a [T]; D];
 
-/// Entries that are computed at a time, unless a row is longer.
-const CHUNK: usize = 1024;
-/// Scaled squared distances are cut here, so that nothing computed from them overflows. K
-/// and M are 0 or negligible long before.
-const LARGEST: f64 = 1e300;
+/// Entries that are computed at a time: enough for loops over them to be worth their start,
+/// and few enough to stay in the cache.
+pub(crate) const CHUNK: usize = 1024;
 
 /// The kernels of the t-SNE gradient at `dof` degrees of freedom. With x = r² / dof for two
 /// points at distance r, these are
@@ -36,166 +34,187 @@ impl Kernel {
         self.dof
     }
 
-    /// The block of K on two sets of points, row-major into `out`.
-    pub fn block<const D: usize>(&self, rows: Points<D>, columns: Points<D>, out: &mut [f64]) {
-        assert_eq!(out.len(), rows[0].len() * columns[0].len());
-        if self.dof == 1.0 {
-            unit_block(rows, columns, out)
-        } else {
-            power_block(self.dof, rows, columns, out)
+    /// K at the squared distance `r2`.
+    pub(crate) fn at(&self, r2: f64) -> f64 {
+        (-(self.dof + 1.0) * (r2 / self.dof).ln_1p()).exp()
+    }
+
+    /// M at the squared distance `r2`.
+    pub(crate) fn term_at(&self, r2: f64) -> f64 {
+        let x = r2 / self.dof;
+        self.at(r2) * (x * x.ln_1p() + (x.ln_1p() - x))
+    }
+
+    /// The width of boxes, in 2-D or 3-D, that K does not change across: next to its value at
+    /// 0, by less than a small part of the tolerance over a few of them. A power of two.
+    pub(crate) fn flat_width(&self, tolerance: f64) -> f64 {
+        // Of 1 - K <= (dof + 1) / dof r² with r a diagonal of three boxes, in at most 3-D
+        let change = 27.0 * (self.dof + 1.0) / self.dof;
+        2f64.powi((1e-3 * tolerance / change).sqrt().log2().floor() as i32)
+    }
+
+    /// The block of K on two sets of points, row-major into `k`.
+    pub fn block<const D: usize>(&self, rows: Points<D>, columns: Points<D>, k: &mut [f64]) {
+        self.shifted_block(rows, [0.0; D], columns, k, &mut []);
+    }
+
+    /// The blocks of K and M on two sets of points, row-major into `k` and `m`.
+    pub fn blocks<const D: usize>(&self, rows: Points<D>, columns: Points<D>, k: &mut [f64], m: &mut [f64]) {
+        assert_eq!(k.len(), m.len());
+        self.shifted_block(rows, [0.0; D], columns, k, m);
+    }
+
+    /// The same with `shift` added to the points of the rows. M is left out if `m` is empty.
+    pub(crate) fn shifted_block<T: Real, const D: usize>(
+        &self,
+        rows: Places<T, D>,
+        shift: [T; D],
+        columns: Places<T, D>,
+        k: &mut [T],
+        m: &mut [T],
+    ) {
+        let n = columns[0].len();
+        assert_eq!(k.len(), rows[0].len() * n);
+        if n == 0 {
+            return;
+        }
+        // Whole rows, at least one
+        let group = (CHUNK / n).max(1) * n;
+        for (i, k) in k.chunks_mut(group).enumerate() {
+            let first = i * group / n;
+            for (row, k) in k.chunks_exact_mut(n).enumerate() {
+                let point = std::array::from_fn(|d| rows[d][first + row] + shift[d]);
+                squared_distances(point, columns, k);
+            }
+            let m = if m.is_empty() { &mut [] } else { &mut m[i * group..][..k.len()] };
+            self.values(k, m);
         }
     }
 
-    /// The block of K into `out`. Returns `row_weights`ᵀ M `column_weights` for the block of
-    /// M on the same points.
+    /// Turn the squared distances in `k` into K, and into M in `m` unless that is empty.
     ///
     /// M is K ((1 + x) log(1 + x) - x), so it takes the logarithm that K's power needs
     /// anyway.
-    pub fn block_with_dof<const D: usize>(
-        &self,
-        rows: Points<D>,
-        columns: Points<D>,
-        row_weights: &[f64],
-        column_weights: &[f64],
-        out: &mut [f64],
-    ) -> f64 {
-        assert_eq!(out.len(), rows[0].len() * columns[0].len());
-        assert!(row_weights.len() == rows[0].len() && column_weights.len() == columns[0].len());
-        dof_block(self.dof, rows, columns, row_weights, column_weights, out)
+    pub(crate) fn values<T: Real>(&self, k: &mut [T], m: &mut [T]) {
+        let unit = self.dof == 1.0;
+        let scale = T::of(1.0 / self.dof);
+        // Of the base 2
+        let power = T::of(-(self.dof + 1.0) * std::f64::consts::LOG2_E);
+        match (unit, m.is_empty()) {
+            (true, true) => unit_powers(k),
+            (false, true) => {
+                scaled_logarithms(scale, power, k);
+                exponentials(k);
+            }
+            (_, false) => {
+                assert_eq!(k.len(), m.len());
+                if unit {
+                    unit_powers_and_terms(k, m);
+                } else {
+                    scaled_logarithms_and_terms(scale, power, k, m);
+                    exponentials(k);
+                    multiply(k, m);
+                }
+            }
+        }
     }
 }
 
 dispatch! {
-    fn unit_block<const D: usize>(rows: Points<D>, columns: Points<D>, out: &mut [f64]) = unit_block_body
+    fn squared_distances<T, const D: usize>(point: [T; D], columns: Places<T, D>, out: &mut [T])
+    = squared_distances_body
 }
-dispatch! {
-    fn power_block<const D: usize>(dof: f64, rows: Points<D>, columns: Points<D>, out: &mut [f64])
-    = power_block_body
-}
-dispatch! {
-    fn dof_block<const D: usize>(
-        dof: f64, rows: Points<D>, columns: Points<D>, row_weights: &[f64], column_weights: &[f64],
-        out: &mut [f64],
-    ) -> f64 = dof_block_body
-}
-
-/// `scale` times the squared distances of `point` to the columns.
 #[inline(always)]
-fn squared_distances<const D: usize>(point: [f64; D], columns: Points<D>, scale: f64, out: &mut [f64]) {
+fn squared_distances_body<S: Simd, const D: usize>(
+    point: [S::Real; D],
+    columns: Places<S::Real, D>,
+    out: &mut [S::Real],
+) {
     let columns = columns.map(|x| &x[..out.len()]);
     for (j, out) in out.iter_mut().enumerate() {
-        let mut sum = 0.0;
+        let mut sum = S::Real::ZERO;
         for k in 0..D {
             let difference = point[k] - columns[k][j];
-            sum += difference * difference;
+            sum = mul_add::<S>(difference, difference, sum);
         }
-        *out = (scale * sum).min(LARGEST);
-    }
-}
-
-#[inline(always)]
-fn unit_block_body<S: Simd, const D: usize>(rows: Points<D>, columns: Points<D>, out: &mut [f64]) {
-    let n = columns[0].len();
-    let columns = columns.map(|x| &x[..n]);
-    for i in 0..rows[0].len() {
-        let point = rows.map(|x| x[i]);
-        for (j, out) in out[i * n..][..n].iter_mut().enumerate() {
-            let mut b = 1.0;
-            for k in 0..D {
-                let difference = point[k] - columns[k][j];
-                b += difference * difference;
-            }
-            *out = 1.0 / (b * b);
-        }
+        *out = sum.least(S::Real::LARGEST);
     }
 }
 
 // Loops of their own, so that each has the registers for its constants
 dispatch! {
     #[inline(never)]
-    fn log1p_all<>(values: &mut [f64]) = log1p_all_body
+    fn unit_powers<T>(values: &mut [T]) = unit_powers_body
 }
 #[inline(always)]
-fn log1p_all_body<S: Simd>(values: &mut [f64]) {
+fn unit_powers_body<S: Simd>(values: &mut [S::Real]) {
     for v in values {
-        *v = log1p::<S>(*v);
+        let b = S::Real::ONE + *v;
+        *v = S::Real::ONE / (b * b);
     }
 }
 dispatch! {
     #[inline(never)]
-    fn exp_all<>(scale: f64, values: &mut [f64]) = exp_all_body
+    fn scaled_logarithms<T>(scale: T, power: T, values: &mut [T]) = scaled_logarithms_body
 }
 #[inline(always)]
-fn exp_all_body<S: Simd>(scale: f64, values: &mut [f64]) {
+fn scaled_logarithms_body<S: Simd>(scale: S::Real, power: S::Real, values: &mut [S::Real]) {
     for v in values {
-        *v = exp::<S>(scale * *v);
+        *v = power * (scale * *v).log1p::<S>();
+    }
+}
+dispatch! {
+    #[inline(never)]
+    fn exponentials<T>(values: &mut [T]) = exponentials_body
+}
+#[inline(always)]
+fn exponentials_body<S: Simd>(values: &mut [S::Real]) {
+    for v in values {
+        *v = v.exp2::<S>();
     }
 }
 
-/// Calls `f` with groups of consecutive rows of `n` entries each. A group has about `CHUNK` entries, or one row: enough of them for
-/// loops over a group to be worth their start, and few enough to stay in the cache.
+// Here M is K times (1 + x) log(1 + x) - x
+dispatch! {
+    #[inline(never)]
+    fn unit_powers_and_terms<T>(k: &mut [T], m: &mut [T]) = unit_powers_and_terms_body
+}
 #[inline(always)]
-fn for_each_group(rows: usize, n: usize, mut f: impl FnMut(Range<usize>)) {
-    let group = (CHUNK / n.max(1)).max(1);
-    for start in (0..rows).step_by(group) {
-        f(start..(start + group).min(rows));
+fn unit_powers_and_terms_body<S: Simd>(k: &mut [S::Real], m: &mut [S::Real]) {
+    for (k, m) in k.iter_mut().zip(m) {
+        let x = *k;
+        let (log, rest) = x.log1p_and_rest::<S>();
+        let b = S::Real::ONE + x;
+        *k = S::Real::ONE / (b * b);
+        *m = *k * mul_add::<S>(x, log, rest);
     }
 }
-
-#[inline(always)]
-fn power_block_body<S: Simd, const D: usize>(dof: f64, rows: Points<D>, columns: Points<D>, out: &mut [f64]) {
-    let n = columns[0].len();
-    for_each_group(rows[0].len(), n, |group| {
-        let out = &mut out[group.start * n..group.end * n];
-        for (i, out) in group.zip(out.chunks_exact_mut(n.max(1))) {
-            squared_distances(rows.map(|x| x[i]), columns, 1.0 / dof, out);
-        }
-        log1p_all(out);
-        exp_all(-(dof + 1.0), out);
-    });
+dispatch! {
+    #[inline(never)]
+    fn scaled_logarithms_and_terms<T>(scale: T, power: T, k: &mut [T], m: &mut [T])
+    = scaled_logarithms_and_terms_body
 }
-
 #[inline(always)]
-fn dof_block_body<S: Simd, const D: usize>(
-    dof: f64,
-    rows: Points<D>,
-    columns: Points<D>,
-    row_weights: &[f64],
-    column_weights: &[f64],
-    out: &mut [f64],
-) -> f64 {
-    let n = columns[0].len();
-    let mut distances = Vec::new();
-    let mut terms = Vec::new();
-    let mut total = 0.0;
-    for_each_group(rows[0].len(), n, |group| {
-        let out = &mut out[group.start * n..group.end * n];
-        distances.resize(out.len(), 0.0);
-        terms.resize(out.len(), 0.0);
-        for (i, x) in group.clone().zip(distances.chunks_exact_mut(n.max(1))) {
-            squared_distances(rows.map(|x| x[i]), columns, 1.0 / dof, x);
-        }
-        terms.copy_from_slice(&distances);
-        log1p_all(&mut terms);
-        if dof == 1.0 {
-            for (&x, k) in distances.iter().zip(&mut *out) {
-                let b = 1.0 + x;
-                *k = 1.0 / (b * b);
-            }
-        } else {
-            out.copy_from_slice(&terms);
-            exp_all(-(dof + 1.0), out);
-        }
-        for ((&x, k), m) in distances.iter().zip(&*out).zip(&mut terms) {
-            let b = 1.0 + x;
-            // The two terms of b log(b) - x cancel down to x² / 2: below 1e-3, the series of
-            // that difference
-            let series = b * x * x * (0.5 - x * (2.0 / 3.0 - x * (0.75 - x * 0.8)));
-            *m = k * if x < 1e-3 { series } else { b * *m - x };
-        }
-        for (weight, row) in row_weights[group].iter().zip(terms.chunks_exact(n.max(1))) {
-            total += weight * dot::<S>(row, column_weights);
-        }
-    });
-    total
+fn scaled_logarithms_and_terms_body<S: Simd>(
+    scale: S::Real,
+    power: S::Real,
+    k: &mut [S::Real],
+    m: &mut [S::Real],
+) {
+    for (k, m) in k.iter_mut().zip(m) {
+        let x = (scale * *k).least(S::Real::LARGEST);
+        let (log, rest) = x.log1p_and_rest::<S>();
+        *k = power * log;
+        *m = mul_add::<S>(x, log, rest);
+    }
+}
+dispatch! {
+    #[inline(never)]
+    fn multiply<T>(k: &[T], m: &mut [T]) = multiply_body
+}
+#[inline(always)]
+fn multiply_body<S: Simd>(k: &[S::Real], m: &mut [S::Real]) {
+    for (k, m) in k.iter().zip(m) {
+        *m = *k * *m;
+    }
 }

@@ -1,11 +1,3 @@
-/// How far a box of a tree reaches past the half of its parent that it covers, on each
-/// side, so that rounding leaves no point outside.
-const PADDING: f64 = 1e-12;
-
-/// The smallest leaf width a tree can ask for. Halving a box and padding it converges to a
-/// width of 4e-12, below which no box ever gets.
-pub const MIN_LEAF_WIDTH: f64 = 8e-12;
-
 /// How far apart two boxes must be for the block between them to be compressed, in widths
 /// of the smaller one: one, less what rounding may take from it.
 pub(crate) const SEPARATION: f64 = 0.999999;
@@ -19,16 +11,25 @@ pub struct Aabb<const D: usize> {
 }
 
 impl<const D: usize> Aabb<D> {
+    pub(crate) fn center(&self) -> [f64; D] {
+        std::array::from_fn(|j| self.corner[j] + 0.5 * self.width[j])
+    }
+
     /// The part of the box that `child` names: bit j is set for the upper half of
     /// dimension j.
     pub(crate) fn child(&self, child: usize) -> Self {
         Self {
             corner: std::array::from_fn(|j| {
                 let upper = ((child >> j) & 1) as f64;
-                self.corner[j] + 0.5 * self.width[j] * upper - PADDING
+                self.corner[j] + 0.5 * self.width[j] * upper
             }),
-            width: self.width.map(|w| 0.5 * w + 2.0 * PADDING),
+            width: self.width.map(|w| 0.5 * w),
         }
+    }
+
+    /// Which of its parts `child` is.
+    pub(crate) fn part(&self, child: &Self) -> usize {
+        (0..D).map(|j| usize::from(child.corner[j] > self.corner[j]) << j).sum()
     }
 
     /// Whether the two boxes lie apart in some dimension by the width of the smaller one,

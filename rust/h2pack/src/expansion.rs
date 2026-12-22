@@ -24,7 +24,7 @@ pub(crate) struct Expansion<const D: usize> {
 }
 
 impl<const D: usize> Expansion<D> {
-    fn new(order: usize) -> Self {
+    pub(crate) fn new(order: usize) -> Self {
         let angle = |j: usize| PI * (j as f64 + 0.5) / order as f64;
         let weight = |k: usize, j: usize| {
             let first = if k == 0 { 1.0 } else { 2.0 };
@@ -121,10 +121,14 @@ impl<const D: usize> Expansion<D> {
 }
 
 dispatch! {
-    fn evaluate<const D: usize>(coefficients: &[Values], order: usize, x: [f64; D]) -> Values = evaluate_body
+    fn evaluate<f64: const D: usize>(coefficients: &[Values], order: usize, x: [f64; D]) -> Values = evaluate_body
 }
 #[inline(always)]
-fn evaluate_body<S: Simd, const D: usize>(coefficients: &[Values], order: usize, x: [f64; D]) -> Values {
+fn evaluate_body<S: Simd<Real = f64>, const D: usize>(
+    coefficients: &[Values],
+    order: usize,
+    x: [f64; D],
+) -> Values {
     let mut basis = [[1.0; MAX_ORDER]; D];
     for (basis, x) in basis.iter_mut().zip(x) {
         basis[1] = x;

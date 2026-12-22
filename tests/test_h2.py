@@ -65,15 +65,15 @@ class TestSelection(unittest.TestCase):
 
 class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
-        # On these normal layouts, relative force and Z errors were below
-        # 0.0006. Leave room for different proxy selections across platforms.
+        # On these normal layouts, relative force and Z errors were below 0.0006.
+        # Leave room for the different rounding of other platforms.
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
-            for n in (1999, 2100):
+            for n in (999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d))
                     expected, z = exact(y, dof)
                     force, actual_z, _, compressed = _h2.repulsion(y, dof)
-                    self.assertEqual(compressed, n >= 2000)
+                    self.assertEqual(compressed, n >= 1000)
                     limit = 0.005 if compressed else 1e-11
                     self.assertLess(abs(actual_z / z - 1), limit)
                     self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), limit)
@@ -108,27 +108,45 @@ class TestH2(unittest.TestCase):
             self.assertEqual(_h2.H2Reference(ref, 100).subtract(np.full((1, 2), 1e5), gradient), 0)
             np.testing.assert_array_equal(gradient, 1)
 
-    def test_rounding_loss_raises(self):
-        # Two tight groups a billion apart: the differences behind the force and Z
-        # have no digits left, and a wrong result must not pass for a right one
-        y = np.random.default_rng(42).normal(size=(2100, 2))
-        y[:1050] += 1e9
-        with self.assertRaisesRegex(RuntimeError, "rounding"):
-            _h2.repulsion(y)
+    def test_tight_groups_far_apart(self):
+        # Differences within a group are far below the rounding of its distance from the
+        # other one. The forces in each have to be right on their own
+        for scale, distance in [(1, 1e9), (1e-2, 1e3), (1e-4, 10)]:
+            with self.subTest(scale=scale, distance=distance):
+                y = np.random.default_rng(42).normal(size=(2100, 2))
+                y[:1050] = y[:1050] * scale + distance
+                expected, z = exact(y)
+                force, actual_z, _, compressed = _h2.repulsion(y)
+                self.assertTrue(compressed)
+                self.assertLess(abs(actual_z / z - 1), 0.005)
+                for group in (slice(0, 1050), slice(1050, None)):
+                    error = np.linalg.norm(force[group] - expected[group])
+                    self.assertLess(error / np.linalg.norm(expected[group]), 0.005)
 
-    def test_sums_over_all_pairs_warn(self):
-        y = np.random.default_rng(42).normal(size=(4200, 2))
-        y[:2048] = 0
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            self.assertTrue(_h2.repulsion(y)[3])
-        y[:2049] = 0
-        expected, z = exact(y)
-        with self.assertWarnsRegex(RuntimeWarning, "all pairs"):
-            force, actual_z, _, compressed = _h2.repulsion(y)
-        self.assertFalse(compressed)
-        self.assertLess(abs(actual_z / z - 1), 1e-11)
-        self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 1e-11)
+    def test_many_points_in_one_place(self):
+        # These take neither a sum over all pairs nor a warning
+        for n, spread in [(2049, 0), (4000, 0), (4200, 0), (4000, 1e-9)]:
+            with self.subTest(n=n, spread=spread):
+                rng = np.random.default_rng(42)
+                y = rng.normal(size=(4200, 2))
+                y[:n] = rng.normal(size=(n, 2)) * spread
+                expected, z = exact(y)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    force, actual_z, _, compressed = _h2.repulsion(y)
+                self.assertTrue(compressed)
+                self.assertLess(abs(actual_z / z - 1), 0.005)
+                self.assertLess(np.linalg.norm(force - expected), 0.005 * np.linalg.norm(expected) + 1e-12)
+
+    def test_dof_term_of_compact_layouts(self):
+        # Its kernel is tiny next to that of the force where points are close
+        for d in (2, 3):
+            for scale in (1e-2, 1, 10):
+                for dof in (0.5, 1, 5):
+                    with self.subTest(d=d, scale=scale, dof=dof):
+                        y = np.random.default_rng(42).normal(size=(2100, d)) * scale
+                        actual = _h2.repulsion(y, dof, compute_dof_grad=True)[2]
+                        self.assertLess(abs(actual / exact_dof_term(y, dof) - 1), 0.005)
 
     def test_gradient_and_kl_at_fixed_coordinates(self):
         y = embedding()
@@ -207,7 +225,6 @@ class TestH2(unittest.TestCase):
                     np.testing.assert_allclose(masses, q.sum(axis=1), rtol=limit)
 
     def test_transform_with_many_coincident_reference_points(self):
-        # A product needs a dense block per leaf and gives up on these; queries do not
         rng = np.random.default_rng(42)
         ref = rng.normal(size=(6000, 2)) * 3
         ref[:3000] = ref[0]
@@ -334,15 +351,15 @@ class TestH2(unittest.TestCase):
     def test_dof_gradient_term(self):
         # Direct below 2,000 points, from the blocks of the H2 product from there on
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
-            for n in (1999, 2100):
+            for n in (999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d)) * 5
                     expected = exact_dof_term(y, dof)
                     limit = 0.005 if n >= 2000 else 1e-11
                     self.assertLess(abs(_h2.repulsion(y, dof, compute_dof_grad=True)[2] / expected - 1), limit)
 
-    def test_dof_term_leaves_the_repulsion_alone(self):
-        # The product that also sums the dof term evaluates K in its own routine
+    def test_dof_term_leaves_the_repulsion_within_the_tolerance(self):
+        # With the dof term, matrices have bases that hold for its kernel as well
         for d, dof in [(2, 1), (2, 0.8), (3, 2)]:
             with self.subTest(d=d, dof=dof):
                 y = np.random.default_rng(42).normal(size=(2100, d)) * 5
@@ -353,7 +370,7 @@ class TestH2(unittest.TestCase):
                 together = kl_divergence_h2(y, no_attraction, dof, params,
                                             compute_dof_grad=True).gradient
                 self.assertGreater(np.abs(alone).max(), 0)
-                np.testing.assert_allclose(together, alone, rtol=1e-9, atol=1e-18)
+                self.assertLess(np.linalg.norm(together - alone) / np.linalg.norm(alone), 1e-3)
 
     def test_dof_gradient_matches_barnes_hut(self):
         # Barnes-Hut at theta 0 sums over all pairs

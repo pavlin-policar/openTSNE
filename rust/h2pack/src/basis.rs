@@ -1,86 +1,234 @@
 //! Nested bases of the far field.
+//!
+//! What stands for a box in the far field is its skeleton, a few places in it, and a basis: the
+//! functions that take values at these places to values at every point of the box. The basis of
+//! a box is a combination of those of its children. Coordinates of a skeleton are relative to
+//! the center of its box.
+//!
+//! All boxes of a level share a [`Level`], as long as the kernel is smooth across a box. With
+//! many degrees of freedom or a strict tolerance, it falls too fast across the largest boxes.
+//! From the first level up where it does, each box has a basis of its own, on some of the
+//! places that stand for its children, or of its points.
 
 use std::array;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::decomposition::decompose;
-use crate::kernel::{Kernel, Points};
+use crate::kernel::{Kernel, Places, Points};
+use crate::level::{Level, SKELETONS, Step, column_scales, selected_sources, side_by_side};
+use crate::pairs::padded;
+use crate::real::Real;
 use crate::tree::Tree;
 
-/// What stands for a node in the far field: a few of its points, its skeleton, and the
-/// matrix U that takes values at these to values at all of its points.
+/// The bases of all nodes from some level on.
+#[derive(Debug)]
+pub(crate) struct Bases<T, const D: usize> {
+    /// By level. `None` where nodes have their own, or none
+    levels: Vec<Option<Arc<Level<T, D>>>>,
+    /// Those of nodes that have their own, by node. Nothing if no level has any
+    own: Vec<Basis<T, D>>,
+}
+
+/// The basis of one node.
 #[derive(Clone, Debug)]
-pub(crate) struct Basis<const D: usize> {
-    /// Places of the skeleton in tree order
-    pub(crate) skeleton: Vec<usize>,
-    pub(crate) coords: [Vec<f64>; D],
-    /// U, row-major, one column per point of the skeleton. The rows are the points of a
-    /// leaf, or the skeletons of the children one after the other.
-    pub(crate) matrix: Vec<f64>,
+struct Basis<T, const D: usize> {
+    skeleton: [Vec<f64>; D],
+    places: [Vec<T>; D],
+    /// At the points of a leaf, or at the skeleton of each child
+    steps: Vec<Step<T>>,
 }
 
-impl<const D: usize> Basis<D> {
-    fn empty() -> Self {
-        Self { skeleton: Vec::new(), coords: array::from_fn(|_| Vec::new()), matrix: Vec::new() }
-    }
-
-    pub(crate) fn rank(&self) -> usize {
-        self.skeleton.len()
-    }
-}
-
-/// The bases of all nodes, those above the tree's first far level empty.
-///
-/// `proxies` has the proxy points of each level around the origin; none are needed above
-/// the first far level.
-pub(crate) fn bases<const D: usize>(
-    tree: &Tree<D>,
-    kernel: Kernel,
-    tolerance: f64,
-    proxies: &[Points<D>],
-) -> Vec<Basis<D>> {
-    let mut bases: Vec<Basis<D>> = tree.nodes.iter().map(|_| Basis::empty()).collect();
-    for level in (tree.min_far_level..tree.levels.len()).rev() {
-        let build = |scratch: &mut Vec<f64>, &node: &usize| {
-            compress(tree, node, kernel, tolerance, proxies[level], &bases, scratch)
-        };
-        let built: Vec<Basis<D>> = tree.levels[level].par_iter().map_init(Vec::new, build).collect();
-        for (&node, basis) in tree.levels[level].iter().zip(built) {
-            bases[node] = basis;
+impl<T, const D: usize> Default for Basis<T, D> {
+    fn default() -> Self {
+        Self {
+            skeleton: array::from_fn(|_| Vec::new()),
+            places: array::from_fn(|_| Vec::new()),
+            steps: Vec::new(),
         }
     }
-    bases
 }
 
-fn compress<const D: usize>(
-    tree: &Tree<D>,
-    node: usize,
-    kernel: Kernel,
-    tolerance: f64,
-    proxies: Points<D>,
-    bases: &[Basis<D>],
-    block: &mut Vec<f64>,
-) -> Basis<D> {
-    let node = &tree.nodes[node];
-    let places: Vec<usize> = if node.children.is_empty() {
-        node.points.clone().collect()
-    } else {
-        node.children.iter().flat_map(|&child| &bases[child].skeleton).copied().collect()
-    };
-    if places.is_empty() {
-        return Basis::empty();
+impl<T: Real, const D: usize> Bases<T, D> {
+    /// Those from the level `first` on.
+    pub(crate) fn new(tree: &Tree<D>, first: usize, kernel: Kernel, tolerance: f64, with_dof: bool) -> Self {
+        let width = |level: usize| tree.nodes[tree.levels[level][0]].bounds.width[0];
+        let get = |level: usize| {
+            if level < first {
+                return Err(Arc::default());
+            }
+            Level::get(kernel, tolerance, with_dof, width(level).log2().round() as i32)
+        };
+        let found: Vec<_> = (0..tree.levels.len()).into_par_iter().map(get).collect();
+        let shared = found.iter().rposition(Result::is_err).map_or(0, |last| last + 1);
+        let levels =
+            found.iter().enumerate().map(|(i, level)| level.clone().ok().filter(|_| i >= shared)).collect();
+        if shared <= first {
+            return Self { levels, own: Vec::new() };
+        }
+
+        let mut bases = Self { levels, own: vec![Basis::default(); tree.nodes.len()] };
+        for level in (first..shared).rev() {
+            let sources = match &found[level] {
+                Err(sources) => sources.clone(),
+                Ok(_) => Arc::new(selected_sources::<D>(kernel, tolerance, with_dof, width(level)).to_vec()),
+            };
+            let sources = array::from_fn(|d| sources[d].as_slice());
+            let build = |&node: &usize| bases.compress(tree, node, kernel, tolerance, with_dof, sources);
+            let built: Vec<_> = tree.levels[level].par_iter().map(build).collect();
+            for (&node, basis) in tree.levels[level].iter().zip(built) {
+                bases.own[node] = basis;
+            }
+        }
+        bases
     }
-    let centered: [Vec<f64>; D] = array::from_fn(|k| {
-        let center = node.bounds.corner[k] + 0.5 * node.bounds.width[k];
-        places.iter().map(|&i| tree.coords[k][i] - center).collect()
-    });
-    let columns = proxies[0].len();
-    // Every entry is about to be written
-    block.resize(places.len() * columns, 0.0);
-    kernel.block(centered.each_ref().map(Vec::as_slice), proxies, block);
-    let decomposition = decompose(block, columns, tolerance);
-    let skeleton: Vec<usize> = decomposition.skeleton.iter().map(|&i| places[i]).collect();
-    let coords = array::from_fn(|k| skeleton.iter().map(|&i| tree.coords[k][i]).collect());
-    Basis { skeleton, coords, matrix: decomposition.basis }
+
+    /// The basis of a node of its own, from those of its children.
+    fn compress(
+        &self,
+        tree: &Tree<D>,
+        node: usize,
+        kernel: Kernel,
+        tolerance: f64,
+        with_dof: bool,
+        sources: Points<D>,
+    ) -> Basis<T, D> {
+        let node = &tree.nodes[node];
+        let center = node.bounds.center();
+        let mut places: [Vec<f64>; D] = array::from_fn(|_| Vec::new());
+        let mut rows = vec![0];
+        if node.children.is_empty() {
+            for (d, places) in places.iter_mut().enumerate() {
+                places.extend(tree.coords[d][node.points.clone()].iter().map(|x| x - center[d]));
+            }
+            rows.push(places[0].len());
+        }
+        for &child in &node.children {
+            let from = tree.nodes[child].bounds.center();
+            for (d, (places, x)) in places.iter_mut().zip(self.skeleton(tree, child)).enumerate() {
+                places.extend(x.iter().map(|x| x + (from[d] - center[d])));
+            }
+            rows.push(places[0].len());
+        }
+
+        let mut columns = sources[0].len();
+        if columns == 0 {
+            // K is 0 a width away, so that nothing has to stand for the box
+            let empty = |rows: &[usize]| Step::new(rows[1] - rows[0], 0, &[]);
+            return Basis { steps: rows.windows(2).map(empty).collect(), ..Basis::default() };
+        }
+        let mut block = vec![0.0; places[0].len() * columns];
+        let mut terms = vec![0.0; if with_dof { block.len() } else { 0 }];
+        let slices = places.each_ref().map(Vec::as_slice);
+        kernel.shifted_block(slices, [0.0; D], sources, &mut block, &mut terms);
+        if with_dof {
+            block = side_by_side(
+                &block,
+                &terms,
+                columns,
+                &column_scales(kernel, node.bounds.width[0], &terms, columns),
+            );
+            columns *= 2;
+        }
+        let selected = decompose(&mut block, columns, SKELETONS * tolerance);
+        let rank = selected.skeleton.len();
+        let skeleton: [Vec<f64>; D] =
+            array::from_fn(|d| selected.skeleton.iter().map(|&i| places[d][i]).collect());
+        let step = |rows: &[usize]| {
+            Step::new(rows[1] - rows[0], rank, &selected.basis[rows[0] * rank..rows[1] * rank])
+        };
+        Basis {
+            places: skeleton.each_ref().map(|x| x.iter().map(|&v| T::of(v)).collect()),
+            skeleton,
+            steps: rows.windows(2).map(step).collect(),
+        }
+    }
+
+    /// The basis that a node shares with those of its level.
+    pub(crate) fn level(&self, tree: &Tree<D>, node: usize) -> Option<&Level<T, D>> {
+        self.levels[tree.nodes[node].level].as_deref()
+    }
+
+    /// The skeleton of a node.
+    pub(crate) fn skeleton(&self, tree: &Tree<D>, node: usize) -> Points<'_, D> {
+        let skeleton = match self.level(tree, node) {
+            Some(level) => &level.skeleton,
+            None if self.own.is_empty() => return [&[]; D],
+            None => &self.own[node].skeleton,
+        };
+        skeleton.each_ref().map(Vec::as_slice)
+    }
+
+    pub(crate) fn places(&self, tree: &Tree<D>, node: usize) -> Places<'_, T, D> {
+        let places = match self.level(tree, node) {
+            Some(level) => &level.places,
+            None if self.own.is_empty() => return [&[]; D],
+            None => &self.own[node].places,
+        };
+        places.each_ref().map(Vec::as_slice)
+    }
+
+    /// The basis of a node at the skeleton of its child number `i`.
+    pub(crate) fn child(&self, tree: &Tree<D>, node: usize, i: usize) -> &Step<T> {
+        let child = tree.nodes[node].children[i];
+        match (self.level(tree, node), self.level(tree, child)) {
+            (Some(level), Some(next)) => {
+                level.child(next, tree.nodes[node].bounds.part(&tree.nodes[child].bounds))
+            }
+            _ => &self.own[node].steps[i],
+        }
+    }
+
+    /// The coefficients of a leaf: [Σ 1, Σ x] over its points x, each spread over the skeleton.
+    pub(crate) fn leaf_to_skeleton<const N: usize>(
+        &self,
+        tree: &Tree<D>,
+        leaf: usize,
+        points: Places<T, D>,
+        out: &mut [T],
+        scratch: &mut Vec<T>,
+    ) {
+        if let Some(level) = self.level(tree, leaf) {
+            return level.leaf_to_skeleton::<N>(points, out, scratch);
+        }
+        scratch.clear();
+        scratch.resize(points[0].len(), T::ONE);
+        points.iter().for_each(|x| scratch.extend_from_slice(x));
+        self.own[leaf].steps[0].up.add_product::<N>(scratch, [T::ZERO; N], out);
+    }
+
+    /// Add to the sums [Σ K, Σ K (x - y)] for the points x of a leaf what the coefficients
+    /// [Σ K, Σ K y] at its skeleton give.
+    pub(crate) fn skeleton_to_leaf<const N: usize>(
+        &self,
+        tree: &Tree<D>,
+        leaf: usize,
+        points: Places<T, D>,
+        coefficients: &[T],
+        out: &mut [T],
+        scratch: &mut Vec<T>,
+    ) {
+        if let Some(level) = self.level(tree, leaf) {
+            return level.skeleton_to_leaf::<N>(points, coefficients, out, scratch);
+        }
+        let n = points[0].len();
+        scratch.clear();
+        scratch.resize(N * n, T::ZERO);
+        self.own[leaf].steps[0].down.add_product::<N>(coefficients, [T::ZERO; N], scratch);
+        for i in 0..n {
+            out[i] += scratch[i];
+            for d in 0..D {
+                out[(d + 1) * padded(n) + i] += points[d][i] * scratch[i] - scratch[(d + 1) * n + i];
+            }
+        }
+    }
+
+    /// The basis of a leaf at its points, row-major.
+    pub(crate) fn leaf(&self, tree: &Tree<D>, leaf: usize, points: &[Vec<f64>; D]) -> Vec<f64> {
+        match self.level(tree, leaf) {
+            Some(level) => level.at(points),
+            None => self.own[leaf].steps[0].entries(),
+        }
+    }
 }

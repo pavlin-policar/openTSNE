@@ -1,5 +1,5 @@
 //! What a tree has to be for products over it to count every pair of points once.
-use h2pack::{Aabb, MIN_LEAF_WIDTH, Tree};
+use h2pack::{Aabb, Tree};
 
 mod common;
 use common::{Random, split};
@@ -101,7 +101,7 @@ fn trees_of_hard_layouts() {
     let wide = random.clusters(20_000, 2, 5, 1e6, 1.0);
     check::<2>("tight clusters far apart", &wide, 100, 1e-6);
     let narrow: Vec<f64> = wide.iter().map(|x| x * 1e-13).collect();
-    check::<2>("tiny", &narrow, 100, MIN_LEAF_WIDTH);
+    check::<2>("tiny", &narrow, 100, 1e-20);
     // On the boundaries of boxes, where a point goes to the upper half
     let grid: Vec<f64> =
         (0..2 * 65 * 65).map(|i| (if i < 65 * 65 { i % 65 } else { i / 65 % 65 }) as f64 - 32.0).collect();
