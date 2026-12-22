@@ -1710,7 +1710,7 @@ class TestInterpolationGridFollowsReference(unittest.TestCase):
         self.assertIsNotNone(reference.interp_coeffs)
         return reference
 
-    def first_gradient(self, reference):
+    def first_gradient(self, reference, **params):
         states = []
         reference.prepare_partial(self.x_new).optimize(
             1,
@@ -1718,6 +1718,7 @@ class TestInterpolationGridFollowsReference(unittest.TestCase):
             negative_gradient_method="fft",
             callbacks=lambda state: states.append(state),
             callbacks_every_iters=1,
+            **params,
         )
         return states[0].gradient
 
@@ -1810,6 +1811,72 @@ class TestInterpolationGridFollowsReference(unittest.TestCase):
         loaded = constructor(*args)
         loaded.__setstate__(state[:-1] + (payload,))
         np.testing.assert_array_equal(self.first_gradient(loaded), expected)
+
+    def test_changed_grid_parameters(self):
+        for n_components, (params, tolerance) in itertools.product(
+            (1, 2),
+            (
+                ({"n_interpolation_points": 2}, 1e-1),
+                ({"n_interpolation_points": 5}, 1e-3),
+                ({"ints_in_interval": 0.25}, 1e-3),
+                ({"min_num_intervals": 200}, 1e-3),
+            ),
+        ):
+            for cached in (False, True):
+                with self.subTest(
+                    n_components=n_components, cached=cached, **params
+                ):
+                    reference = copy.deepcopy(self.embeddings[n_components])
+                    if cached:
+                        self.first_gradient(reference)
+                    partial = reference.prepare_partial(self.x_new)
+                    expected = TestPartialFFTKeepsReferenceInPlace.exact_gradient(
+                        partial, reference, dof=1
+                    )
+                    error = np.linalg.norm(
+                        self.first_gradient(reference, **params) - expected
+                    )
+                    self.assertLess(error, tolerance * np.linalg.norm(expected))
+
+    def test_default_parameters_after_changed_ones(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = copy.deepcopy(self.embeddings[n_components])
+                expected = self.first_gradient(reference)
+                self.first_gradient(reference, n_interpolation_points=5)
+                np.testing.assert_array_equal(self.first_gradient(reference), expected)
+
+    def test_changed_parameters_reuse_their_grid(self):
+        for n_components in (1, 2):
+            with self.subTest(n_components=n_components):
+                reference = copy.deepcopy(self.embeddings[n_components])
+                params = {"n_interpolation_points": 5, "min_num_intervals": 60}
+                self.first_gradient(reference, **params)
+                loaded = pickle.loads(pickle.dumps(reference))
+                with patch.object(
+                    TSNEEmbedding, "prepare_interpolation_grid"
+                ) as prepare_grid:
+                    self.first_gradient(reference, **params)
+                    self.first_gradient(loaded, **params)
+                prepare_grid.assert_not_called()
+
+    def test_unpickled_grid_without_parameters_is_rebuilt(self):
+        reference = self.reference_with_grid(2)
+        expected = self.first_gradient(reference)
+        constructor, args, state = reference.__reduce__()
+        payload = dict(state[-1])
+        payload.pop("interp_params", None)
+        loaded = constructor(*args)
+        loaded.__setstate__(state[:-1] + (payload,))
+        with patch.object(
+            TSNEEmbedding,
+            "prepare_interpolation_grid",
+            autospec=True,
+            side_effect=TSNEEmbedding.prepare_interpolation_grid,
+        ) as prepare_grid:
+            actual = self.first_gradient(loaded)
+        prepare_grid.assert_called_once()
+        np.testing.assert_array_equal(actual, expected)
 
     def test_repeated_transform_reuses_the_grid(self):
         for n_components in (1, 2):
