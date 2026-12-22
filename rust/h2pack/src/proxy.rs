@@ -50,14 +50,6 @@ pub(crate) fn proxy_points<const D: usize>(exponent: i32, tolerance: f64) -> Arc
     lock().get_or_insert_default().entry(key).or_insert(Arc::new(points.concat())).clone()
 }
 
-/// Random numbers that a selection starts from.
-pub(crate) trait Draws {
-    /// Uniform in [0, 1)
-    fn uniform(&mut self) -> f64;
-    /// A non-negative integer of at least 31 bits
-    fn integer(&mut self) -> u32;
-}
-
 /// The generator of POSIX's `drand48`.
 struct Lcg48(u64);
 
@@ -70,19 +62,19 @@ impl Lcg48 {
         self.0 = self.0.wrapping_mul(0x5deece66d).wrapping_add(0xb) & ((1 << 48) - 1);
         self.0
     }
-}
 
-impl Draws for Lcg48 {
+    /// Uniform in [0, 1)
     fn uniform(&mut self) -> f64 {
         self.next() as f64 / (1u64 << 48) as f64
     }
 
+    /// Of 31 bits
     fn integer(&mut self) -> u32 {
         (self.next() >> 17) as u32
     }
 }
 
-fn select<const D: usize>(width: f64, tolerance: f64, draws: &mut impl Draws) -> Cloud<D> {
+fn select<const D: usize>(width: f64, tolerance: f64, draws: &mut Lcg48) -> Cloud<D> {
     let kernel = Kernel::new(1.0);
     let tolerance = tolerance * MARGIN;
     let inner = in_ring::<D>(INNER_CANDIDATES, 0.0, width, draws);
@@ -147,7 +139,7 @@ fn pick<const D: usize>(cloud: &Cloud<D>, points: &[usize]) -> Cloud<D> {
 }
 
 /// Points spread evenly over the box of width `outer` less that of width `inner`.
-fn in_ring<const D: usize>(n: usize, inner: f64, outer: f64, draws: &mut impl Draws) -> Cloud<D> {
+fn in_ring<const D: usize>(n: usize, inner: f64, outer: f64, draws: &mut Lcg48) -> Cloud<D> {
     let mut cloud = array::from_fn(|_| Vec::with_capacity(n));
     while cloud[0].len() < n {
         let point: [f64; D] = array::from_fn(|_| draws.uniform() * outer - 0.5 * outer);
@@ -163,56 +155,25 @@ fn in_ring<const D: usize>(n: usize, inner: f64, outer: f64, draws: &mut impl Dr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use h2pack_reference::{Reference, Settings, generate_proxy_file};
 
-    /// The C draws from `drand48` and, where it needs an integer, from the C library.
-    struct CDraws(Lcg48);
-
-    unsafe extern "C" {
-        fn srand(seed: u32);
-        fn rand() -> i32;
+    fn check<const D: usize>(exponent: i32, tolerance: f64) {
+        let (width, points) = (2f64.powi(exponent), proxy_points::<D>(exponent, tolerance));
+        let n = points.len() / D;
+        println!("{D}-D width {width} at {tolerance:e}: {n} proxy points");
+        assert!((5..600).contains(&n));
+        // Outside the boxes next to this one
+        let distance = |i: usize| (0..D).map(|k| points[k * n + i].abs()).fold(0.0, f64::max);
+        assert!((0..n).all(|i| distance(i) > (0.5 + SEPARATION) * width));
+        assert!(Arc::ptr_eq(&points, &proxy_points::<D>(exponent, tolerance)));
+        assert_eq!(select::<D>(width, tolerance, &mut Lcg48::new(1112)).concat(), *points);
     }
 
-    impl Draws for CDraws {
-        fn uniform(&mut self) -> f64 {
-            self.0.uniform()
-        }
-
-        fn integer(&mut self) -> u32 {
-            unsafe { rand() as u32 }
-        }
-    }
-
-    fn compare<const D: usize>(tolerance: f64) {
-        let directory = std::env::temp_dir().join(format!("h2pack-proxy-{D}-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("proxy");
-        // The levels of a tree of width 8 that proxy points are needed for
-        generate_proxy_file(D, tolerance, 0.5..8.0, 4, &path);
-        let mut draws = Lcg48::new(7);
-        let points: Vec<f64> = (0..20_000 * D).map(|_| 8.0 * draws.uniform() - 4.0).collect();
-        let root = [vec![-4.0; D], vec![8.0; D]].concat();
-        let settings = Settings { max_points: 1500 >> D, min_width: 1e-6, dof: 1.0, tolerance, threads: 4 };
-        let mut c = Reference::partition(D, &points, &root, settings);
-        c.proxies(&path);
-        std::fs::remove_dir_all(&directory).unwrap();
-        for level in 2..=c.sizes().max_level {
-            let expected = c.proxy_points(level);
-            unsafe { srand(1924) };
-            let ours =
-                select::<D>(8.0 / 2f64.powi(level as i32), tolerance, &mut CDraws(Lcg48::new(1112))).concat();
-            println!("{D}-D level {level}: {} proxy points, {} in C", ours.len() / D, expected.ncol);
-            assert_eq!(ours.len(), expected.data.len());
-            // The C keeps 12 decimals
-            assert!(ours.iter().zip(&expected.data).all(|(a, b)| (a - b).abs() < 1e-12));
-        }
-    }
-
-    // One test: the C library's generator is shared by the process
     #[test]
-    fn points_are_those_of_the_c_for_the_same_draws() {
-        compare::<2>(1e-3);
-        compare::<3>(1e-3);
-        compare::<2>(1e-5);
+    fn points_lie_outside_and_are_selected_once() {
+        for exponent in [-3, 0, 4] {
+            check::<2>(exponent, 1e-3);
+        }
+        check::<2>(1, 1e-5);
+        check::<3>(0, 1e-3);
     }
 }

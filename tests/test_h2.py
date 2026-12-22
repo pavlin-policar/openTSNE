@@ -1,7 +1,6 @@
 """Independent checks of the optional H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
-import gc
 from importlib.util import find_spec
 import os
 import pickle
@@ -90,12 +89,11 @@ class TestH2(unittest.TestCase):
         # On these normal layouts, relative force and Z errors were below
         # 0.0006. Leave room for different proxy selections across BLAS builds.
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
-            evaluator = _h2.H2Repulsion(d, dof)
             for n in (1999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d))
                     expected, z = exact(y, dof)
-                    force, actual_z, _, compressed = evaluator.repulsion(y)
+                    force, actual_z, _, compressed = _h2.repulsion(y, dof)
                     self.assertEqual(compressed, n >= 2000)
                     limit = 0.005 if compressed else 1e-11
                     self.assertLess(abs(actual_z / z - 1), limit)
@@ -105,14 +103,12 @@ class TestH2(unittest.TestCase):
         # Neither the self term of a point, which dwarfs the rest of its row once the
         # points are far apart, nor the distance from the origin may cost accuracy
         y = np.random.default_rng(42).normal(size=(2100, 2))
-        evaluator = _h2.H2Repulsion(2)
         for scale, shift in [(1e3, 0), (1e6, 0), (1e12, 0), (16, 1e6), (16, -1e9)]:
             with self.subTest(scale=scale, shift=shift):
                 coords = y * scale + shift
                 expected, z = exact(coords)
-                force, actual_z, s, compressed = evaluator.repulsion(coords)
+                force, actual_z, _, compressed = _h2.repulsion(coords)
                 self.assertTrue(compressed)
-                self.assertGreater(s.min(), 0)
                 self.assertLess(abs(actual_z / z - 1), 0.02)
                 self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.02)
 
@@ -122,18 +118,18 @@ class TestH2(unittest.TestCase):
         y = np.random.default_rng(42).normal(size=(2100, 2))
         y[:1050] += 1e9
         with self.assertRaisesRegex(RuntimeError, "rounding"):
-            _h2.H2Repulsion(2).repulsion(y)
+            _h2.repulsion(y)
 
     def test_sums_over_all_pairs_warn(self):
         y = np.random.default_rng(42).normal(size=(4200, 2))
         y[:2048] = 0
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
-            self.assertTrue(_h2.H2Repulsion(2).repulsion(y)[3])
+            self.assertTrue(_h2.repulsion(y)[3])
         y[:2049] = 0
         expected, z = exact(y)
         with self.assertWarnsRegex(RuntimeWarning, "all pairs"):
-            force, actual_z, _, compressed = _h2.H2Repulsion(2).repulsion(y)
+            force, actual_z, _, compressed = _h2.repulsion(y)
         self.assertFalse(compressed)
         self.assertLess(abs(actual_z / z - 1), 1e-11)
         self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 1e-11)
@@ -162,15 +158,15 @@ class TestH2(unittest.TestCase):
                 embedding(d=d).optimize(1)
         for dof in (0, -1, np.nan, np.inf):
             with self.assertRaises(ValueError):
-                _h2.H2Repulsion(2, dof)
+                _h2.repulsion(np.zeros((8, 2)), dof)
         for n in (8, 2000):
             y = np.zeros((n, 2))
             y[0, 0] = np.nan
             with self.assertRaisesRegex(ValueError, "finite"):
-                _h2.H2Repulsion(2).repulsion(y)
+                _h2.repulsion(y)
         for dof in (0, -1, np.nan, np.inf):
             with self.assertRaisesRegex(ValueError, "degrees of freedom"):
-                _h2.H2Repulsion(2, 1).repulsion(np.zeros((8, 2)), dof=dof)
+                _h2.H2Reference(np.zeros((8, 2)), dof)
             with self.assertRaisesRegex(ValueError, "degrees of freedom"):
                 _h2.estimate_negative_gradient_h2(np.zeros((8, 2)), np.zeros((8, 2)), dof)
         with self.assertRaisesRegex(ValueError, "shape"):
@@ -289,20 +285,19 @@ class TestH2(unittest.TestCase):
     def test_dof_gradient_term(self):
         # Direct below 2,000 points, from the blocks of the H2 product from there on
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
-            evaluator = _h2.H2Repulsion(d, dof)
             for n in (1999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d)) * 5
                     expected = exact_dof_term(y, dof)
                     limit = 0.005 if n >= 2000 else 1e-11
-                    self.assertLess(abs(evaluator.dof_gradient(y) / expected - 1), limit)
+                    self.assertLess(abs(_h2.repulsion(y, dof, compute_dof_grad=True)[2] / expected - 1), limit)
 
     def test_dof_term_leaves_the_repulsion_alone(self):
         # The product that also sums the dof term evaluates K in its own routine
         for d, dof in [(2, 1), (2, 0.8), (3, 2)]:
             with self.subTest(d=d, dof=dof):
                 y = np.random.default_rng(42).normal(size=(2100, d)) * 5
-                self.assertTrue(_h2.H2Repulsion(d, dof).repulsion(y)[3])
+                self.assertTrue(_h2.repulsion(y, dof)[3])
                 no_attraction = csr_matrix((2100, 2100))
                 params = {"tolerance": 1e-3}
                 alone = kl_divergence_h2(y, no_attraction, dof, params).gradient
@@ -312,8 +307,7 @@ class TestH2(unittest.TestCase):
                 np.testing.assert_allclose(together, alone, rtol=1e-9, atol=1e-18)
 
     def test_dof_gradient_matches_barnes_hut(self):
-        # Barnes-Hut at theta 0 sums over all pairs. The shared evaluator follows the
-        # dof that each call asks for
+        # Barnes-Hut at theta 0 sums over all pairs
         y = embedding()
         a, p = np.asarray(y), y.affinities.P
         params = {"tolerance": 1e-3}
@@ -322,26 +316,10 @@ class TestH2(unittest.TestCase):
                                         should_eval_error=True)
             actual = kl_divergence_h2(a, p, dof, params, compute_dof_grad=True,
                                       should_eval_error=True)
-            self.assertEqual(_h2._shared_repulsion(2, 1e-3).dof, dof)
             np.testing.assert_allclose(actual.dof_grad, expected.dof_grad, rtol=1e-9)
             np.testing.assert_allclose(actual.gradient, expected.gradient, rtol=1e-9, atol=1e-15)
             np.testing.assert_allclose(actual.error, expected.error, rtol=1e-9)
             self.assertEqual(kl_divergence_h2(a, p, dof, params).dof_grad, 0)
-
-    def test_evaluations_do_not_depend_on_earlier_dof(self):
-        # An evaluator that has been at other dof evaluates as one that never moved
-        y = np.random.default_rng(42).normal(size=(2100, 2)) * 5
-        moved = _h2.H2Repulsion(2, 1)
-        first = moved.repulsion(y), moved.dof_gradient(y)
-        for dof in (0.9, 0.5, 1):
-            fresh = _h2.H2Repulsion(2, dof)
-            for actual, expected in zip(moved.repulsion(y, dof=dof), fresh.repulsion(y)):
-                np.testing.assert_array_equal(actual, expected)
-            self.assertEqual(moved.dof, dof)
-            self.assertEqual(moved.dof_gradient(y), fresh.dof_gradient(y))
-        for actual, expected in zip(moved.repulsion(y), first[0]):
-            np.testing.assert_array_equal(actual, expected)
-        self.assertEqual(moved.dof_gradient(y), first[1])
 
     def test_h2_tol_reaches_the_evaluator(self):
         from openTSNE.tsne import _handle_nice_params
@@ -360,19 +338,6 @@ class TestH2(unittest.TestCase):
         for h2_tol in (0, 1, -1e-3):
             with self.assertRaisesRegex(ValueError, "tolerance"):
                 y.optimize(1, h2_tol=h2_tol)
-
-    def test_evaluators_remove_their_proxy_files(self):
-        y = np.random.default_rng(42).normal(size=(2000, 2))
-        evaluator = _h2.H2Repulsion(2)
-        evaluator.repulsion(y)
-        _h2.estimate_negative_gradient_h2(y, np.zeros_like(y), tolerance=0.5)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            del evaluator
-            # As at exit
-            _h2._shared_repulsion.cache_clear()
-            gc.collect()
-        self.assertEqual([str(w.message) for w in caught], [])
 
     def test_exaggeration_correction_of_the_error(self):
         # 3,000 points, so that the repulsion comes from an H2 matrix. The callback
@@ -393,7 +358,6 @@ import numpy as np
 from openTSNE import _h2
 from tests.test_h2 import exact
 
-h = _h2.H2Repulsion(2)
 rng = np.random.default_rng(42)
 rng.normal(size=(2000, 6))
 y = rng.normal(size=(2000, 2))
@@ -402,7 +366,7 @@ dup[:101] = 0
 for coords in (dup, y * 1e-12 / np.ptp(y, axis=0).max(), np.zeros_like(y), y * 1e-11):
     expected, z = exact(coords)
     for i in range(3):
-        f, actual, *_ = h.repulsion(coords)
+        f, actual, *_ = _h2.repulsion(coords)
         np.testing.assert_allclose(actual, z, rtol=0.02)
         if np.linalg.norm(f - expected) > 0.02 * np.linalg.norm(expected):
             raise AssertionError('bad force on guarded layout')
@@ -410,46 +374,50 @@ for coords in (dup, y * 1e-12 / np.ptp(y, axis=0).max(), np.zeros_like(y), y * 1
 """], check=True, timeout=90)
 
     def test_threaded_repeated_evaluations(self):
-        h = _h2.H2Repulsion(2)
         y = np.random.default_rng(42).normal(size=(2100, 2))
         cases = [y, y * 2048, y, y * 1e-4]
-        serial = [h.repulsion(a)[:2] for a in cases]
+        serial = [_h2.repulsion(a)[:2] for a in cases]
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(h.repulsion, a, 2) for a in cases]
+            futures = [pool.submit(_h2.repulsion, a, num_threads=2) for a in cases]
             for future, (expected, z) in zip(futures, serial):
                 f, actual, *_ = future.result(timeout=60)
                 self.assertLess(np.linalg.norm(f - expected) / np.linalg.norm(expected), 1e-8)
                 self.assertLess(abs(actual / z - 1), 1e-8)
 
-    def test_threaded_evaluations_repeat_exactly(self):
+    def test_results_do_not_depend_on_n_jobs(self):
         # Rounding depends on the order in which the blocks of the matrix are added
-        # up, which must not depend on how the threads happen to be scheduled
-        evaluator = _h2.H2Repulsion(2)
+        # up, which must depend neither on n_jobs nor on how threads are scheduled
         y = np.random.default_rng(42).normal(size=(20000, 2)) * 20
-        for n_jobs in (2, 4):
-            force, z, s, _ = evaluator.repulsion(y, n_jobs)
-            for _ in range(4):
-                again = evaluator.repulsion(y, n_jobs)
-                self.assertEqual(again[1], z)
-                np.testing.assert_array_equal(again[0], force)
-                np.testing.assert_array_equal(again[2], s)
+        for dof_grad in (False, True):
+            force, *rest = _h2.repulsion(y, 0.8, compute_dof_grad=dof_grad)
+            for n_jobs in (1, 2, 4, 7, 4):
+                again, *rest_again = _h2.repulsion(y, 0.8, 1e-3, n_jobs, dof_grad)
+                self.assertEqual(rest_again, rest)
+                np.testing.assert_array_equal(again, force)
 
-    def test_fewer_threads_than_requested(self):
-        # The OpenMP runtime may grant fewer threads than n_jobs asks for
-        for variable in ("OMP_THREAD_LIMIT", "OMP_DYNAMIC"):
-            subprocess.run([sys.executable, "-c", """
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_evaluations_in_a_forked_process(self):
+        # A fork has none of the threads that its parent has started
+        subprocess.run([sys.executable, "-c", """
+import os
 import numpy as np
 from openTSNE import _h2
-from tests.test_h2 import exact
 
-y = np.random.default_rng(42).normal(size=(4000, 2)) * 10
-expected, z = exact(y)
-force, actual, *_ = _h2.H2Repulsion(2).repulsion(y, 8)
-np.testing.assert_allclose(actual, z, rtol=0.02)
-if np.linalg.norm(force - expected) > 0.02 * np.linalg.norm(expected):
-    raise AssertionError('bad force with fewer threads than requested')
-"""], check=True, timeout=90, env=dict(
-                os.environ, **{variable: "2" if variable == "OMP_THREAD_LIMIT" else "true"}))
+y = np.random.default_rng(42).normal(size=(3000, 2))
+expected = _h2.repulsion(y, num_threads=2)[1]
+child = os.fork()
+if child == 0:
+    os._exit(_h2.repulsion(y, num_threads=2)[1] != expected)
+if os.waitpid(child, 0)[1] != 0:
+    raise AssertionError("the child failed")
+"""], check=True, timeout=60)
+
+    def test_arrays_that_are_not_contiguous_doubles(self):
+        y = np.random.default_rng(42).normal(size=(50, 4))
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            _h2.repulsion(y[:, :2])
+        with self.assertRaises(TypeError):
+            _h2.repulsion(y[:, :2].astype(np.float32))
 
     def test_fit_learns_dof_as_barnes_hut_does(self):
         # 2,097 points, so that the dof gradient comes from an H2 matrix. Measured:

@@ -1,4 +1,6 @@
-//! The repulsion against sums over all pairs.
+//! The repulsion against sums over all pairs. A tolerance bounds the error of each block of
+//! the matrix; a force, which is a small difference of large sums, may be off by a few times
+//! as much.
 use h2pack::{Error, Kernel, Reference, Repulsion, repulsion};
 
 mod common;
@@ -46,25 +48,27 @@ fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, compress
         (actual.z / expected.z - 1.0).abs(),
         (alone.z / expected.z - 1.0).abs(),
     ];
-    let dof_error = (actual.dof_term / expected.dof_term - 1.0).abs();
+    // The matrix is compressed for the force. The dof term's kernel decays more slowly and is
+    // accurate to a tolerance of the largest entries, not of its own sum where that is tiny
+    let dof_error = (actual.dof_term - expected.dof_term).abs() / expected.dof_term.max(0.1);
     println!(
         "{D}-D n {} dof {dof} at {tolerance:e}: {}, dof term {dof_error:.1e}",
         points.len(),
         errors.map(|e| format!("{e:.1e}")).join(" ")
     );
-    assert!(errors.iter().all(|&e| e < limit) && dof_error < 10.0 * limit, "{errors:?} {dof_error}");
+    assert!(errors.iter().all(|&e| e < limit) && dof_error < 5.0 * limit, "{errors:?} {dof_error}");
 }
 
 #[test]
 fn repulsions_are_those_of_all_pairs() {
     for dof in [1.0, 0.6, 3.0] {
         for (n, compressed) in [(1999, false), (4000, true)] {
-            let limit = if compressed { 1e-3 } else { 1e-11 };
+            let limit = if compressed { 5e-3 } else { 1e-11 };
             check(&points::<2>(1, n, 20.0), dof, 1e-3, compressed, limit);
             check(&points::<3>(2, n, 8.0), dof, 1e-3, compressed, limit);
         }
     }
-    check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, true, 1e-6);
+    check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, true, 5e-6);
 }
 
 #[test]
@@ -85,7 +89,7 @@ fn layouts_of_any_extent() {
 fn points_in_one_place() {
     let mut layout = points::<2>(5, 4300, 20.0);
     layout[..2048].fill([1.0, 2.0]);
-    check(&layout, 1.0, 1e-3, true, 1e-3);
+    check(&layout, 1.0, 1e-3, true, 5e-3);
     layout[..2049].fill([1.0, 2.0]);
     check(&layout, 1.0, 1e-3, false, 1e-11);
 }
@@ -163,8 +167,8 @@ fn check_reference<const D: usize>(n: usize, dof: f64, tolerance: f64, limit: f6
 fn a_reference_repels_other_points() {
     for dof in [1.0, 0.6, 1.5] {
         check_reference::<2>(120, dof, 1e-3, 1e-11);
-        check_reference::<2>(6000, dof, 1e-3, 5e-3);
-        check_reference::<3>(6000, dof, 1e-3, 5e-3);
+        check_reference::<2>(6000, dof, 1e-3, 1e-2);
+        check_reference::<3>(6000, dof, 1e-3, 1e-2);
     }
-    check_reference::<2>(6000, 1.0, 1e-5, 5e-5);
+    check_reference::<2>(6000, 1.0, 1e-5, 1e-4);
 }

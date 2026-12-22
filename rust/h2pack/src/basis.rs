@@ -11,13 +11,13 @@ use crate::tree::Tree;
 /// What stands for a node in the far field: a few of its points, its skeleton, and the
 /// matrix U that takes values at these to values at all of its points.
 #[derive(Clone, Debug)]
-pub struct Basis<const D: usize> {
+pub(crate) struct Basis<const D: usize> {
     /// Places of the skeleton in tree order
-    pub skeleton: Vec<usize>,
-    pub coords: [Vec<f64>; D],
+    pub(crate) skeleton: Vec<usize>,
+    pub(crate) coords: [Vec<f64>; D],
     /// U, row-major, one column per point of the skeleton. The rows are the points of a
     /// leaf, or the skeletons of the children one after the other.
-    pub matrix: Vec<f64>,
+    pub(crate) matrix: Vec<f64>,
 }
 
 impl<const D: usize> Basis<D> {
@@ -25,7 +25,7 @@ impl<const D: usize> Basis<D> {
         Self { skeleton: Vec::new(), coords: array::from_fn(|_| Vec::new()), matrix: Vec::new() }
     }
 
-    pub fn rank(&self) -> usize {
+    pub(crate) fn rank(&self) -> usize {
         self.skeleton.len()
     }
 }
@@ -34,7 +34,7 @@ impl<const D: usize> Basis<D> {
 ///
 /// `proxies` has the proxy points of each level around the origin; none are needed above
 /// the first far level.
-pub fn bases<const D: usize>(
+pub(crate) fn bases<const D: usize>(
     tree: &Tree<D>,
     kernel: Kernel,
     tolerance: f64,

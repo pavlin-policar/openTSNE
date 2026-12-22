@@ -227,8 +227,8 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
         negative_gradient_method = kl_divergence_fft
     elif negative_gradient_method in _H2_METHODS:
         # Check the dimension and tolerance, and that this build has H2, before the
-        # optimization starts and exaggerates P: getting the evaluator does all three
-        _import_h2()._shared_repulsion(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
+        # optimization starts and exaggerates P
+        _import_h2().check_settings(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
         negative_gradient_method = kl_divergence_h2
     else:
         raise ValueError(
@@ -1730,9 +1730,9 @@ class TSNE(BaseEstimator):
         approximately select the faster method.
 
         ``h2`` or ``H2`` selects the optional hierarchical matrix approximation
-        for 2-D or 3-D embeddings. It requires a build with OpenMP and
-        either Accelerate or OpenBLAS. ``auto`` never selects H2. During
-        ``transform``, the hierarchy is built only on the fitted points.
+        for 2-D or 3-D embeddings. It requires a build with a Rust
+        toolchain. ``auto`` never selects H2. During ``transform``, the hierarchy
+        is built only on the fitted points.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -2275,8 +2275,8 @@ def _import_h2():
         if e.name != "openTSNE._h2":
             raise
         raise RuntimeError(
-            "This build of openTSNE lacks H2. Build with OpenMP and Accelerate "
-            "or OpenBLAS on a Unix platform, or select `bh` or `fft`."
+            "This build of openTSNE lacks H2. Build it with a Rust toolchain "
+            "(https://rustup.rs), or select `bh` or `fft`."
         ) from e
     return _h2
 

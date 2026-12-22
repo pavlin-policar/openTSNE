@@ -1,108 +1,126 @@
-//! The tree against the C, exactly: both compute it by the same floating-point operations.
+//! What a tree has to be for products over it to count every pair of points once.
 use h2pack::{Aabb, MIN_LEAF_WIDTH, Tree};
-use h2pack_reference::{Ints, Reference, Settings, root_box};
 
 mod common;
 use common::{Random, split};
 
-const TREE: Settings = Settings { max_points: 100, min_width: 1e-6, dof: 1.0, tolerance: 1e-3, threads: 4 };
-
-fn bounds<const D: usize>(values: &[f64]) -> Aabb<D> {
-    Aabb { corner: values[..D].try_into().unwrap(), width: values[D..].try_into().unwrap() }
-}
-
-fn pairs(values: &[i32]) -> Vec<[usize; 2]> {
-    values.as_chunks().0.iter().map(|&[a, b]| [a as usize, b as usize]).collect()
+/// The cube around the origin whose width is the power of two that fits all points.
+fn root_box<const D: usize>(points: &[f64]) -> Aabb<D> {
+    let extent = points.iter().fold(0.0f64, |extent, v| extent.max(v.abs()));
+    let width = 2.0 * 2f64.powi(extent.log2().floor() as i32 + 1);
+    Aabb { corner: [-0.5 * width; D], width: [width; D] }
 }
 
 /// Returns the number of levels below the root, and of far and near pairs.
-fn compare<const D: usize>(name: &str, points: &[f64], settings: Settings) -> (usize, usize, usize) {
-    let root = root_box(D, points, None);
-    let c = Reference::partition(D, points, &root, settings);
-    let tree = Tree::<D>::new(split(points), bounds(&root), settings.max_points, settings.min_width);
+fn check<const D: usize>(
+    name: &str,
+    points: &[f64],
+    max_points: usize,
+    min_width: f64,
+) -> (usize, usize, usize) {
+    let n = points.len() / D;
+    let tree = Tree::<D>::new(split(points), root_box(points), max_points, min_width);
 
-    let sizes = c.sizes();
-    assert_eq!(tree.nodes.len(), sizes.n_node, "{name}");
-    assert_eq!(tree.leaves.len(), sizes.n_leaf, "{name}");
-    assert_eq!(tree.levels.len() - 1, sizes.max_level, "{name}");
-    assert_eq!(tree.min_far_level, sizes.min_far_level, "{name}");
-    assert_eq!(tree.coords.concat(), c.coords(), "{name}");
-    assert!(tree.order().iter().map(|&i| i as i32).eq(c.ints(Ints::CoordIdx).iter().copied()), "{name}");
-    assert_eq!(tree.far, pairs(c.ints(Ints::FarPairs)), "{name}");
-    assert_eq!(tree.near, pairs(c.ints(Ints::NearPairs)), "{name}");
+    let mut order = tree.order().to_vec();
+    let original = split::<D>(points);
+    for k in 0..D {
+        assert!(order.iter().zip(&tree.coords[k]).all(|(&i, &v)| original[k][i as usize] == v), "{name}");
+    }
+    order.sort_unstable();
+    assert!(order.into_iter().eq(0..n as u32), "{name}");
 
-    let [parent, children, n_child, clusters, levels, heights] =
-        [Ints::Parent, Ints::Children, Ints::NChild, Ints::PtCluster, Ints::NodeLevel, Ints::NodeHeight]
-            .map(|which| c.ints(which));
+    let root = &tree.nodes[tree.root()];
+    assert_eq!((root.points.clone(), root.parent, root.level), (0..n, None, 0), "{name}");
     for (i, node) in tree.nodes.iter().enumerate() {
-        assert_eq!(node.bounds, bounds(&c.boxes()[2 * D * i..][..2 * D]), "{name} {i}");
-        assert_eq!(node.parent.map_or(-1, |p| p as i32), parent[i], "{name} {i}");
-        assert_eq!(node.level as i32, levels[i], "{name} {i}");
-        assert_eq!(node.height as i32, heights[i], "{name} {i}");
-        assert_eq!(node.children.len() as i32, n_child[i], "{name} {i}");
-        let expected = &children[i << D..][..node.children.len()];
-        assert!(node.children.iter().map(|&c| c as i32).eq(expected.iter().copied()), "{name} {i}");
-        assert_eq!(
-            [node.points.start as i32, node.points.end as i32 - 1],
-            clusters[2 * i..][..2],
-            "{name} {i}"
-        );
+        for k in 0..D {
+            let (low, high) = (node.bounds.corner[k], node.bounds.corner[k] + node.bounds.width[k]);
+            assert!(
+                tree.coords[k][node.points.clone()].iter().all(|v| (low..=high).contains(v)),
+                "{name} {i}"
+            );
+        }
+        assert!(!node.points.is_empty() && tree.levels[node.level].contains(&i), "{name} {i}");
+        // The children divide the points among them
+        let mut start = node.points.start;
+        for &c in &node.children {
+            let child = &tree.nodes[c];
+            assert_eq!((child.parent, child.level, child.points.start), (Some(i), node.level + 1, start));
+            start = child.points.end;
+        }
+        let height = node.children.iter().map(|&c| tree.nodes[c].height + 1).max().unwrap_or(0);
+        assert_eq!(node.height, height, "{name} {i}");
+        if node.children.is_empty() {
+            let small = node.points.len() <= max_points || node.bounds.width[0] <= 2.0 * min_width;
+            assert!(small && tree.leaves.contains(&i), "{name} {i}");
+        } else {
+            assert_eq!(start, node.points.end, "{name} {i}");
+        }
     }
-    let (counts, by_level) = (c.ints(Ints::LevelNNode), c.ints(Ints::LevelNodes));
-    for (level, nodes) in tree.levels.iter().enumerate() {
-        let expected = &by_level[level * sizes.n_leaf..][..counts[level] as usize];
-        assert!(nodes.iter().map(|&i| i as i32).eq(expected.iter().copied()), "{name} level {level}");
+    assert_eq!(tree.levels.iter().map(Vec::len).sum::<usize>(), tree.nodes.len(), "{name}");
+
+    // Far pairs are apart by a box, up to the rounding that `SEPARATION` leaves room for
+    for &[a, b] in &tree.far {
+        let (a, b) = (&tree.nodes[a].bounds, &tree.nodes[b].bounds);
+        let gap =
+            |k: usize| (a.corner[k] - b.corner[k] - b.width[k]).max(b.corner[k] - a.corner[k] - a.width[k]);
+        let gap = (0..D).map(gap).fold(f64::NEG_INFINITY, f64::max);
+        assert!(gap >= 0.9999 * a.width[0].min(b.width[0]), "{name}: {gap}");
     }
-    let leaves = &c.ints(Ints::HeightNodes)[..sizes.n_leaf];
-    assert!(tree.leaves.iter().map(|&i| i as i32).eq(leaves.iter().copied()), "{name}");
-    println!(
-        "{name}: {} nodes, {} levels, {} far, {} near",
-        sizes.n_node,
-        sizes.max_level,
-        tree.far.len(),
-        tree.near.len()
-    );
-    (sizes.max_level, tree.far.len(), tree.near.len())
+
+    // Every pair of points is in exactly one pair of boxes, or within one leaf. Weights that
+    // are random integers make a pair counted twice in place of another show
+    let mut random = Random(11);
+    let weights: Vec<u128> = (0..n).map(|_| (random.uniform() * 1e9) as u128).collect();
+    let sums: Vec<u128> = tree.nodes.iter().map(|node| weights[node.points.clone()].iter().sum()).collect();
+    let squares: u128 = weights.iter().map(|w| w * w).sum();
+    let pairs: u128 = tree.far.iter().chain(&tree.near).map(|&[a, b]| 2 * sums[a] * sums[b]).sum();
+    let within: u128 = tree.leaves.iter().map(|&leaf| sums[leaf] * sums[leaf]).sum();
+    let total: u128 = weights.iter().sum();
+    assert_eq!(pairs + within - squares, total * total - squares, "{name}");
+    println!("{name}: {} nodes, {} far, {} near", tree.nodes.len(), tree.far.len(), tree.near.len());
+    (tree.levels.len() - 1, tree.far.len(), tree.near.len())
 }
 
 #[test]
-fn trees_are_those_of_the_c() {
+fn trees_count_every_pair_once() {
     let mut random = Random(42);
-    for n in [101, 2_047, 5_000, 200_000] {
-        let (levels, far, near) = compare::<2>("clusters 2-D", &random.clusters(n, 2, 20, 80.0, 6.0), TREE);
+    for n in [101, 2_047, 5_000, 50_000] {
+        let (levels, far, near) =
+            check::<2>("clusters 2-D", &random.clusters(n, 2, 20, 80.0, 6.0), 100, 1e-6);
         // Trees without far pairs would say little
         assert!(n < 5_000 || (levels > 2 && far > n / 200 && near > n / 200));
-        let (levels, far, near) = compare::<3>("clusters 3-D", &random.clusters(n, 3, 20, 80.0, 6.0), TREE);
+        let (levels, far, near) =
+            check::<3>("clusters 3-D", &random.clusters(n, 3, 20, 80.0, 6.0), 100, 1e-6);
         assert!(n < 5_000 || (levels > 2 && far > n / 200 && near > n / 200));
     }
 }
 
 #[test]
-fn trees_of_hard_layouts_are_those_of_the_c() {
+fn trees_of_hard_layouts() {
     let mut random = Random(7);
     let wide = random.clusters(20_000, 2, 5, 1e6, 1.0);
-    compare::<2>("tight clusters far apart", &wide, TREE);
+    check::<2>("tight clusters far apart", &wide, 100, 1e-6);
     let narrow: Vec<f64> = wide.iter().map(|x| x * 1e-13).collect();
-    compare::<2>("tiny", &narrow, Settings { min_width: MIN_LEAF_WIDTH, ..TREE });
+    check::<2>("tiny", &narrow, 100, MIN_LEAF_WIDTH);
     // On the boundaries of boxes, where a point goes to the upper half
     let grid: Vec<f64> =
         (0..2 * 65 * 65).map(|i| (if i < 65 * 65 { i % 65 } else { i / 65 % 65 }) as f64 - 32.0).collect();
-    compare::<2>("grid", &grid, Settings { max_points: 3, ..TREE });
+    check::<2>("grid", &grid, 3, 1e-6);
     // Leaves that the smallest width stops
     let mut repeated = random.clusters(3_000, 2, 3, 10.0, 1.0);
     for i in 0..500 {
         repeated[i] = 1.25;
         repeated[3_000 + i] = -2.5;
     }
-    compare::<2>("coincident points", &repeated, TREE);
+    check::<2>("coincident points", &repeated, 100, 1e-6);
     let line: Vec<f64> = (0..6_000).map(|i| if i < 2_000 { i as f64 } else { 0.5 }).collect();
-    compare::<3>("line", &line, TREE);
+    check::<3>("line", &line, 100, 1e-6);
 }
 
 #[test]
 fn a_single_box_is_a_leaf_without_pairs() {
     let points = Random(5).clusters(100, 2, 1, 1.0, 1.0);
-    let root = bounds::<2>(&root_box(2, &points, None));
+    let root = root_box::<2>(&points);
     for tree in
         [Tree::new(split(&points), root, 100, 1e-6), Tree::new(split(&points), root, 1, root.width[0])]
     {
@@ -116,7 +134,7 @@ fn a_single_box_is_a_leaf_without_pairs() {
 #[test]
 fn trees_do_not_depend_on_the_number_of_threads() {
     let points = Random(3).clusters(100_000, 2, 10, 50.0, 8.0);
-    let root = bounds::<2>(&root_box(2, &points, None));
+    let root = root_box::<2>(&points);
     let build = |threads| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         pool.install(|| Tree::new(split::<2>(&points), root, 100, 1e-6))

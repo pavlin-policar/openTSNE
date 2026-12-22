@@ -9,11 +9,11 @@ from distutils import ccompiler
 from distutils.errors import CompileError, LinkError
 from distutils.sysconfig import customize_compiler
 from os.path import join, isdir
-from pathlib import Path
 
 import setuptools
 from Cython.Distutils.build_ext import new_build_ext as build_ext
 from setuptools import setup, Extension
+from setuptools_rust import Binding, RustExtension
 
 
 def optimize_png_bytes(data, colors=256):
@@ -161,7 +161,7 @@ def has_c_library(library, extension=".c", include_dirs=(), library_dirs=(),
 
     """
     with tempfile.TemporaryDirectory(dir=".") as directory:
-        name = join(directory, "%s%s" % (os.path.basename(library), extension))
+        name = join(directory, "%s%s" % (library, extension))
         with open(name, "w") as f:
             f.write("#include <%s.h>\n" % library)
             f.write("int main() {}\n")
@@ -356,19 +356,9 @@ class CythonBuildExt(build_ext):
                 "cores."
             )
 
-        h2 = next((e for e in self.extensions if e.name == "openTSNE._h2"), None)
-        if h2 is not None:
-            if not found_openmp or compiler != "unix":
-                warnings.warn("Building without H2. It requires OpenMP and a Unix C compiler.")
-                self.extensions.remove(h2)
-            else:
-                h2.extra_compile_args.append("-std=gnu11")
-
         for extension in self.extensions:
             extension.extra_compile_args += extra_compile_args
             extension.extra_link_args += extra_link_args
-            if extension is h2:
-                extension.extra_compile_args += ["-fno-fast-math", "-ffp-contract=off"]
 
         # Add numpy and system include directories
         for extension in self.extensions:
@@ -427,39 +417,18 @@ else:
     extensions.append(extension_)
 
 
-def h2_extension():
-    if os.name != "posix" or os.environ.get("OPENTSNE_NO_H2"):
-        return None
-    root = Path("openTSNE/dependencies/h2pack")
-    includes = [str(root)]
-    libraries = ["m"]
-    link_args = []
-    if platform.system() == "Darwin":
-        link_args = ["-framework", "Accelerate"]
-        if not has_c_library("Accelerate/Accelerate", extra_postargs=link_args):
-            return None
-    else:
-        for dirs in ([], ["/usr/include/openblas"]):
-            if has_c_library("cblas", include_dirs=dirs, libraries=["openblas"]):
-                includes.extend(dirs)
-                libraries.append("openblas")
-                break
-        else:
-            return None
-    return Extension(
-        "openTSNE._h2",
-        ["openTSNE/_h2.pyx", *sorted(str(path) for path in root.rglob("*.c"))],
-        depends=sorted(str(path) for path in root.rglob("*.h")),
-        include_dirs=includes,
-        libraries=libraries,
-        extra_link_args=link_args,
-        language="c",
+# The H2 extension is written in Rust. Without a Rust toolchain, openTSNE is built without it
+rust_extensions = []
+if not os.environ.get("OPENTSNE_NO_H2"):
+    rust_extensions.append(
+        RustExtension(
+            "openTSNE._h2",
+            path="rust/bindings/Cargo.toml",
+            binding=Binding.PyO3,
+            args=["--locked"],
+            optional=True,
+        )
     )
-
-
-h2 = h2_extension()
-if h2 is not None:
-    extensions.append(h2)
 
 
 def readme():
@@ -477,7 +446,7 @@ setup(
     long_description=readme(),
     version=__version__,
     license="BSD-3-Clause",
-    license_files=["LICENSE", "openTSNE/dependencies/h2pack/**/LICENSE"],
+    license_files=["LICENSE", "rust/h2pack/LICENSE"],
 
     author="Pavlin Poličar",
     author_email="pavlin.g.p@gmail.com",
@@ -517,5 +486,6 @@ setup(
         "pynndescent": "pynndescent>=0.5.0,<0.9",
     },
     ext_modules=extensions,
+    rust_extensions=rust_extensions,
     cmdclass={"build_ext": CythonBuildExt, "convert_notebooks": ConvertNotebooksToDocs},
 )

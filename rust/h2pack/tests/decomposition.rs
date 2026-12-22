@@ -1,5 +1,4 @@
-//! The properties of a decomposition. Those of the matrices that occur are compared with the
-//! C's in `basis.rs`.
+//! The properties of a decomposition.
 use h2pack::{Kernel, decompose};
 
 mod common;

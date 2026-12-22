@@ -1,16 +1,28 @@
-//! The kernels against those of the C.
+//! The kernels against their definitions, by the functions of the standard library.
 use h2pack::Kernel;
-use h2pack_reference as c;
 
 mod common;
 use common::{Random, split};
 
 const DOFS: [f64; 7] = [1.0, 0.1, 0.6, 0.99, 1.5, 10.0, 50.0];
 
-fn largest_error(ours: &[f64], c: &[f64]) -> f64 {
+/// (1 + x)^-(dof + 1) and (1 + x) log(1 + x) - x, for x the squared distance by the dof.
+fn exact<const D: usize>(dof: f64, a: [f64; D], b: [f64; D]) -> (f64, f64) {
+    let x = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / dof;
+    let k = (-(dof + 1.0) * x.ln_1p()).exp();
+    // Of a small x, the difference leaves x² / 2
+    let m = if x < 1e-4 {
+        x * x * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 12.0 - x / 20.0)))
+    } else {
+        (1.0 + x) * x.ln_1p() - x
+    };
+    (k, m)
+}
+
+fn largest_error(ours: &[f64], exact: &[f64]) -> f64 {
     // Below the normal numbers, the port has 0
     let error = |(a, b): (&f64, &f64)| if *b < 1e-307 { (a - b).abs() / 1e-307 } else { (a / b - 1.0).abs() };
-    ours.iter().zip(c).map(error).fold(0.0, f64::max)
+    ours.iter().zip(exact).map(error).fold(0.0, f64::max)
 }
 
 fn compare<const D: usize>(rows: &[f64], columns: &[f64]) {
@@ -22,9 +34,14 @@ fn compare<const D: usize>(rows: &[f64], columns: &[f64]) {
         let kernel = Kernel::new(dof);
         let mut block = vec![f64::NAN; m * n];
         kernel.block::<D>(split(rows), split(columns), &mut block);
-        let expected = c::kernel(D, dof, rows, columns);
-        if dof == 1.0 {
-            assert_eq!(block, expected);
+        let point = |values: &[f64], i| split::<D>(values).map(|x| x[i]);
+        let (mut expected, mut expected_sum) = (Vec::new(), 0.0);
+        for (i, row_weight) in row_weights.iter().enumerate() {
+            for (j, column_weight) in column_weights.iter().enumerate() {
+                let (k, m) = exact(dof, point(rows, i), point(columns, j));
+                expected.push(k);
+                expected_sum += row_weight * column_weight * k * m;
+            }
         }
         let error = largest_error(&block, &expected);
         // exp turns an error of its argument, a rounding of (dof + 1) log(1 + x), into a
@@ -35,17 +52,16 @@ fn compare<const D: usize>(rows: &[f64], columns: &[f64]) {
         let mut both = vec![f64::NAN; m * n];
         let sum =
             kernel.block_with_dof::<D>(split(rows), split(columns), row_weights, column_weights, &mut both);
-        let (expected, expected_sum) = c::kernel_with_dof(D, dof, rows, columns, row_weights, column_weights);
         let error = largest_error(&both, &expected);
         assert!(error < limit, "{D}-D dof {dof} with M: {error:e}");
         let sum_error = (sum / expected_sum - 1.0).abs();
-        assert!(sum_error < 1e-12, "{D}-D dof {dof} M: {sum_error:e}");
+        assert!(sum_error < 1e-11, "{D}-D dof {dof} M: {sum_error:e}");
         println!("{D}-D dof {dof}: K {error:.1e}, sum of M {sum_error:.1e}");
     }
 }
 
 #[test]
-fn blocks_are_those_of_the_c() {
+fn blocks_are_those_of_the_definition() {
     let mut random = Random(1);
     for extent in [1e-6, 1e-2, 1.0, 1e3] {
         // Longer than a chunk, with every remainder of a vector

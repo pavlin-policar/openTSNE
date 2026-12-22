@@ -32,7 +32,7 @@ const TASK_ENTRIES: usize = 1 << 16;
 /// # Panics
 ///
 /// If the size of `x` is not that of `N` columns.
-pub fn product<const D: usize, const N: usize>(
+pub(crate) fn product<const D: usize, const N: usize>(
     tree: &Tree<D>,
     bases: &[Basis<D>],
     kernel: Kernel,

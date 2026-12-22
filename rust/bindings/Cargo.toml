@@ -1,0 +1,21 @@
+[package]
+name = "opentsne-h2"
+description = "The Rust extension openTSNE._h2"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license = "BSD-3-Clause"
+
+[lib]
+name = "_h2"
+crate-type = ["cdylib"]
+# It links only into a Python process; `tests/test_h2.py` tests it there
+test = false
+doctest = false
+
+[dependencies]
+h2pack = { path = "../h2pack" }
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["extension-module"] }
+rayon.workspace = true

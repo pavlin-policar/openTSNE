@@ -67,7 +67,7 @@ fn sweep<S: Simd, const N: usize, const ROWS: bool, const COLUMNS: bool>(
 /// `a` has to hold `rows` rows of `width` entries, with `i + R <= rows`. With `ROWS`, `x` and
 /// `y` have to hold `N` columns of `width` and of `rows` values, and with `COLUMNS` `z` and `w`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn sweep_rows<S: Simd, const N: usize, const R: usize, const ROWS: bool, const COLUMNS: bool>(
     a: &[f64],
     width: usize,
