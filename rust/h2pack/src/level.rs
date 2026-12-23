@@ -44,6 +44,9 @@ const DISTANCES: usize = 48;
 /// freedom needs new ones for each.
 const KEPT: u64 = 3;
 const KEPT_BYTES: usize = 256 << 20;
+/// About what each takes besides its numbers. A fit that learns the degrees of freedom leaves
+/// levels without any behind, and these add up too
+const BYTES_OF_ENTRY: usize = 512;
 /// Kernels share bases with that of the nearest of these many degrees of freedom to a factor of
 /// two. They only have to be bases, and those of neighbors are as good.
 const STEPS_OF_DOF: f64 = 16.0;
@@ -231,13 +234,17 @@ impl<T: Real, const D: usize> Level<T, D> {
                             Arc::new(selected_sources::<D>(shared, tolerance, with_dof, width).to_vec())
                         })
                     },
-                    Fit::bytes,
+                    |fit| match fit {
+                        Ok(fit) => fit.bytes(),
+                        Err(sources) => sources.iter().map(|x| size_of_val(&**x)).sum(),
+                    },
                 )?;
                 let blocks =
                     fit.in_modes.as_ref().map(|modes| modes.blocks(kernel, tolerance, with_dof, width));
                 Ok(Self { fit, kernel, blocks: blocks.unwrap_or_default() })
             },
-            Self::bytes,
+            // Sources are those of the fit
+            |level| level.as_ref().map_or(0, Self::bytes),
         )
     }
 
@@ -263,7 +270,7 @@ impl<T: Real, const D: usize> Level<T, D> {
 fn kept<V: Send + Sync + 'static>(
     key: Key,
     new: impl FnOnce() -> Result<V, Arc<Vec<Vec<f64>>>>,
-    bytes: impl Fn(&V) -> usize,
+    bytes: impl Fn(&Result<V, Arc<Vec<Vec<f64>>>>) -> usize,
 ) -> Result<Arc<V>, Arc<Vec<Vec<f64>>>> {
     let find = || {
         let mut levels = levels();
@@ -276,7 +283,7 @@ fn kept<V: Send + Sync + 'static>(
     // that both get here build the same
     let level = find().unwrap_or_else(|| {
         let new = new();
-        let bytes = new.as_ref().map_or(0, bytes);
+        let bytes = BYTES_OF_ENTRY + bytes(&new);
         let level = new.map(|level| Arc::new(level) as Arc<dyn Any + Send + Sync>);
         let mut levels = levels();
         let levels = levels.get_or_insert_default();
@@ -293,6 +300,8 @@ impl<T: Real, const D: usize> Fit<T, D> {
     /// About its size, with the steps to the children.
     fn bytes(&self) -> usize {
         self.basis.len() * (size_of::<f64>() + 2 * (1 + (1 << D)) * size_of::<T>())
+            + self.in_modes.as_ref().map_or(0, Modes::bytes)
+            + self.modes.bytes()
     }
 
     fn new(kernel: Kernel, tolerance: f64, with_dof: bool, with_modes: bool, width: f64) -> Option<Self> {
@@ -631,5 +640,28 @@ mod tests {
             assert!((1..=10).all(|i| levels.kept.contains_key(&key(i)) == (i as usize > taken)), "{limit}");
             assert_eq!(levels.bytes, 100 * levels.kept.len());
         }
+    }
+
+    #[test]
+    fn levels_without_numbers_count() {
+        // This kernel falls too fast for polynomials across such a box, so that there are only sources.
+        // A tolerance that no other test uses tells its levels from theirs
+        let tolerance = 1.234e-3;
+        let sources = |dof: f64| {
+            Level::<f32, 2>::get(Kernel::new(dof), tolerance, false, false, 5).expect_err("no polynomials")
+        };
+        let of_test = || {
+            let levels = levels();
+            let kept = &levels.as_ref().unwrap().kept;
+            kept.iter().filter(|(key, _)| key.3 == tolerance.to_bits()).map(|(_, kept)| kept.1).collect()
+        };
+        let size: usize = sources(100.0).iter().map(|x| size_of_val(&**x)).sum();
+        let first: Vec<usize> = of_test();
+        assert!(size > 0);
+        assert_eq!((first.len(), first.iter().sum()), (2, size + 2 * BYTES_OF_ENTRY));
+        // They share the sources
+        (1..=20).for_each(|i| drop(sources(100.0 + 0.01 * f64::from(i))));
+        let all: Vec<usize> = of_test();
+        assert_eq!((all.len(), all.iter().sum()), (22, size + 22 * BYTES_OF_ENTRY));
     }
 }

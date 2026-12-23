@@ -302,6 +302,11 @@ struct Parity {
 }
 
 impl<const D: usize> Modes<D> {
+    /// About its size.
+    pub(crate) fn bytes(&self) -> usize {
+        self.parities.iter().map(|parity| size_of_val(&*parity.vectors)).sum()
+    }
+
     /// Those of boxes of this width, as many as it takes to leave out no more than what is
     /// negligible at the tolerance.
     pub(crate) fn new(
@@ -548,6 +553,11 @@ struct Group<T> {
 }
 
 impl<T: Real> Combinations<T> {
+    /// About its size.
+    pub(crate) fn bytes(&self) -> usize {
+        self.groups.iter().map(|group| size_of_val(&*group.entries)).sum()
+    }
+
     /// The number of modes
     pub(crate) fn modes(&self) -> usize {
         self.modes
