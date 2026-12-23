@@ -332,7 +332,11 @@ class TestPartialEmbeddingError(unittest.TestCase):
         reference = TSNE(early_exaggeration_iter=50, n_iter=50).fit(
             random_state.randn(100, 4)
         )
-        new = reference.prepare_partial(random_state.randn(10, 4), perplexity=5)
+        # The median initialization can place a new point on a reference point,
+        # which Barnes-Hut then takes for the point itself
+        new = reference.prepare_partial(
+            random_state.randn(10, 4), initialization="random", perplexity=5
+        )
         P = new.P.toarray()
 
         def exact_kl(points):
