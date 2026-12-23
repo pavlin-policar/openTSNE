@@ -132,6 +132,20 @@ class TestExaggerationSchedule(unittest.TestCase):
             )
         self.assert_P_restored()
 
+    def test_affinities_restored_after_any_exception(self):
+        # Ctrl-C raises a `KeyboardInterrupt`
+        for exception in (KeyboardInterrupt, RuntimeError):
+            with self.subTest(exception=exception.__name__):
+
+                def fail(state):
+                    raise exception
+
+                with self.assertRaises(exception):
+                    self.embedding.optimize(
+                        10, exaggeration=12, callbacks=fail, callbacks_every_iters=5
+                    )
+                self.assert_P_restored()
+
     def test_error_is_corrected_for_current_exaggeration(self):
         # The callback raises if the KL divergence does not match the true one
         self.embedding.optimize(
