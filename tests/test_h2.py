@@ -1,6 +1,7 @@
 """Independent checks of the H2 gradient and the optimizer boundary."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from itertools import product
 import os
 from pathlib import Path
 import pickle
@@ -527,27 +528,32 @@ class TestH2(unittest.TestCase):
 
         P = csr_matrix(np.random.default_rng(2).random((20, 1200)))
         P /= P.sum()
-        for method in ("h2", "bh", "fft"):
-            for change in (move, use_otherwise):
-                with self.subTest(method=method, change=change.__name__):
-                    reference = embedding(n=1200)
-                    states = []
+        for method, change, at_start in product(("h2", "bh", "fft"), (move, use_otherwise), (False, True)):
+            with self.subTest(method=method, change=change.__name__, at_start=at_start):
+                reference = embedding(n=1200)
+                states = []
 
-                    def callback(state):
-                        states.append(state)
-                        if len(states) == 1:
+                class Callback:
+                    def optimization_about_to_start(self):
+                        if at_start:
                             change(reference)
 
-                    PartialTSNEEmbedding(
-                        np.random.default_rng(1).normal(size=(20, 2)), reference, P,
-                        negative_gradient_method=method, theta=0,
-                    ).optimize(2, learning_rate=0.1, callbacks=[callback], callbacks_every_iters=1)
-                    state = states[-1]
-                    expected = kl_divergence_bh(
-                        np.asarray(state.embedding), P, 1, {"theta": 0}, should_eval_error=True,
-                        reference_embedding=np.asarray(reference))
-                    self.assertAlmostEqual(state.error, expected.error, places=3)
-                    np.testing.assert_allclose(state.gradient, expected.gradient, atol=1e-3)
+                    def __call__(self, state):
+                        states.append(state)
+                        if len(states) == 1 and not at_start:
+                            change(reference)
+
+                PartialTSNEEmbedding(
+                    np.random.default_rng(1).normal(size=(20, 2)), reference, P,
+                    negative_gradient_method=method, theta=0,
+                ).optimize(1 if at_start else 2, learning_rate=0.1, callbacks=[Callback()],
+                           callbacks_every_iters=1)
+                state = states[-1]
+                expected = kl_divergence_bh(
+                    np.asarray(state.embedding), P, 1, {"theta": 0}, should_eval_error=True,
+                    reference_embedding=np.asarray(reference))
+                self.assertAlmostEqual(state.error, expected.error, places=3)
+                np.testing.assert_allclose(state.gradient, expected.gradient, atol=1e-3)
 
     def test_objectives_do_not_read_grids_of_other_parameters(self):
         P = csr_matrix(np.full((20, 80), 1 / 1600))

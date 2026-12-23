@@ -2886,8 +2886,6 @@ class gradient_descent:
                 return reference_embedding._interpolation_grid_ball()
             return None
 
-        limits = prepare_reference() if reference_embedding is not None else None
-
         # The callbacks may keep theirs, and call it after the reference has changed
         # or with another dof
         callback_objective = objective_function
@@ -2917,6 +2915,9 @@ class gradient_descent:
             for callback in callbacks:
                 # Only call function if present on object
                 getattr(callback, "optimization_about_to_start", lambda: ...)()
+
+        # Only now, since they may have changed the reference
+        limits = prepare_reference() if reference_embedding is not None else None
 
         timer = utils.Timer(
             "Running optimization with exaggeration=%s, lr=%s for %d iterations..."
