@@ -2659,133 +2659,134 @@ class gradient_descent:
             )
             self.optimizers["embedding"].reset_momentum(clipped)
 
-        for iteration in range(n_iter):
-            should_call_callback = (
-                use_callbacks and (iteration + 1) % callbacks_every_iters == 0
-            )
-
-            should_eval_error = should_call_callback or (
-                verbose and (iteration + 1) % eval_error_every_iter == 0
-            )
-
-            if exaggeration_schedule[iteration] != current_exaggeration:
-                P *= exaggeration_schedule[iteration] / current_exaggeration
-                current_exaggeration = float(exaggeration_schedule[iteration])
-
-            result = objective_function(
-                embedding,
-                P,
-                dof=dof_,
-                bh_params=bh_params,
-                fft_params=fft_params,
-                reference_embedding=reference_embedding,
-                n_jobs=n_jobs,
-                should_eval_error=should_eval_error,
-                compute_dof_grad=compute_dof_grad,
-            )
-            error = result.error
-            gradient = result.gradient
-            dof_grad = result.dof_grad
-
-            # Snapshot the raw gradient before any in-place modification so the
-            # callback sees what the objective actually returned.
-            gradient_snapshot = np.array(gradient) if should_call_callback else None
-
-            # Clip gradients to avoid points shooting off. This can be an issue
-            # when applying transform and points are initialized so that the new
-            # points overlap with the reference points, leading to large
-            # gradients
-            if max_grad_norm is not None:
-                clip_gradient_norm(gradient, max_grad_norm, inplace=True)
-
-            # Correct the KL divergence w.r.t. the exaggeration if needed
-            if should_eval_error and current_exaggeration != 1:
-                error = (
-                    error / current_exaggeration - np.log(current_exaggeration)
+        try:
+            for iteration in range(n_iter):
+                should_call_callback = (
+                    use_callbacks and (iteration + 1) % callbacks_every_iters == 0
                 )
 
-            if should_call_callback:
-                state = IterationState(
-                    iteration=iteration + 1,
-                    exaggeration=current_exaggeration,
-                    embedding=_snapshot_embedding(
-                        embedding, dof_, initial_iter + iteration + 1
-                    ),
-                    gradient=gradient_snapshot,
-                    error=error,
+                should_eval_error = should_call_callback or (
+                    verbose and (iteration + 1) % eval_error_every_iter == 0
+                )
+
+                if exaggeration_schedule[iteration] != current_exaggeration:
+                    P *= exaggeration_schedule[iteration] / current_exaggeration
+                    current_exaggeration = float(exaggeration_schedule[iteration])
+
+                result = objective_function(
+                    embedding,
+                    P,
                     dof=dof_,
-                    dof_grad=dof_grad,
-                    learning_rate=float(learning_rate_schedule[iteration]),
-                    momentum=momentum,
+                    bh_params=bh_params,
+                    fft_params=fft_params,
+                    reference_embedding=reference_embedding,
+                    n_jobs=n_jobs,
+                    should_eval_error=should_eval_error,
+                    compute_dof_grad=compute_dof_grad,
                 )
-                # Continue only if all the callbacks say so
-                should_stop = any(bool(c(state)) for c in callbacks)
-                if should_stop:
-                    # Make sure to un-exaggerate P so it's not corrupted in future runs
-                    if current_exaggeration != 1:
-                        P /= current_exaggeration
-                    embedding.dof_ = dof_
-                    # Callbacks run before this iteration's update, which is
-                    # skipped, so it is not counted
-                    embedding.optimization_iters_ = initial_iter + iteration
-                    raise OptimizationInterrupt(error=error, final_embedding=embedding)
+                error = result.error
+                gradient = result.gradient
+                dof_grad = result.dof_grad
 
-            if dof == "auto":
-                # Take one gradient-descent step on log_dof = log(dof), then map
-                # back. Log space keeps dof > 0 with no clamps and makes the update
-                # multiplicative/scale-free. The rate carries the same
-                # 1/exaggeration factor as the embedding's N/exaggeration, which
-                # cancels the exaggeration-induced inflation of the gradient's
-                # attractive term.
-                dof_learning_rate = dof_lr / current_exaggeration
-                log_dof = np.log(dof_)
-                # Chain rule: dC/d(log_dof) = dC/d(dof) * dof = dof_grad * dof.
-                log_dof_grad = np.atleast_1d(dof_grad * dof_)
-                log_dof_step = self.optimizers["dof"].step(
-                    log_dof_grad, dof_learning_rate, momentum, min_gain=min_gain,
-                )[0]
-                log_dof += float(log_dof_step)
-                dof_ = float(np.exp(log_dof))
+                # Snapshot the raw gradient before any in-place modification so the
+                # callback sees what the objective actually returned.
+                gradient_snapshot = np.array(gradient) if should_call_callback else None
 
-            step = self.optimizers["embedding"].step(
-                gradient.view(np.ndarray),
-                learning_rate_schedule[iteration],
-                momentum,
-                min_gain=min_gain,
-            )
-            if max_step_norm is not None:
-                clip_step_norm(step, max_step_norm, inplace=True)
-            embedding += step
+                # Clip gradients to avoid points shooting off. This can be an issue
+                # when applying transform and points are initialized so that the new
+                # points overlap with the reference points, leading to large
+                # gradients
+                if max_grad_norm is not None:
+                    clip_gradient_norm(gradient, max_grad_norm, inplace=True)
 
-            # Zero-mean the embedding only if we're not adding new data points,
-            # otherwise this will reset point positions
-            if reference_embedding is None:
-                embedding -= np.mean(embedding, axis=0)
+                # Correct the KL divergence w.r.t. the exaggeration if needed
+                if should_eval_error and current_exaggeration != 1:
+                    error = (
+                        error / current_exaggeration - np.log(current_exaggeration)
+                    )
 
-            # Limit any new points to the range of the interpolation grid, and zero
-            # out the momentum terms for the points that hit the boundary
-            if should_limit_range:
-                _, clipped = utils.clip_to_ball(
-                    embedding, clip_radius, inplace=True, center=clip_center
+                if should_call_callback:
+                    state = IterationState(
+                        iteration=iteration + 1,
+                        exaggeration=current_exaggeration,
+                        embedding=_snapshot_embedding(
+                            embedding, dof_, initial_iter + iteration + 1
+                        ),
+                        gradient=gradient_snapshot,
+                        error=error,
+                        dof=dof_,
+                        dof_grad=dof_grad,
+                        learning_rate=float(learning_rate_schedule[iteration]),
+                        momentum=momentum,
+                    )
+                    # Continue only if all the callbacks say so
+                    should_stop = any(bool(c(state)) for c in callbacks)
+                    if should_stop:
+                        embedding.dof_ = dof_
+                        # Callbacks run before this iteration's update, which is
+                        # skipped, so it is not counted
+                        embedding.optimization_iters_ = initial_iter + iteration
+                        raise OptimizationInterrupt(
+                            error=error, final_embedding=embedding
+                        )
+
+                if dof == "auto":
+                    # Take one gradient-descent step on log_dof = log(dof), then map
+                    # back. Log space keeps dof > 0 with no clamps and makes the update
+                    # multiplicative/scale-free. The rate carries the same
+                    # 1/exaggeration factor as the embedding's N/exaggeration, which
+                    # cancels the exaggeration-induced inflation of the gradient's
+                    # attractive term.
+                    dof_learning_rate = dof_lr / current_exaggeration
+                    log_dof = np.log(dof_)
+                    # Chain rule: dC/d(log_dof) = dC/d(dof) * dof = dof_grad * dof.
+                    log_dof_grad = np.atleast_1d(dof_grad * dof_)
+                    log_dof_step = self.optimizers["dof"].step(
+                        log_dof_grad, dof_learning_rate, momentum, min_gain=min_gain,
+                    )[0]
+                    log_dof += float(log_dof_step)
+                    dof_ = float(np.exp(log_dof))
+
+                step = self.optimizers["embedding"].step(
+                    gradient.view(np.ndarray),
+                    learning_rate_schedule[iteration],
+                    momentum,
+                    min_gain=min_gain,
                 )
-                self.optimizers["embedding"].reset_momentum(clipped)
+                if max_step_norm is not None:
+                    clip_step_norm(step, max_step_norm, inplace=True)
+                embedding += step
 
-            if verbose and (iteration + 1) % 50 == 0:
-                stop_time = time()
-                print(
-                    "Iteration %4d, KL divergence %6.4f, 50 iterations in %.4f sec"
-                    % (iteration + 1, error, stop_time - start_time)
-                )
-                start_time = time()
+                # Zero-mean the embedding only if we're not adding new data points,
+                # otherwise this will reset point positions
+                if reference_embedding is None:
+                    embedding -= np.mean(embedding, axis=0)
+
+                # Limit any new points to the range of the interpolation grid, and zero
+                # out the momentum terms for the points that hit the boundary
+                if should_limit_range:
+                    _, clipped = utils.clip_to_ball(
+                        embedding, clip_radius, inplace=True, center=clip_center
+                    )
+                    self.optimizers["embedding"].reset_momentum(clipped)
+
+                if verbose and (iteration + 1) % 50 == 0:
+                    stop_time = time()
+                    print(
+                        "Iteration %4d, KL divergence %6.4f, 50 iterations in %.4f sec"
+                        % (iteration + 1, error, stop_time - start_time)
+                    )
+                    start_time = time()
+        finally:
+            # Make sure to un-exaggerate P so it's not corrupted in future runs,
+            # also if the loop is interrupted, e.g. by Ctrl-C or a failing callback
+            if current_exaggeration != 1:
+                P /= current_exaggeration
 
         timer.__exit__()
 
         embedding.dof_ = dof_
         embedding.optimization_iters_ = initial_iter + n_iter
-
-        # Make sure to un-exaggerate P so it's not corrupted in future runs
-        if current_exaggeration != 1:
-            P /= current_exaggeration
 
         # The error from the loop is the one for the previous, non-updated
         # embedding. We need to return the error for the actual final embedding, so
