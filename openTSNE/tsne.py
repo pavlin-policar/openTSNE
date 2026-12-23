@@ -975,12 +975,16 @@ class TSNEEmbedding(_EmbeddingArray):
 
         return obj
 
+    # The gradient descent parameters that determine the interpolation grid
+    _INTERP_PARAMS = ("n_interpolation_points", "min_num_intervals", "ints_in_interval")
+
     def _drop_interpolation_grid(self):
         """Forget the grid, so that the next FFT optimization of new points
         builds one from the current positions."""
         self.interp_coeffs = None
         self.interp_dof = None
         self.interp_positions_hash = None
+        self.interp_params = None
         self.box_x_lower_bounds = None
         self.box_y_lower_bounds = None
 
@@ -1444,7 +1448,7 @@ class TSNEEmbedding(_EmbeddingArray):
         partial_embedding.sigmas_, partial_embedding.bandwidth_converged_ = bandwidths
         return partial_embedding
 
-    def prepare_interpolation_grid(self, padding=0.25, dof=None):
+    def prepare_interpolation_grid(self, padding=0.25, dof=None, **grid_params):
         """Evaluate and save the interpolation grid coefficients.
 
         Parameters
@@ -1460,9 +1464,22 @@ class TSNEEmbedding(_EmbeddingArray):
             the new points are optimized with. Defaults to the embedding's
             ``dof_``.
 
+        grid_params
+            Any of ``n_interpolation_points``, ``min_num_intervals`` and
+            ``ints_in_interval``. The new points must be optimized with the same
+            values. Default to the embedding's own parameters.
+
         """
         if dof is None:
             dof = self.dof_
+
+        unknown = set(grid_params) - set(self._INTERP_PARAMS)
+        if unknown:
+            raise TypeError(f"Unknown interpolation grid parameters: {sorted(unknown)}")
+        grid_params = {
+            name: grid_params.get(name, self.gradient_descent_params[name])
+            for name in self._INTERP_PARAMS
+        }
 
         if self.shape[1] == 1:
             f = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d
@@ -1473,14 +1490,13 @@ class TSNEEmbedding(_EmbeddingArray):
 
         result = f(
             self.ravel() if self.shape[1] == 1 else self,
-            self.gradient_descent_params["n_interpolation_points"],
-            self.gradient_descent_params["min_num_intervals"],
-            self.gradient_descent_params["ints_in_interval"],
-            dof,
+            **grid_params,
+            dof=dof,
             padding=padding,
         )
         self.interp_dof = dof
         self.interp_positions_hash = self._positions_hash()
+        self.interp_params = grid_params
 
         if len(result) == 2:  # 1d case
             self.interp_coeffs, self.box_x_lower_bounds = result
@@ -1523,6 +1539,7 @@ class TSNEEmbedding(_EmbeddingArray):
             "interp_coeffs": self.interp_coeffs,
             "interp_dof": self.interp_dof,
             "interp_positions_hash": self.interp_positions_hash,
+            "interp_params": self.interp_params,
             "box_x_lower_bounds": self.box_x_lower_bounds,
             "box_y_lower_bounds": self.box_y_lower_bounds,
             "dof_": self.dof_,
@@ -1559,8 +1576,10 @@ class TSNEEmbedding(_EmbeddingArray):
         self.kl_divergence_ = payload["kl_divergence_"]
         self.interp_coeffs = payload["interp_coeffs"]
         self.interp_dof = payload["interp_dof"]
-        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        # Without a hash, a stored grid may be outdated, and without its parameters,
+        # it may be misread. It is rebuilt when used if either is missing
         self.interp_positions_hash = payload.get("interp_positions_hash")
+        self.interp_params = payload.get("interp_params")
         self.box_x_lower_bounds = payload["box_x_lower_bounds"]
         self.box_y_lower_bounds = payload["box_y_lower_bounds"]
         self.dof_ = payload["dof_"]
@@ -1587,8 +1606,10 @@ class TSNEEmbedding(_EmbeddingArray):
         self.dof_ = dof if isinstance(dof, (int, float)) else None
         # A stored grid was built with the embedding's own, fixed dof
         self.interp_dof = self.dof_
-        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        # Without a hash, a stored grid may be outdated, and without its parameters,
+        # it may be misread. It is rebuilt when used if either is missing
         self.interp_positions_hash = None
+        self.interp_params = None
 
         if len(state) == 12:
             self.optimizer = gradient_descent()
@@ -2575,16 +2596,20 @@ class gradient_descent:
             reference_embedding._drop_outdated_interpolation_grid()
 
         # The interpolation grid encodes the kernel the new points are optimized
-        # with, so it is rebuilt whenever they use a different dof
-        if (
-            reference_embedding is not None
-            and objective_function is kl_divergence_fft
-            and (
+        # with, and is read with their grid parameters, so it is rebuilt whenever
+        # they use a different dof or different parameters
+        if reference_embedding is not None and objective_function is kl_divergence_fft:
+            grid_params = {
+                "n_interpolation_points": n_interpolation_points,
+                "min_num_intervals": min_num_intervals,
+                "ints_in_interval": ints_in_interval,
+            }
+            if (
                 reference_embedding.interp_coeffs is None
                 or reference_embedding.interp_dof != dof
-            )
-        ):
-            reference_embedding.prepare_interpolation_grid(dof=dof)
+                or reference_embedding.interp_params != grid_params
+            ):
+                reference_embedding.prepare_interpolation_grid(dof=dof, **grid_params)
 
         # If we're running transform and using the interpolation scheme, then we
         # should limit the range where new points can go to
