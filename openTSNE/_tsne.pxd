@@ -24,6 +24,10 @@ cpdef tuple compute_gaussian_perplexity(
     Py_ssize_t num_threads=*,
 )
 
+cdef double kl_pair_term(double p_ij, double sq_dist, double dof) noexcept nogil
+
+cpdef double log_normalization(double sum_Q) noexcept nogil
+
 cpdef tuple estimate_positive_gradient_nn(
     sparse_index_type[:] indices,
     sparse_index_type[:] indptr,
