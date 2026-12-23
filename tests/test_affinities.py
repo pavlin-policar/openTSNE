@@ -561,7 +561,12 @@ class TestGenericAffinity(unittest.TestCase):
 
     @unittest.skipUnless(is_package_installed("pynndescent"), "pynndescent not installed")
     def test_call_with_custom_metric(self):
-        # Let's define some custom metric
+        from numba import njit
+
+        # Let's define some custom metric. Compile it once here: given a plain
+        # function, every affinity would compile its own copy, and numba would
+        # recompile most of pynndescent for each of them
+        @njit(fastmath=True)
         def metric(x, y):
             return np.sum(x + y ** 2)
 
