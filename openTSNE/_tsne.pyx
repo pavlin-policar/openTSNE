@@ -666,13 +666,22 @@ cpdef tuple estimate_negative_gradient_bh(
         double alpha_grad_neg = 0.0
         double[::1] sum_Qi = np.zeros(num_points, dtype=float)
         double[::1] alpha_grad_neg_i = np.zeros(num_points, dtype=float)
+        Py_ssize_t[::1] order = tree.order
 
     if num_threads < 1:
         num_threads = 1
 
+    # Along the Morton curve that the tree was built on, consecutive points
+    # descend through nearly the same nodes, which are then already in the
+    # cache. The order does not affect the result, so all it takes for the
+    # tree's order to be valid is that it covers as many points
+    if order.shape[0] != num_points:
+        order = np.arange(num_points, dtype=np.intp)
+
     # In order to run gradient estimation in parallel, we need to pass each
     # worker its own memory slot to write sum_Qs
-    for i in prange(num_points, nogil=True, num_threads=num_threads, schedule="guided"):
+    for j in prange(num_points, nogil=True, num_threads=num_threads, schedule="guided"):
+        i = order[j]
         _estimate_negative_gradient_single(
             &tree.root,
             &embedding[i, 0],

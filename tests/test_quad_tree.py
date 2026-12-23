@@ -191,6 +191,77 @@ class TestBarnesHutAgainstAllPairs(unittest.TestCase):
                 self.assertLess(error, 1e-10)
 
 
+class TestMortonBuild(unittest.TestCase):
+    """The tree is built by sorting all the points at once, and the gradient
+    visits them in that order. Neither may show in the results.
+
+    """
+
+    def layouts(self):
+        for n_dims in (1, 2, 3, 4):
+            rs = np.random.RandomState(0)
+            y = rs.normal(0, 3, (300, n_dims))
+            # The first two points span the bounding box of every layout
+            y[0], y[1] = -10, 10
+            yield f"distinct {n_dims}d", y
+            yield f"duplicates {n_dims}d", np.vstack([y, y[rs.permutation(300)]])
+            near = y[2:] + rs.uniform(-1e-9, 1e-9, y[2:].shape)
+            yield f"near duplicates {n_dims}d", np.vstack([y, near])
+            flat = y.copy()
+            flat[:, 0] = 0.7
+            yield f"flat {n_dims}d", flat
+            yield f"identical {n_dims}d", np.full((300, n_dims), 0.7)
+
+    @staticmethod
+    def bh(tree, y, num_threads=1, **kwargs):
+        gradient = np.zeros_like(y)
+        sum_q, dof_grad = _tsne.estimate_negative_gradient_bh(
+            tree, y, gradient, dof=0.7, num_threads=num_threads, **kwargs
+        )
+        return gradient, sum_q, dof_grad
+
+    def test_matches_inserting_points_one_at_a_time(self):
+        for name, y in self.layouts():
+            y = np.ascontiguousarray(y)
+            built = QuadTree(y)
+
+            all_at_once = QuadTree(y[:2])
+            all_at_once.add_points(y[2:])
+
+            one_by_one = QuadTree(y[:200])
+            for point in y[200:]:
+                one_by_one.add_point(point)
+
+            expected = self.bh(built, y, compute_dof_grad=True)
+            for how, tree in [("points", all_at_once), ("point", one_by_one)]:
+                with self.subTest(layout=name, added=how):
+                    actual = self.bh(tree, y, compute_dof_grad=True)
+                    for a, e in zip(actual, expected):
+                        np.testing.assert_allclose(a, e, rtol=1e-10, atol=1e-13)
+
+    def test_each_point_gets_its_own_result(self):
+        """Evaluating one point at a time leaves nothing to reorder."""
+        for name, y in self.layouts():
+            tree = QuadTree(np.ascontiguousarray(y))
+            # As many points as in the tree, so they are visited in its order
+            # even where they are not the tree's points
+            for where, points in [("in tree", y), ("outside", 50 - 2 * y)]:
+                points = np.ascontiguousarray(points)
+                singles = [
+                    self.bh(tree, points[i:i + 1], pairwise_normalization=False)
+                    for i in range(len(points))
+                ]
+                expected = np.vstack([gradient for gradient, _, _ in singles])
+                for num_threads in (1, 3):
+                    with self.subTest(
+                        layout=name, points=where, num_threads=num_threads
+                    ):
+                        gradient, _, _ = self.bh(
+                            tree, points, num_threads, pairwise_normalization=False
+                        )
+                        np.testing.assert_array_equal(gradient, expected)
+
+
 class TestQuadTreeCoincidentPoints(unittest.TestCase):
     """Coincident points must end up in one leaf instead of splitting it again
     and again. When all points coincide, the root box has no extent and cannot
