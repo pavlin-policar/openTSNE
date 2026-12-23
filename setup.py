@@ -444,7 +444,12 @@ setup(
     long_description=readme(),
     version=__version__,
     license="BSD-3-Clause",
-    license_files=["LICENSE", "rust/h2pack/LICENSE"],
+    license_files=[
+        "LICENSE",
+        "rust/h2pack/LICENSE",
+        # Of what the extension is linked with. `tests/test_h2.py` compares it to `Cargo.lock`
+        "rust/bindings/THIRD-PARTY-LICENSES",
+    ],
 
     author="Pavlin Poličar",
     author_email="pavlin.g.p@gmail.com",
