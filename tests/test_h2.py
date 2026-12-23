@@ -155,6 +155,22 @@ class TestH2(unittest.TestCase):
                     self.assertLess(abs(actual_z / z - 1), limit)
                     self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), limit)
 
+    def test_strict_tolerances_next_to_sparse_boxes(self):
+        # Points of large boxes at the edge of a layout see others through their skeletons.
+        # These were off by up to 1e-5 at any tolerance, from too few points to select them with
+        for n, d, dof, tolerances in [(1500, 2, 12, (1e-5, 1e-6, 1e-7)),
+                                      (1500, 2, 30, (1e-5, 1e-6, 1e-7)),
+                                      (8000, 3, 1.7, (1e-7,))]:
+            y = np.random.default_rng(8003).normal(size=(n, d)) * 3
+            expected, z = exact(y, dof)
+            for tolerance in tolerances:
+                with self.subTest(d=d, dof=dof, tolerance=tolerance):
+                    force, actual_z, _, compressed = _h2.repulsion(y, dof, tolerance)
+                    self.assertTrue(compressed)
+                    self.assertLess(abs(actual_z / z - 1), tolerance)
+                    self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected),
+                                    1.5 * tolerance)
+
     def test_dense_lines(self):
         # Points of a smooth 1-D layout have about as many others on either side, so that less than
         # a tenth of the forces is left, and all of their errors

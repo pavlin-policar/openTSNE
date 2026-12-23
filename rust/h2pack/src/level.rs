@@ -456,7 +456,21 @@ fn sources<const D: usize>(tolerance: f64) -> [Vec<f64>; D] {
     // Polynomials of a high order need more points to be told apart
     let near = if tolerance < 1e-4 { 8 } else { 6 };
     // Farther away, the kernel changes less with the direction
-    shells([(3.0, [9, near]), (4.0, [9, 6]), (5.5, [9, 6]), (8.0, [7, 5]), (14.0, [5, 4]), (30.0, [5, 3])])
+    if D == 3 || tolerance >= 1e-4 {
+        return shells([
+            (3.0, [9, near]),
+            (4.0, [9, 6]),
+            (5.5, [9, 6]),
+            (8.0, [7, 5]),
+            (14.0, [5, 4]),
+            (30.0, [5, 3]),
+        ]);
+    }
+    // In 2-D, these are too few for a skeleton of as many places: it is off for points between two of
+    // the distances
+    let distances = [(3.0, 9), (3.3, 9), (3.7, 9), (4.2, 9), (4.8, 9), (5.7, 9), (7.0, 7), (9.0, 7)];
+    let [a, b, c, d, e, f, g, h] = distances.map(|(radius, n)| (radius, [n, near]));
+    shells([a, b, c, d, e, f, g, h, (14.0, [5, near]), (30.0, [5, near])])
 }
 
 /// Out of more of these, around a box of this width, some that stand for all, for kernels that
@@ -477,8 +491,8 @@ pub(crate) fn selected_sources<const D: usize>(
         (30.0, [5, 3]),
     ]);
     let points: [Vec<f64>; D] = points.map(|x| x.iter().map(|v| v * 0.5 * width).collect());
-    // The kernel with points all over the box, one row for each source
-    let n = [49usize, 13, 7][D - 1];
+    // The kernel with points all over the box, one row for each source. Too few leave out sources
+    let n = [49usize, 13, if tolerance < 1e-5 { 10 } else { 7 }][D - 1];
     let place = |i: usize, d: usize| ((i / n.pow(d as u32) % n) as f64 / (n - 1) as f64 - 0.5) * width;
     let inner: [Vec<f64>; D] = array::from_fn(|d| (0..n.pow(D as u32)).map(|i| place(i, d)).collect());
     let mut columns = inner[0].len();
