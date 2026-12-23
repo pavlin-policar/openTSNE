@@ -324,13 +324,15 @@ impl H2Reference {
             gradient: &mut [f64],
         ) -> PyResult<f64> {
             let sums = reference.sums(as_points(values));
-            // A point so far out that all its kernel values underflow has no Z and no force
+            // Where rounding is all that is left of Z, or nothing is, there is no force, as with Barnes-Hut
             if !sums.iter().all(|(z, _)| z.is_finite() && *z >= 0.0) {
                 return Err(PyRuntimeError::new_err("H2 requires finite query normalizations."));
             }
             let gradient = gradient.as_chunks_mut::<D>().0;
             // At high degrees of freedom, Z may be tiny and still have all of its digits
-            for (gradient, (z, force)) in gradient.iter_mut().zip(&sums).filter(|(_, (z, _))| *z > 0.0) {
+            for (gradient, (z, force)) in
+                gradient.iter_mut().zip(&sums).filter(|(_, (z, _))| *z >= f64::MIN_POSITIVE)
+            {
                 for (gradient, force) in gradient.iter_mut().zip(force) {
                     *gradient -= force / z;
                 }

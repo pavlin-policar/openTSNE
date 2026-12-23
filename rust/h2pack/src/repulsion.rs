@@ -63,7 +63,7 @@ const CHUNK: usize = 4096;
 pub enum Error {
     /// The points spread over more than what the sums can be evaluated for with floating-point numbers.
     Extent,
-    /// Z is not positive and finite.
+    /// Z is not finite, or too small.
     Normalization,
     /// Rounding takes more from the result than this tolerance.
     Rounding(f64),
@@ -74,7 +74,7 @@ impl fmt::Display for Error {
         match self {
             Self::Extent => write!(f, "H2 cannot evaluate an embedding of such a large extent."),
             Self::Normalization => {
-                write!(f, "H2 requires an embedding whose normalization is positive and finite.")
+                write!(f, "H2 requires an embedding whose normalization is finite and does not underflow.")
             }
             Self::Rounding(tolerance) => write!(
                 f,
@@ -136,7 +136,10 @@ fn add_repulsion<const D: usize>(
     assert!(TOLERANCE.contains(&tolerance), "unsupported tolerance: {tolerance}");
     assert_eq!(points.len(), out.len());
     if points.len() < MIN_COMPRESSED_POINTS {
-        let (forces, sums) = direct(points, kernel, with_dof);
+        let (mut forces, mut sums) = direct(points, kernel, with_dof);
+        if kernel.underflows(sums.z(kernel), extent(points)) {
+            (forces, sums) = tiny(points, kernel);
+        }
         let z = sums.checked_z(kernel, tolerance)?;
         for (out, force) in out.iter_mut().zip(&forces) {
             *out = array::from_fn(|k| out[k] + factor / z * force[k]);
@@ -316,6 +319,9 @@ fn add_forces<T: Real, const D: usize>(
         sums = of_leaves.fold(Sums { k: totals.k + k, m: totals.m, ..Sums::default() }, Sums::plus);
     }
     let z = sums.checked_z(kernel, tolerance)?;
+    if kernel.underflows(z, diameter(tree).powi(2)) {
+        return Err(Error::Normalization);
+    }
     let is_nothing = |left_out: LeftOut| sums.outweigh(left_out, kernel, with_dof, LEFT_OUT * tolerance);
     if !sums.is_accurate::<T>(kernel, tolerance) || !left_out.is_none_or(is_nothing) {
         return Err(Error::Rounding(tolerance));
@@ -556,7 +562,7 @@ impl Sums {
     /// Z, if it is a number that forces can be divided by and has enough digits.
     fn checked_z(&self, kernel: Kernel, tolerance: f64) -> Result<f64, Error> {
         let z = self.z(kernel);
-        if !z.is_finite() || (z <= 0.0 && self.z_terms == 0.0) {
+        if !z.is_finite() || (z < f64::MIN_POSITIVE && self.z_terms == 0.0) {
             return Err(Error::Normalization);
         }
         if !self.is_accurate::<f64>(kernel, tolerance) {
@@ -612,5 +618,33 @@ fn direct<const D: usize>(points: &[[f64; D]], kernel: Kernel, with_dof: bool) -
             },
         )
         .unzip();
+    (forces, sums.into_iter().fold(Sums::default(), Sums::plus))
+}
+
+/// At least the largest squared distance between two of the points.
+fn extent<const D: usize>(points: &[[f64; D]]) -> f64 {
+    let end = |k: usize, start: f64, of: fn(f64, f64) -> f64| points.iter().map(|p| p[k]).fold(start, of);
+    (0..D).map(|k| (end(k, f64::NEG_INFINITY, f64::max) - end(k, f64::INFINITY, f64::min)).powi(2)).sum()
+}
+
+/// As [`direct`], where K may underflow and q does not.
+fn tiny<const D: usize>(points: &[[f64; D]], kernel: Kernel) -> Summed<D> {
+    let of_point = |i: usize| {
+        let (mut force, mut sums) = ([0.0; D], Sums::default());
+        for (_, other) in points.iter().enumerate().filter(|(j, _)| *j != i) {
+            let difference: [f64; D] = array::from_fn(|d| points[i][d] - other[d]);
+            let r2 = difference.iter().map(|v| v * v).sum::<f64>();
+            let (q, k) = kernel.q_and_k_at(r2);
+            // Here, this is all of Z
+            sums.k += q;
+            let x = (r2 / kernel.dof()).min(f64::MAX);
+            sums.m += q * (x.ln_1p() - x / (1.0 + x));
+            if k > 0.0 {
+                force.iter_mut().zip(difference).for_each(|(g, v)| *g += k * v);
+            }
+        }
+        (force, sums)
+    };
+    let (forces, sums): (Vec<_>, Vec<_>) = (0..points.len()).into_par_iter().map(of_point).unzip();
     (forces, sums.into_iter().fold(Sums::default(), Sums::plus))
 }

@@ -57,6 +57,24 @@ impl Kernel {
         (-self.dof * (r2 / self.dof).ln_1p()).exp()
     }
 
+    /// q and K at the squared distance `r2`, for sums that [`Kernel::underflows`] asks for. q comes first
+    /// here, so that it is there as long as doubles have it.
+    pub(crate) fn q_and_k_at(&self, r2: f64) -> (f64, f64) {
+        let x = (r2 / self.dof).min(f64::MAX);
+        let q = (-self.dof * x.ln_1p()).exp();
+        (q, q / (1.0 + x))
+    }
+
+    /// Whether the sum `z` of q over some pairs may lack digits if it was made of values of K. These are
+    /// 0 below the normal numbers, where q = K^(dof / (dof + 1)) need not be small next to `z`.
+    /// `farthest` is at least the largest squared distance of the pairs.
+    pub(crate) fn underflows(&self, z: f64, farthest: f64) -> bool {
+        // So much more than what is lost that no number of points makes up for it
+        const MARGIN: f64 = 1e20;
+        z < MARGIN * f64::MIN_POSITIVE.powf(self.dof / (self.dof + 1.0))
+            && self.at(farthest) < f64::MIN_POSITIVE
+    }
+
     /// M at the squared distance `r2`.
     pub(crate) fn term_at(&self, r2: f64) -> f64 {
         let x = r2 / self.dof;

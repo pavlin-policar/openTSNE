@@ -46,6 +46,8 @@ pub struct Reference<const D: usize> {
     /// The points as they were given, in tree order where there is a tree. Subtracting two
     /// centered points can lose a small distance in an otherwise wide layout.
     coords: [Vec<f64>; D],
+    /// The smallest and the largest of these
+    extent: [[f64; D]; 2],
     tree: Option<Hierarchy<D>>,
 }
 
@@ -134,7 +136,11 @@ impl<const D: usize> Reference<D> {
             let beside = divided.levels.iter().map(beside).collect();
             tree = Some(Hierarchy { tree: divided, center, flat_width, beside, far, fields: None });
         }
-        let mut reference = Self { kernel, tolerance, coords, tree };
+        let extent = [
+            coords.each_ref().map(|x| x.iter().copied().fold(f64::INFINITY, f64::min)),
+            coords.each_ref().map(|x| x.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+        ];
+        let mut reference = Self { kernel, tolerance, coords, extent, tree };
         let fields = reference.tree.as_ref().zip(bases.as_ref()).and_then(|(tree, bases)| match D {
             1 => reference.expand::<3>(tree, bases),
             2 => reference.expand::<4>(tree, bases),
@@ -183,10 +189,17 @@ impl<const D: usize> Reference<D> {
                     // A sum that is nothing but errors may also be negative
                     if sum.beside > TRUSTED * sum.z || sum.z.is_nan() {
                         sum = Sum::default();
-                        self.nearest_first(tree, tree.tree.root(), x, &tree.centered(x), &mut sum, buffer);
+                        self.nearest_first(tree, tree.tree.root(), x, false, &mut sum, buffer);
                     }
                 }
                 None => self.near(0..self.coords[0].len(), x, &mut sum, buffer),
+            }
+            if self.kernel.underflows(sum.z, self.farthest(x)) {
+                sum = Sum::default();
+                match &self.tree {
+                    Some(tree) => self.nearest_first(tree, tree.tree.root(), x, true, &mut sum, buffer),
+                    None => self.tiny(0..self.coords[0].len(), x, &mut sum),
+                }
             }
             (sum.z, sum.g)
         };
@@ -243,20 +256,28 @@ impl<const D: usize> Reference<D> {
         }
     }
 
+    /// The largest squared distance that a point of the reference may have to `x`.
+    fn farthest(&self, x: &[f64; D]) -> f64 {
+        let [low, high] = &self.extent;
+        (0..D).map(|k| (x[k] - low[k]).abs().max((x[k] - high[k]).abs()).powi(2)).sum()
+    }
+
     /// Add the sums over the points of a node, from the nearest boxes on. Those that add nothing next to
     /// what is there are left out, and those whose errors are small next to it are taken as a whole. This
     /// is for places where the kernel has fallen by so much from everything that the errors of other
-    /// boxes would be larger than the sums.
+    /// boxes would be larger than the sums. With `is_tiny`, the kernel itself has fallen too far for them,
+    /// and all that is left is summed point by point.
     fn nearest_first(
         &self,
         tree: &Hierarchy<D>,
         i: usize,
         x: &[f64; D],
-        centered: &[f64; D],
+        is_tiny: bool,
         sum: &mut Sum<D>,
         buffer: &mut Buffer,
     ) {
-        let place = Aabb { corner: *centered, width: [0.0; D] };
+        let centered = tree.centered(x);
+        let place = Aabb { corner: centered, width: [0.0; D] };
         let distance = |i: usize| tree.tree.nodes[i].bounds.distance(&place);
         let limit = LEFT_OUT * self.tolerance / self.coords[0].len() as f64;
         if self.kernel.q_at(distance(i).powi(2)) <= limit * sum.z {
@@ -265,19 +286,21 @@ impl<const D: usize> Reference<D> {
         let node = &tree.tree.nodes[i];
         let beside = sum.beside + node.points.len() as f64 * tree.beside[node.level];
         if let Some(far) = tree.compressed(i)
+            && !is_tiny
             && beside <= TRUSTED * sum.z
-            && !node.bounds.contains(centered, 1.0)
+            && !node.bounds.contains(&centered, 1.0)
         {
             sum.beside = beside;
             return self.far(far, x, sum, buffer);
         }
         if node.children.is_empty() {
-            return self.near(node.points.clone(), x, sum, buffer);
+            let points = node.points.clone();
+            return if is_tiny { self.tiny(points, x, sum) } else { self.near(points, x, sum, buffer) };
         }
         let mut children = node.children.clone();
         children.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
         for child in children {
-            self.nearest_first(tree, child, x, centered, sum, buffer);
+            self.nearest_first(tree, child, x, is_tiny, sum, buffer);
         }
     }
 
@@ -388,6 +411,18 @@ impl<const D: usize> Reference<D> {
             sum.z += sums.0 + sums.1 / self.kernel.dof();
             sum.g.iter_mut().zip(sums.2).for_each(|(g, v)| *g += v);
         });
+    }
+
+    /// As `near`, where K may underflow and q does not.
+    fn tiny(&self, points: Range<usize>, x: &[f64; D], sum: &mut Sum<D>) {
+        for i in points {
+            let difference: [f64; D] = array::from_fn(|k| x[k] - self.coords[k][i]);
+            let (q, k) = self.kernel.q_and_k_at(difference.iter().map(|v| v * v).sum());
+            sum.z += q;
+            if k > 0.0 {
+                sum.g.iter_mut().zip(difference).for_each(|(g, v)| *g += k * v);
+            }
+        }
     }
 
     fn far(&self, far: &Far<D>, x: &[f64; D], sum: &mut Sum<D>, buffer: &mut Buffer) {

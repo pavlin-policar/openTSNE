@@ -408,6 +408,46 @@ class TestH2(unittest.TestCase):
         self.assertAlmostEqual(actual.error, expected.error)
         np.testing.assert_allclose(actual.gradient, expected.gradient)
 
+    def test_normalizations_close_to_underflow(self):
+        # The kernel of the forces underflows, or loses digits, before the normalization does
+        rng = np.random.default_rng(42)
+        clusters = rng.normal(size=(3000, 2))
+        clusters[1500:, 0] += 700
+        pair = np.array([[0.0, 0.0], [700.0, 0.0]])
+        references = {
+            "pair": (pair, 100, 340), "copies": (np.repeat(pair, 1000, axis=0), 100, 340),
+            "clusters": (clusters, 100, np.linspace(270, 338, 20)),
+            "normal": (clusters * [0.08, 1], 1e9, np.linspace(22, 26, 20)),
+            "far": (pair * 1e80, 1, 3e80),
+        }
+        for name, (reference, dof, x) in references.items():
+            with self.subTest(name):
+                y = np.column_stack([np.atleast_1d(x), np.zeros(np.size(x))])
+                difference = y[:, None] - reference
+                log = np.log1p((difference ** 2).sum(-1) / dof)
+                largest = (-dof * log).max(1)
+                q = np.exp(-dof * log - largest[:, None])
+                expected = np.einsum("ij,ijk->ik", q * np.exp(-log), difference) / q.sum(1)[:, None]
+                z = np.exp(largest) * q.sum(1)
+                self.assertTrue((z > np.finfo(float).tiny).all())
+                self.assertLess(z.min(), 1e-140)
+                gradient = np.zeros_like(y)
+                tree = _h2.H2Reference(reference, dof)
+                np.testing.assert_allclose(tree.subtract(y, gradient), z.sum(), rtol=1e-3)
+                np.testing.assert_allclose(-gradient, expected, rtol=1e-3, atol=1e-3 * abs(expected).max())
+                for y, z in zip(y, z):
+                    np.testing.assert_allclose(tree.subtract(y[None], np.zeros((1, 2))), z, rtol=1e-3)
+
+        # The same for points that repel each other
+        y = np.array([[0.0, 0], [340, 0], [700, 0]])
+        P = csr_matrix((1 - np.eye(3)) / 6)
+        kwargs = dict(should_eval_error=True, compute_dof_grad=True)
+        actual = kl_divergence_h2(y, P, 100, {"tolerance": 1e-3}, **kwargs)
+        expected = kl_divergence_bh(y, P, 100, {"theta": 0}, **kwargs)
+        np.testing.assert_allclose(actual.gradient, expected.gradient)
+        self.assertAlmostEqual(actual.error, expected.error)
+        self.assertAlmostEqual(actual.dof_grad, expected.dof_grad)
+
     def test_transform_between_distant_clusters_at_high_dof(self):
         rng = np.random.default_rng(42)
         reference = rng.normal(size=(3000, 2))
