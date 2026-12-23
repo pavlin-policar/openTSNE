@@ -180,6 +180,46 @@ class TestBarnesHut(unittest.TestCase):
                         np.testing.assert_array_equal(gradient, expected)
 
 
+class TestParallelBuild(unittest.TestCase):
+    """Large trees are built by several threads, which may not show."""
+
+    def test_same_tree_for_any_number_of_threads(self):
+        for n_dims in (1, 2, 3, 4):
+            rs = np.random.RandomState(0)
+            y = rs.normal(0, 3, (6000, n_dims))
+            clusters = rs.randint(0, 5, (6000, 1)) * 100 + y * 0.01
+            for name, data in [
+                ("one cluster", y),
+                ("clusters", clusters),
+                ("outlier", np.vstack([y, np.full((1, n_dims), 1e6)])),
+                ("duplicates", y[rs.randint(0, 100, 6000)]),
+                ("identical", np.full((6000, n_dims), 0.7)),
+            ]:
+                data = np.ascontiguousarray(data)
+                points = data[::20].copy()
+                results = []
+                for num_threads in (1, 2, 3, 8):
+                    tree = QuadTree(data, num_threads=num_threads)
+                    # A large theta reads the top of the tree, a small one the leaves
+                    results.append([
+                        TestBarnesHut.bh(tree, points, theta=theta)
+                        for theta in (0.1, 0.5, 2)
+                    ])
+                for num_threads, result in zip((2, 3, 8), results[1:]):
+                    with self.subTest(
+                        layout=name, n_dims=n_dims, num_threads=num_threads
+                    ):
+                        for (gradient, z), (expected, expected_z) in zip(
+                            result, results[0]
+                        ):
+                            np.testing.assert_array_equal(gradient, expected)
+                            self.assertEqual(z, expected_z)
+
+    def test_no_points(self):
+        with self.assertRaises(ValueError):
+            QuadTree(np.empty((0, 2)))
+
+
 class TestQuadTreeCoincidentPoints(unittest.TestCase):
     """Coincident points must end up in one leaf instead of splitting it again
     and again. When all points coincide, the root box has no extent and cannot

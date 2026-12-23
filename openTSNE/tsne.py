@@ -2363,7 +2363,7 @@ def kl_divergence_bh(
     # Compute negative gradient
     tree = reference_tree
     if tree is None:
-        tree = QuadTree(reference_embedding)
+        tree = QuadTree(reference_embedding, num_threads=n_jobs)
     sum_Q, alpha_grad_neg = _tsne.estimate_negative_gradient_bh(
         tree,
         embedding,
@@ -2882,7 +2882,9 @@ class gradient_descent:
             # New points do not move the reference embedding, so its tree is the same in
             # every iteration, unless a callback changes it
             if is_bh:
-                reference_params["reference_tree"] = QuadTree(reference_embedding)
+                reference_params["reference_tree"] = QuadTree(
+                    reference_embedding, num_threads=n_jobs
+                )
 
             # If we're running transform and using the interpolation scheme, then we
             # should limit the range where new points can go to. H2 has the same limit:

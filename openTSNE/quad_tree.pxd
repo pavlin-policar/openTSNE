@@ -23,7 +23,6 @@ cdef class QuadTree:
     cdef Node *nodes
     cdef double *centers_of_mass
     cdef Py_ssize_t num_nodes
-    cdef Py_ssize_t capacity
 
     cdef Py_ssize_t n_dims
     # Points closer than this in every coordinate share a leaf
@@ -31,19 +30,3 @@ cdef class QuadTree:
 
     # The indices of the points the tree was built from, along a Morton curve
     cdef Py_ssize_t[::1] order
-
-    cdef void _build_subtree(
-        self,
-        double * points,
-        Py_ssize_t * order,
-        Py_ssize_t * buffer,
-        Py_ssize_t num_points,
-        Py_ssize_t depth,
-        double length,
-        double * center,
-        Py_ssize_t * child_ends,
-    )
-    cdef Py_ssize_t _append_node(self, double sq_length) except -1
-    cdef void _add_to_node(
-        self, Py_ssize_t node, double * point, Py_ssize_t num_points
-    ) noexcept nogil
