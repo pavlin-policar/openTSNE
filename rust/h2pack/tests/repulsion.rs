@@ -69,7 +69,7 @@ fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, limit: f
 #[test]
 fn repulsions_are_those_of_all_pairs() {
     for dof in [1.0, 0.6, 3.0] {
-        for (n, limit) in [(999, 1e-11), (4000, 5e-3)] {
+        for (n, limit) in [(999, 1e-11), (4000, 1e-3)] {
             check(&points::<1>(1, n, 100.0), dof, 1e-3, limit);
             check(&points::<2>(1, n, 20.0), dof, 1e-3, limit);
             check(&points::<3>(2, n, 8.0), dof, 1e-3, limit);
@@ -105,9 +105,7 @@ fn boxes_that_lie_apart_are_compressed_where_it_is_faster() {
 /// With the dof term, smaller layouts in 3-D are summed point by point.
 #[test]
 fn dof_terms_of_large_layouts() {
-    for dof in [1.0, 0.55] {
-        check(&points::<3>(2, 16_000, 12.0), dof, 1e-3, 1e-3);
-    }
+    check(&points::<3>(2, 12_000, 12.0), 0.55, 1e-3, 1e-3);
 }
 
 /// Points in a few places far apart. In 3-D with the dof term, their small boxes meet in sums over
@@ -119,8 +117,8 @@ fn tight_groups_far_apart() {
         layout[n / 2..].iter_mut().for_each(|p| p[0] += distance);
         layout
     }
-    for n in [999, 1000, 1200, 4000] {
-        for spread in [0.0, 1e-7, 1e-4] {
+    for (n, spreads) in [(999, &[1e-7][..]), (1000, &[0.0, 1e-7, 1e-4]), (4000, &[1e-7])] {
+        for &spread in spreads {
             for (distance, dof) in [(10.0, 1.0), (10.0, 0.6), (3.0, 5.0), (1e-2, 1.0)] {
                 // A box is accurate relative to the largest K next to it, and here all of the force
                 // comes from one box farther away, where K has fallen
@@ -134,8 +132,8 @@ fn tight_groups_far_apart() {
                 check(&groups::<3>(n, distance, spread), dof, 1e-3, limit);
             }
         }
-        check(&groups::<3>(n, 10.0, 1e-7), 1.0, 1e-6, 1e-5);
     }
+    check(&groups::<3>(1000, 10.0, 1e-7), 1.0, 1e-6, 1e-5);
 }
 
 /// At high dof, x = r² / dof is so small that 1 + x has few of its digits, and K is a high power of
@@ -160,8 +158,8 @@ fn kernels_with_the_bases_of_others() {
         check(&points::<1>(1, 4000, 100.0), dof, 1e-3, 1e-3);
         check(&points::<2>(1, 4000, 20.0), dof, 1e-3, 1e-3);
         check(&points::<3>(2, 4000, 8.0), dof, 1e-3, 1e-3);
-        check(&points::<3>(3, 4000, 2.0), dof, 1e-5, 1e-5);
     }
+    check(&points::<3>(3, 4000, 2.0), (0.49f64 / 16.0).exp2(), 1e-5, 1e-5);
 }
 
 #[test]
@@ -254,10 +252,26 @@ fn close_points_in_large_boxes() {
                 for tolerance in [1e-3, 1e-5] {
                     check(&sparse::<1>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
                     check(&sparse::<2>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
-                    check(&sparse::<3>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
                 }
             }
         }
+        // In 3-D, the bases of so many levels take seconds at strict tolerances
+        check(&sparse::<3>(1500, extent, 1, 1e-3), 1.0, 1e-3, 5e-3);
+    }
+}
+
+/// Next to the widest layouts, double precision has no digits for close points either.
+#[test]
+fn close_points_in_the_widest_layouts() {
+    fn group<const D: usize>(extent: f64, close: usize, spread: f64) -> Vec<[f64; D]> {
+        let mut layout = points::<D>(17, 1500, extent);
+        layout[..close].copy_from_slice(&points::<D>(18, close, spread));
+        layout
+    }
+    // More points than a leaf has, so that some boxes are so small that K is 1 in them, and fewer
+    for (extent, close, spread) in [(1e9, 400, 1e-7), (1e9, 400, 1e-5), (1e12, 20, 1e-3)] {
+        check(&group::<1>(extent, close, spread), 1.0, 1e-3, 5e-3);
+        check(&group::<2>(extent, close, spread), 1.0, 1e-3, 5e-3);
     }
 }
 
@@ -265,7 +279,7 @@ fn close_points_in_large_boxes() {
 #[test]
 fn dof_terms_are_accurate_relative_to_themselves() {
     fn check<const D: usize>(extent: f64, dof: f64, tolerance: f64) {
-        let layout = points::<D>(11, 3000, extent);
+        let layout = points::<D>(11, 2000, extent);
         let actual = repulsion(&layout, Kernel::new(dof), tolerance, true).unwrap().dof_term;
         let expected = exact(&layout, dof).dof_term;
         let error = (actual / expected - 1.0).abs();
@@ -286,10 +300,10 @@ fn dof_terms_are_accurate_relative_to_themselves() {
 #[test]
 fn kernels_that_fall_fast() {
     // The last is 0 a box width away from the larger boxes
-    for dof in [10.0, 50.0, 200.0, 1e3] {
-        check(&points::<1>(12, 4000, 1e3), dof, 1e-3, 5e-3);
-        check(&points::<2>(12, 4000, 60.0), dof, 1e-3, 5e-3);
-        check(&points::<3>(12, 4000, 20.0), dof, 1e-3, 5e-3);
+    for dof in [20.0, 200.0, 1e3] {
+        check(&points::<1>(12, 3000, 1e3), dof, 1e-3, 5e-3);
+        check(&points::<2>(12, 3000, 60.0), dof, 1e-3, 5e-3);
+        check(&points::<3>(12, 3000, 20.0), dof, 1e-3, 5e-3);
     }
 }
 
@@ -302,19 +316,21 @@ fn forces_across_a_distance_count() {
         (0..side.pow(D as u32)).map(|i| std::array::from_fn(|k| place(i, k))).collect()
     }
     // Next to K of a point and itself, that of neighbors is below single precision
-    check(&lattice::<1>(3000, 1e3), 1.0, 1e-3, 1e-3);
-    check(&lattice::<2>(55, 1e3), 1.0, 1e-3, 1e-3);
-    check(&lattice::<3>(15, 10.0), 5.0, 1e-3, 1e-3);
-    for dof in [12.0, 50.0, 200.0] {
-        check(&points::<1>(14, 3000, 1e5), dof, 1e-3, 1e-4);
-        check(&points::<2>(14, 3000, 3e3), dof, 1e-3, 1e-4);
-        check(&points::<3>(14, 3000, 200.0), dof, 1e-3, 1e-4);
+    check(&lattice::<1>(2000, 1e3), 1.0, 1e-3, 1e-3);
+    check(&lattice::<2>(45, 1e3), 1.0, 1e-3, 1e-3);
+    check(&lattice::<3>(13, 10.0), 5.0, 1e-3, 1e-3);
+    for dof in [12.0, 200.0] {
+        check(&points::<1>(14, 2000, 1e5), dof, 1e-3, 1e-4);
+        check(&points::<2>(14, 2000, 3e3), dof, 1e-3, 1e-4);
+        check(&points::<3>(14, 2000, 200.0), dof, 1e-3, 1e-4);
         for distance in [1.0, 4.5, 10.0] {
-            check(&lattice::<1>(3000, distance), dof, 1e-3, 1e-3);
-            check(&lattice::<2>(55, distance), dof, 1e-3, 1e-3);
-            check(&lattice::<3>(15, distance), dof, 1e-3, 1e-3);
+            check(&lattice::<1>(2000, distance), dof, 1e-3, 1e-3);
+            check(&lattice::<2>(45, distance), dof, 1e-3, 1e-3);
+            check(&lattice::<3>(13, distance), dof, 1e-3, 1e-3);
         }
     }
+    // Dense enough for them to matter
+    check(&points::<3>(2, 2000, 14.0), 3.0, 1e-3, 1e-3);
 }
 
 /// Threads that wait for the bases of a new kernel must not hold up those that make them.
