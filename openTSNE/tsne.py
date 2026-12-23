@@ -2242,6 +2242,60 @@ class TSNE(BaseEstimator):
         )
 
 
+def _check_dof_grad(reference_embedding, compute_dof_grad):
+    if reference_embedding is not None and compute_dof_grad:
+        raise ValueError(
+            "The dof gradient is only defined when optimizing an embedding "
+            "with respect to itself, not against a reference embedding."
+        )
+
+
+def _add_attraction(
+    gradient,
+    sum_Q,
+    alpha_grad_neg,
+    embedding,
+    P,
+    dof,
+    reference_embedding,
+    should_eval_error,
+    n_jobs,
+    compute_dof_grad,
+):
+    """Complete an objective whose repulsion is known.
+
+    ``gradient`` holds the negative gradient, and the positive one is added to
+    it in place. ``sum_Q`` is the normalization, and ``alpha_grad_neg`` the
+    repulsive term of the dof gradient."""
+    if reference_embedding is None:
+        reference_embedding = embedding
+
+    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
+        P.indices,
+        P.indptr,
+        P.data,
+        embedding,
+        reference_embedding,
+        gradient,
+        dof,
+        num_threads=n_jobs,
+        should_eval_error=should_eval_error,
+        compute_dof_grad=compute_dof_grad,
+    )
+
+    # Computing positive gradients summed up only unnormalized q_ijs, so we
+    # have to include the normalization term separately
+    if should_eval_error:
+        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
+
+    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
+    return GradientResult(
+        error=kl_divergence_,
+        gradient=gradient,
+        dof_grad=dof_grad,
+    )
+
+
 def kl_divergence_bh(
     embedding,
     P,
@@ -2265,6 +2319,7 @@ def kl_divergence_bh(
         #     "generally a bad idea)"
         # )
 
+    _check_dof_grad(reference_embedding, compute_dof_grad)
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
 
     # In the event that we wish to embed new points into an existing embedding
@@ -2275,11 +2330,6 @@ def kl_divergence_bh(
     pairwise_normalization = reference_embedding is None
     if reference_embedding is None:
         reference_embedding = embedding
-    elif compute_dof_grad:
-        raise ValueError(
-            "The dof gradient is only defined when optimizing an embedding "
-            "with respect to itself, not against a reference embedding."
-        )
 
     # Compute negative gradient
     tree = QuadTree(reference_embedding)
@@ -2295,30 +2345,17 @@ def kl_divergence_bh(
     )
     del tree
 
-    # Compute positive gradient
-    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
-        P.indices,
-        P.indptr,
-        P.data,
-        embedding,
-        reference_embedding,
+    return _add_attraction(
         gradient,
-        dof=dof,
-        num_threads=n_jobs,
+        sum_Q,
+        alpha_grad_neg,
+        embedding,
+        P,
+        dof,
+        reference_embedding,
         should_eval_error=should_eval_error,
+        n_jobs=n_jobs,
         compute_dof_grad=compute_dof_grad,
-    )
-
-    # Computing positive gradients summed up only unnormalized q_ijs, so we
-    # have to include normalziation term separately
-    if should_eval_error:
-        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
-
-    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
-    return GradientResult(
-        error=kl_divergence_,
-        gradient=gradient,
-        dof_grad=dof_grad,
     )
 
 
@@ -2333,13 +2370,8 @@ def kl_divergence_fft(
     compute_dof_grad=False,
     **_,
 ):
+    _check_dof_grad(reference_embedding, compute_dof_grad)
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
-
-    if reference_embedding is not None and compute_dof_grad:
-        raise ValueError(
-            "The dof gradient is only defined when optimizing an embedding "
-            "with respect to itself, not against a reference embedding."
-        )
     alpha_grad_neg = 0.0
 
     # Compute negative gradient.
@@ -2390,32 +2422,17 @@ def kl_divergence_fft(
             "unsupported (and generally a bad idea)"
         )
 
-    # The positive gradient function needs a reference embedding always
-    if reference_embedding is None:
-        reference_embedding = embedding
-
-    # Compute positive gradient
-    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
-        P.indices,
-        P.indptr,
-        P.data,
-        embedding,
-        reference_embedding,
+    return _add_attraction(
         gradient,
+        sum_Q,
+        alpha_grad_neg,
+        embedding,
+        P,
         dof,
-        num_threads=n_jobs,
+        reference_embedding,
         should_eval_error=should_eval_error,
+        n_jobs=n_jobs,
         compute_dof_grad=compute_dof_grad,
-    )
-
-    if should_eval_error:
-        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
-
-    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
-    return GradientResult(
-        error=kl_divergence_,
-        gradient=gradient,
-        dof_grad=dof_grad,
     )
 
 
@@ -2444,10 +2461,10 @@ def kl_divergence_h2(
     compute_dof_grad=False,
     **_,
 ):
+    _check_dof_grad(reference_embedding, compute_dof_grad)
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
 
     if reference_embedding is None:
-        reference_embedding = embedding
         sum_Q, alpha_grad_neg = _h2.estimate_negative_gradient_h2(
             embedding,
             gradient,
@@ -2457,11 +2474,6 @@ def kl_divergence_h2(
             compute_dof_grad=compute_dof_grad,
         )
     else:
-        if compute_dof_grad:
-            raise ValueError(
-                "The dof gradient is only defined when optimizing an embedding "
-                "with respect to itself, not against a reference embedding."
-            )
         if P.shape != (len(embedding), len(reference_embedding)):
             raise ValueError("Expected one affinity per query and reference point pair.")
         reference = h2_params.get("reference")
@@ -2472,28 +2484,17 @@ def kl_divergence_h2(
         sum_Q = reference.subtract(embedding, gradient, n_jobs)
         alpha_grad_neg = 0.0
 
-    # Compute positive gradient
-    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
-        P.indices,
-        P.indptr,
-        P.data,
-        embedding,
-        reference_embedding,
+    return _add_attraction(
         gradient,
+        sum_Q,
+        alpha_grad_neg,
+        embedding,
+        P,
         dof,
-        num_threads=n_jobs,
+        reference_embedding,
         should_eval_error=should_eval_error,
+        n_jobs=n_jobs,
         compute_dof_grad=compute_dof_grad,
-    )
-
-    if should_eval_error:
-        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
-
-    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
-    return GradientResult(
-        error=kl_divergence_,
-        gradient=gradient,
-        dof_grad=dof_grad,
     )
 
 
