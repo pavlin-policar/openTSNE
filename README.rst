@@ -110,7 +110,7 @@ If you make use of openTSNE for your work we would appreciate it if you would ci
         url={https://www.jstatsoft.org/index.php/jss/article/view/v109i03}
     }
     
-openTSNE implements three efficient algorithms for t-SNE. Please consider citing the original authors of the algorithm that you use. If you use FIt-SNE (default), then the citation is [5]_ below, if you use Barnes-Hut the citations are [3]_ and [4]_, and if you use H2 (``negative_gradient_method="h2"``) the citation is [8]_.
+openTSNE implements three efficient algorithms for t-SNE. Please consider citing the original authors of the algorithm that you use. By default, openTSNE uses Barnes-Hut for fewer than 10,000 points and FIt-SNE for more. If you use FIt-SNE, then the citation is [5]_ below, if you use Barnes-Hut the citations are [3]_ and [4]_, and if you use H2 (``negative_gradient_method="h2"``) the citation is [8]_.
 
 
 References

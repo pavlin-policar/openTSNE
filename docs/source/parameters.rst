@@ -57,6 +57,15 @@ theta: float
     The trade-off parameter between accuracy and speed.
 
 
+H2 parameters
+-------------
+
+Please refer to :ref:`h2` for a description of the algorithm. It has to be selected with ``negative_gradient_method="h2"``: ``"auto"`` never chooses it.
+
+h2_tol: float
+    The relative accuracy to which the interactions between distant boxes are compressed. Lower values give more accurate gradients at the cost of longer runtime. The error of the gradient as a whole, at the default 0.001, is typically a few tenths of a percent or less.
+
+
 Interpolation parameters
 ------------------------
 
