@@ -348,6 +348,21 @@ class TestH2(unittest.TestCase):
                                   reference_embedding=reference)
         np.testing.assert_allclose(result.gradient, 0, atol=1e-10)
 
+    def test_kl_divergence_with_a_tiny_normalization(self):
+        p = csr_matrix([[0, 0.5], [0.5, 0]])
+        y = np.array([[0.0, 0], [30, 0]])
+        actual = kl_divergence_h2(y, p, 100, {"tolerance": 1e-3}, should_eval_error=True)
+        self.assertAlmostEqual(actual.error, 0, places=12)
+        # The kernel of a new point may underflow for all of the reference, which leaves the
+        # attraction
+        args = np.array([[1e5, 0]]), csr_matrix([[0.5, 0.5]]), 100
+        kwargs = {"reference_embedding": y, "should_eval_error": True}
+        actual = kl_divergence_h2(*args, {"tolerance": 1e-3}, **kwargs)
+        expected = kl_divergence_bh(*args, {"theta": 0}, **kwargs)
+        self.assertTrue(np.isfinite(actual.error))
+        self.assertAlmostEqual(actual.error, expected.error)
+        np.testing.assert_allclose(actual.gradient, expected.gradient)
+
     def test_transform_between_distant_clusters_at_high_dof(self):
         rng = np.random.default_rng(42)
         reference = rng.normal(size=(3000, 2))
