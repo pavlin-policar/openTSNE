@@ -385,7 +385,7 @@ fn check_reference<const D: usize>(n: usize, dof: f64, tolerance: f64, limit: f6
             }
         }
         worst_z = worst_z.max((z / exact_z - 1.0).abs());
-        forces.extend(g.map(|g| g / z));
+        forces.extend(g);
         expected.extend(exact_g.map(|g| g / exact_z));
     }
     let error = relative_error(&forces, &expected);
@@ -430,11 +430,12 @@ fn a_reference_repels_points_far_from_everything() {
                 exact_z += q;
                 (0..D).for_each(|k| exact_g[k] += q / (1.0 + r2) * (x[k] - y[k]));
             }
+            let exact_g = exact_g.map(|g| g / exact_z);
             let size = exact_g.iter().map(|v| v * v).sum::<f64>().sqrt();
             let error = g.iter().zip(exact_g).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
             assert!((z / exact_z - 1.0).abs() < 1e-2, "{D}-D {dof} {x:?}: {z:e} {exact_z:e}");
             // Where the forces of all points cancel, they have no size to compare with
-            assert!(error < 2e-2 * size.max(0.1 * z), "{D}-D {dof} {x:?}: {error:e} {size:e} {z:e}");
+            assert!(error < 2e-2 * size.max(0.1), "{D}-D {dof} {x:?}: {error:e} {size:e} {z:e}");
         }
     }
     for dof in [1.0, 3.0, 10.0, 100.0] {

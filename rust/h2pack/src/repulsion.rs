@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 use crate::basis::Bases;
 use crate::geometry::Aabb;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, SCALE_OF_TINY};
 use crate::level;
 use crate::pairs::padded;
 use crate::product::{Local, are_flat, by_leaf, product};
@@ -136,13 +136,13 @@ fn add_repulsion<const D: usize>(
     assert!(TOLERANCE.contains(&tolerance), "unsupported tolerance: {tolerance}");
     assert_eq!(points.len(), out.len());
     if points.len() < MIN_COMPRESSED_POINTS {
-        let (mut forces, mut sums) = direct(points, kernel, with_dof);
+        let ((mut forces, mut sums), mut scale) = (direct(points, kernel, with_dof), 1.0);
         if kernel.underflows(sums.z(kernel), extent(points)) {
-            (forces, sums) = tiny(points, kernel);
+            ((forces, sums), scale) = (tiny(points, kernel, with_dof), SCALE_OF_TINY);
         }
         let z = sums.checked_z(kernel, tolerance)?;
         for (out, force) in out.iter_mut().zip(&forces) {
-            *out = array::from_fn(|k| out[k] + factor / z * force[k]);
+            *out = array::from_fn(|k| out[k] + factor / (scale * z) * force[k]);
         }
         return Ok(Repulsion { force: Vec::new(), z, dof_term: sums.m / z, compressed: false });
     }
@@ -627,20 +627,20 @@ fn extent<const D: usize>(points: &[[f64; D]]) -> f64 {
     (0..D).map(|k| (end(k, f64::NEG_INFINITY, f64::max) - end(k, f64::INFINITY, f64::min)).powi(2)).sum()
 }
 
-/// As [`direct`], where K may underflow and q does not.
-fn tiny<const D: usize>(points: &[[f64; D]], kernel: Kernel) -> Summed<D> {
+/// As [`direct`], where K may underflow and q does not. The forces have a factor of `SCALE_OF_TINY`.
+fn tiny<const D: usize>(points: &[[f64; D]], kernel: Kernel, with_dof: bool) -> Summed<D> {
     let of_point = |i: usize| {
         let (mut force, mut sums) = ([0.0; D], Sums::default());
         for (_, other) in points.iter().enumerate().filter(|(j, _)| *j != i) {
             let difference: [f64; D] = array::from_fn(|d| points[i][d] - other[d]);
-            let r2 = difference.iter().map(|v| v * v).sum::<f64>();
-            let (q, k) = kernel.q_and_k_at(r2);
+            let (q, of_pair) = kernel.tiny(difference);
             // Here, this is all of Z
             sums.k += q;
-            let x = (r2 / kernel.dof()).min(f64::MAX);
-            sums.m += q * (x.ln_1p() - x / (1.0 + x));
-            if k > 0.0 {
-                force.iter_mut().zip(difference).for_each(|(g, v)| *g += k * v);
+            force.iter_mut().zip(of_pair).for_each(|(g, v)| *g += v);
+            if with_dof {
+                let r2 = difference.iter().map(|v| v * v).sum::<f64>();
+                let x = (r2 / kernel.dof()).min(f64::MAX);
+                sums.m += q * (x.ln_1p() - x / (1.0 + x));
             }
         }
         (force, sums)

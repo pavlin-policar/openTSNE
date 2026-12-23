@@ -418,7 +418,10 @@ class TestH2(unittest.TestCase):
             "pair": (pair, 100, 340), "copies": (np.repeat(pair, 1000, axis=0), 100, 340),
             "clusters": (clusters, 100, np.linspace(270, 338, 20)),
             "normal": (clusters * [0.08, 1], 1e9, np.linspace(22, 26, 20)),
-            "far": (pair * 1e80, 1, 3e80),
+            "far": (pair * 1e80, 1, 3e80), "farther": (pair * 1e138, 1, 3e145),
+            # Here, only the forces themselves are too small before they are normalized
+            "wide": (np.array([[0.0, 0.0], [4.24e8, 0.0]]), 20, 2.11788e8),
+            "wider": (np.array([[0.0, 0.0], [3e9, 0.0]]), 18, 1.4999e9),
         }
         for name, (reference, dof, x) in references.items():
             with self.subTest(name):
@@ -447,6 +450,15 @@ class TestH2(unittest.TestCase):
         np.testing.assert_allclose(actual.gradient, expected.gradient)
         self.assertAlmostEqual(actual.error, expected.error)
         self.assertAlmostEqual(actual.dof_grad, expected.dof_grad)
+        self.assertEqual(_h2.repulsion(y, 100)[2], 0)
+        self.assertGreater(_h2.repulsion(y, 100, compute_dof_grad=True)[2], 0)
+        y = np.array([[0.0, 0], [2.11788e8, 0], [4.24e8, 0]])
+        x = (y[1:2] - y[[0, 2]])[:, 0]
+        # The normalization is twice the sum over the three pairs, of which the last adds nothing
+        q = (1 + x ** 2 / 20) ** -20.0
+        np.testing.assert_allclose(_h2.repulsion(y, 20)[0][1, 0],
+                                   (q / q.max() / (1 + x ** 2 / 20) * x).sum() / (2 * (q / q.max()).sum()),
+                                   rtol=1e-6)
 
     def test_transform_between_distant_clusters_at_high_dof(self):
         rng = np.random.default_rng(42)

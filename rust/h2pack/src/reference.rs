@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::basis::Bases;
 use crate::expansion::{Expansion, FIELDS};
 use crate::geometry::{Aabb, SEPARATION};
-use crate::kernel::{Kernel, Points};
+use crate::kernel::{Kernel, Points, SCALE_OF_TINY};
 use crate::level::{self, Transfers};
 use crate::repulsion::{Error, MIN_COMPRESSED_POINTS, TOLERANCE, center, divide};
 use crate::simd::{Simd, dispatch};
@@ -178,11 +178,12 @@ impl<const D: usize> Reference<D> {
             }
     }
 
-    /// Σ_j q_ij and Σ_j q_ij (x_i - y_j) / (1 + r_ij² / a) for each of `points`, over the
-    /// points y_j of the reference. Neither depends on the other points.
+    /// Z_i = Σ_j q_ij and the force Σ_j q_ij (x_i - y_j) / (1 + r_ij² / a) / Z_i for each of `points`, over
+    /// the points y_j of the reference. Neither depends on the other points. Where rounding is all that is
+    /// left of Z_i, or nothing is, there is no force.
     pub fn sums(&self, points: &[[f64; D]]) -> Vec<(f64, [f64; D])> {
         let sum = |buffer: &mut Buffer, x: &[f64; D]| {
-            let mut sum = Sum::default();
+            let (mut sum, mut scale) = (Sum::default(), 1.0);
             match &self.tree {
                 Some(tree) => {
                     self.query(tree, x, &mut sum, buffer);
@@ -195,13 +196,14 @@ impl<const D: usize> Reference<D> {
                 None => self.near(0..self.coords[0].len(), x, &mut sum, buffer),
             }
             if self.kernel.underflows(sum.z, self.farthest(x)) {
-                sum = Sum::default();
+                (sum, scale) = (Sum::default(), SCALE_OF_TINY);
                 match &self.tree {
                     Some(tree) => self.nearest_first(tree, tree.tree.root(), x, true, &mut sum, buffer),
                     None => self.tiny(0..self.coords[0].len(), x, &mut sum),
                 }
             }
-            (sum.z, sum.g)
+            let has_force = sum.z >= f64::MIN_POSITIVE;
+            (sum.z, sum.g.map(|g| if has_force { g / (scale * sum.z) } else { 0.0 }))
         };
         points.par_iter().with_min_len(16).map_init(|| [0.0; CHUNK], sum).collect()
     }
@@ -413,15 +415,13 @@ impl<const D: usize> Reference<D> {
         });
     }
 
-    /// As `near`, where K may underflow and q does not.
+    /// As `near`, where K may underflow and q does not. The forces have a factor of `SCALE_OF_TINY`.
     fn tiny(&self, points: Range<usize>, x: &[f64; D], sum: &mut Sum<D>) {
         for i in points {
             let difference: [f64; D] = array::from_fn(|k| x[k] - self.coords[k][i]);
-            let (q, k) = self.kernel.q_and_k_at(difference.iter().map(|v| v * v).sum());
+            let (q, force) = self.kernel.tiny(difference);
             sum.z += q;
-            if k > 0.0 {
-                sum.g.iter_mut().zip(difference).for_each(|(g, v)| *g += k * v);
-            }
+            sum.g.iter_mut().zip(force).for_each(|(g, v)| *g += v);
         }
     }
 

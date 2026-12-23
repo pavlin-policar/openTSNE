@@ -11,6 +11,9 @@ pub(crate) type Places<'a, T, const D: usize> = [&'a [T]; D];
 /// Entries that are computed at a time: enough for loops over them to be worth their start,
 /// and few enough to stay in the cache.
 const CHUNK: usize = 1024;
+/// The factor of the forces from [`Kernel::tiny`], 2^900. With it, the smallest normalizations are far from
+/// underflow and the largest that need this far from overflow
+pub(crate) const SCALE_OF_TINY: f64 = f64::from_bits((1023 + 900) << 52);
 
 /// The kernels of the t-SNE gradient at `dof` degrees of freedom. With x = r² / dof for two
 /// points at distance r, these are
@@ -57,12 +60,16 @@ impl Kernel {
         (-self.dof * (r2 / self.dof).ln_1p()).exp()
     }
 
-    /// q and K at the squared distance `r2`, for sums that [`Kernel::underflows`] asks for. q comes first
-    /// here, so that it is there as long as doubles have it.
-    pub(crate) fn q_and_k_at(&self, r2: f64) -> (f64, f64) {
+    /// What two points this far apart add to the sum of q and to that of K times the difference, for sums that
+    /// [`Kernel::underflows`] asks for. The latter comes `SCALE_OF_TINY` times as large, and no
+    /// part of it underflows as long as doubles have q.
+    pub(crate) fn tiny<const D: usize>(&self, difference: [f64; D]) -> (f64, [f64; D]) {
+        let r2 = difference.iter().map(|v| v * v).sum::<f64>();
         let x = (r2 / self.dof).min(f64::MAX);
         let q = (-self.dof * x.ln_1p()).exp();
-        (q, q / (1.0 + x))
+        // From where r² overflows, the force is nothing next to its normalization
+        let weight = if r2.is_finite() { SCALE_OF_TINY * q } else { 0.0 };
+        (q, difference.map(|v| if weight > 0.0 { weight * (v / (1.0 + x)) } else { 0.0 }))
     }
 
     /// Whether the sum `z` of q over some pairs may lack digits if it was made of values of K. These are
