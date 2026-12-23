@@ -15,6 +15,7 @@ from sklearn.datasets import load_digits
 
 from openTSNE import TSNE, TSNEEmbedding, _h2, affinity
 from openTSNE.callbacks import VerifyExaggerationError
+from openTSNE.schedules import linear_schedule
 from openTSNE.tsne import kl_divergence_bh, kl_divergence_h2
 
 
@@ -410,12 +411,15 @@ class TestH2(unittest.TestCase):
         # raises if the corrected KL divergence differs from the one recomputed
         rng = np.random.RandomState(0)
         x = np.vstack((rng.normal(+1, 1, (1500, 4)), rng.normal(-1, 1, (1500, 4))))
-        for dof in (1, "auto"):
-            with self.subTest(dof=dof):
+        cases = [(1, 2, 5), (1, 2, linear_schedule(12, 1, 10)), (0.6, 3, 5), ("auto", 2, 5)]
+        for dof, n_components, exaggeration in cases:
+            with self.subTest(dof=dof, exaggeration=exaggeration):
                 y = TSNE(neighbors="exact", negative_gradient_method="h2", dof=dof,
-                         n_jobs=2).prepare_initial(x)
-                y.optimize(10, exaggeration=5, inplace=True, callbacks_every_iters=1,
+                         n_components=n_components, n_jobs=2).prepare_initial(x)
+                y.optimize(10, exaggeration=exaggeration, inplace=True, callbacks_every_iters=1,
                            callbacks=[VerifyExaggerationError(y)])
+                added = y.transform(x[:5] + 0.1, n_iter=3, exaggeration=linear_schedule(2, 1, 3))
+                self.assertTrue(np.isfinite(added).all())
 
     def test_guarded_layouts_in_subprocess(self):
         # Keep a regression in the native partitioner from taking down pytest.
