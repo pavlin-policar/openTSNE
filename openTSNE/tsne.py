@@ -25,8 +25,6 @@ from openTSNE.optimizer import (
 from openTSNE.quad_tree import QuadTree
 
 
-EPSILON = np.finfo(np.float64).eps
-
 log = logging.getLogger(__name__)
 
 
@@ -2308,7 +2306,7 @@ def _add_attraction(
     # Computing positive gradients summed up only unnormalized q_ijs, so we
     # have to include the normalization term separately
     if should_eval_error:
-        kl_divergence_ += sum_P * np.log(sum_Q + EPSILON)
+        kl_divergence_ += sum_P * _tsne.log_normalization(sum_Q)
 
     dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
     return GradientResult(
