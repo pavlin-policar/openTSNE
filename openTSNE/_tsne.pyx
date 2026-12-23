@@ -780,9 +780,9 @@ cdef void _estimate_negative_gradient_single(
 # embedding's extent, and at 45k points it is a 1134x1134 array. Reusing the
 # allocation avoids both the allocation and the page faults that come with
 # touching fresh memory. One buffer per kernel kind, since every kernel an
-# iteration needs is live at once: the plain and squared kernels when dof != 1,
-# and the dof-gradient kernel too while dof is learned. Each thread keeps its
-# own: the transforms release the GIL while they read a kernel, so embeddings
+# iteration needs is live at once: the squared kernel, and the dof-gradient
+# kernel too while dof is learned. The grid for embedding new points also needs
+# the plain kernel when dof != 1. Each thread keeps its own: the transforms release the GIL while they read a kernel, so embeddings
 # optimized concurrently in different threads must not share one.
 cdef object _kernel_buffers_local = threading.local()
 
@@ -904,13 +904,44 @@ cdef double[:, ::1] interpolate(
 # per-point functions outside OpenMP, where the compiler optimizes them better.
 
 
-# How many potentials each point carries through the transforms: in one
-# dimension 1, y and y^2 (or 1 again when dof != 1); in two, 1, x, y and
-# x^2 + y^2 (or 1). As compile-time constants the innermost loops over them
+# How many potentials each point carries through the transforms. The grid for
+# embedding new points carries all of them: 1, y and a third for the
+# normalization in one dimension (y^2 when dof = 1, or 1 again for the plain
+# kernel), and 1, x, y and x^2 + y^2 (or 1) in two. The gradient recovers the
+# normalization from the others (see `estimate_negative_gradient_fft_2d`), so
+# it carries one fewer. As compile-time constants the innermost loops over them
 # unroll, which a runtime count does not allow.
 cdef enum:
     N_TERMS_1D = 3
     N_TERMS_2D = 4
+
+
+# The scatter and gather are compiled once per count through a fused marker
+# type. `_n_terms_1d` and `_n_terms_2d` return a literal in each variant, so
+# the count stays a compile-time constant inside the OpenMP regions too.
+cdef struct _WithNormTerm:
+    char unused
+
+cdef struct _WithoutNormTerm:
+    char unused
+
+ctypedef fused _term_count:
+    _WithNormTerm
+    _WithoutNormTerm
+
+
+cdef inline Py_ssize_t _n_terms_1d(_term_count terms) noexcept nogil:
+    if _term_count is _WithoutNormTerm:
+        return N_TERMS_1D - 1
+    else:
+        return N_TERMS_1D
+
+
+cdef inline Py_ssize_t _n_terms_2d(_term_count terms) noexcept nogil:
+    if _term_count is _WithoutNormTerm:
+        return N_TERMS_2D - 1
+    else:
+        return N_TERMS_2D
 
 
 cdef void _group_points(
@@ -960,6 +991,7 @@ cdef inline void _scatter_point_1d(
 
 
 cdef void _scatter_1d(
+    _term_count terms,
     double[:, ::1] w_coefficients,
     double[:, ::1] interpolated_values,
     double[:, ::1] q_j,
@@ -990,8 +1022,8 @@ cdef void _scatter_1d(
         for i in range(n_samples):
             _scatter_point_1d(
                 w, point_box_idx[i] * n_interpolation_points,
-                weights + i * n_interpolation_points, q + i * N_TERMS_1D,
-                n_interpolation_points, N_TERMS_1D,
+                weights + i * n_interpolation_points, q + i * _n_terms_1d(terms),
+                n_interpolation_points, _n_terms_1d(terms),
             )
         return
 
@@ -1004,8 +1036,8 @@ cdef void _scatter_1d(
                 i = sorted_idx[k]
                 _scatter_point_1d(
                     w, g * n_interpolation_points,
-                    weights + i * n_interpolation_points, q + i * N_TERMS_1D,
-                    n_interpolation_points, N_TERMS_1D,
+                    weights + i * n_interpolation_points, q + i * _n_terms_1d(terms),
+                    n_interpolation_points, _n_terms_1d(terms),
                 )
 
 
@@ -1030,6 +1062,7 @@ cdef inline double _gather_point_1d(
 
 
 cdef double _gather_1d(
+    _term_count terms,
     double[:, ::1] phi,
     double[:, ::1] interpolated_values,
     double[:, ::1] y_tilde_values,
@@ -1060,10 +1093,10 @@ cdef double _gather_1d(
     if num_threads <= 1:
         for i in range(n_samples):
             contribution = _gather_point_1d(
-                phi_ptr + i * N_TERMS_1D, values, dof_values, gather_dof,
+                phi_ptr + i * _n_terms_1d(terms), values, dof_values, gather_dof,
                 point_box_idx[i] * n_interpolation_points,
                 weights + i * n_interpolation_points,
-                n_interpolation_points, N_TERMS_1D,
+                n_interpolation_points, _n_terms_1d(terms),
             )
             total += contribution
         return total if gather_dof else 0
@@ -1072,10 +1105,10 @@ cdef double _gather_1d(
     cdef double * dof_per_point_ptr = &dof_per_point[0]
     for i in prange(n_samples, nogil=True, schedule="static", num_threads=num_threads):
         dof_per_point_ptr[i] = _gather_point_1d(
-            phi_ptr + i * N_TERMS_1D, values, dof_values, gather_dof,
+            phi_ptr + i * _n_terms_1d(terms), values, dof_values, gather_dof,
             point_box_idx[i] * n_interpolation_points,
             weights + i * n_interpolation_points,
-            n_interpolation_points, N_TERMS_1D,
+            n_interpolation_points, _n_terms_1d(terms),
         )
     if not gather_dof:
         return 0
@@ -1107,6 +1140,7 @@ cdef inline void _scatter_point_2d(
 
 
 cdef void _scatter_2d(
+    _term_count terms,
     double[:, ::1] w_coefficients,
     double[:, ::1] x_interpolated_values,
     double[:, ::1] y_interpolated_values,
@@ -1144,8 +1178,8 @@ cdef void _scatter_2d(
             _scatter_point_2d(
                 w, point_box_idx[i] % n_boxes_1d, point_box_idx[i] // n_boxes_1d,
                 grid_1d, x_weights + i * n_interpolation_points,
-                y_weights + i * n_interpolation_points, q + i * N_TERMS_2D,
-                n_interpolation_points, N_TERMS_2D,
+                y_weights + i * n_interpolation_points, q + i * _n_terms_2d(terms),
+                n_interpolation_points, _n_terms_2d(terms),
             )
         return
 
@@ -1159,8 +1193,8 @@ cdef void _scatter_2d(
                 _scatter_point_2d(
                     w, g, point_box_idx[i] // n_boxes_1d, grid_1d,
                     x_weights + i * n_interpolation_points,
-                    y_weights + i * n_interpolation_points, q + i * N_TERMS_2D,
-                    n_interpolation_points, N_TERMS_2D,
+                    y_weights + i * n_interpolation_points, q + i * _n_terms_2d(terms),
+                    n_interpolation_points, _n_terms_2d(terms),
                 )
 
 
@@ -1192,6 +1226,7 @@ cdef inline double _gather_point_2d(
 
 
 cdef double _gather_2d(
+    _term_count terms,
     double[:, ::1] phi,
     double[:, ::1] x_interpolated_values,
     double[:, ::1] y_interpolated_values,
@@ -1226,11 +1261,11 @@ cdef double _gather_2d(
     if num_threads <= 1:
         for i in range(n_samples):
             contribution = _gather_point_2d(
-                phi_ptr + i * N_TERMS_2D, values, dof_values, gather_dof,
+                phi_ptr + i * _n_terms_2d(terms), values, dof_values, gather_dof,
                 point_box_idx[i] % n_boxes_1d, point_box_idx[i] // n_boxes_1d,
                 grid_1d, x_weights + i * n_interpolation_points,
                 y_weights + i * n_interpolation_points,
-                n_interpolation_points, N_TERMS_2D,
+                n_interpolation_points, _n_terms_2d(terms),
             )
             total += contribution
         return total if gather_dof else 0
@@ -1239,11 +1274,11 @@ cdef double _gather_2d(
     cdef double * dof_per_point_ptr = &dof_per_point[0]
     for i in prange(n_samples, nogil=True, schedule="static", num_threads=num_threads):
         dof_per_point_ptr[i] = _gather_point_2d(
-            phi_ptr + i * N_TERMS_2D, values, dof_values, gather_dof,
+            phi_ptr + i * _n_terms_2d(terms), values, dof_values, gather_dof,
             point_box_idx[i] % n_boxes_1d, point_box_idx[i] // n_boxes_1d,
             grid_1d, x_weights + i * n_interpolation_points,
             y_weights + i * n_interpolation_points,
-            n_interpolation_points, N_TERMS_2D,
+            n_interpolation_points, _n_terms_2d(terms),
         )
     if not gather_dof:
         return 0
@@ -1376,12 +1411,6 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     cdef double[::1] sq_kernel_tilde = compute_kernel_tilde_1d(
         KERNEL_CAUCHY_SQUARED, n_interpolation_points_1d, y_min, h * box_width, dof
     )
-    # The non-square cauchy kernel is only used if dof != 1, so don't do unnecessary work
-    cdef double[::1] kernel_tilde
-    if dof != 1:
-        kernel_tilde = compute_kernel_tilde_1d(
-            KERNEL_CAUCHY, n_interpolation_points_1d, y_min, h * box_width, dof
-        )
     # The dof-gradient kernel M = k * g is only needed when learning dof
     cdef double[::1] dof_kernel_tilde
     if compute_dof_grad:
@@ -1391,18 +1420,12 @@ cpdef tuple estimate_negative_gradient_fft_1d(
 
     # STEP 1: Compute the w coefficients
     # Set up q_j values
-    cdef int n_terms = 3
+    cdef int n_terms = N_TERMS_1D - 1
+    cdef _WithoutNormTerm without_norm_term = _WithoutNormTerm(unused=0)
     cdef double[:, ::1] q_j = np.empty((n_samples, n_terms), dtype=float)
-    if dof != 1:
-        for i in range(n_samples):
-            q_j[i, 0] = 1
-            q_j[i, 1] = embedding[i]
-            q_j[i, 2] = 1
-    else:
-        for i in range(n_samples):
-            q_j[i, 0] = 1
-            q_j[i, 1] = embedding[i]
-            q_j[i, 2] = embedding[i] ** 2
+    for i in range(n_samples):
+        q_j[i, 0] = 1
+        q_j[i, 1] = embedding[i]
 
     # Compute the relative position of each reference point in its box
     cdef double[::1] y_in_box = np.empty(n_samples, dtype=float)
@@ -1416,17 +1439,14 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     # Actually compute w_{ij}s
     cdef double[:, ::1] w_coefficients = np.zeros((n_interpolation_points_1d, n_terms), dtype=float)
     _scatter_1d(
-        w_coefficients, interpolated_values, q_j, point_box_idx, n_samples,
-        n_boxes, n_interpolation_points, num_threads,
+        without_norm_term, w_coefficients, interpolated_values, q_j,
+        point_box_idx, n_samples, n_boxes, n_interpolation_points,
+        num_threads,
     )
 
     # STEP 2: Compute the kernel values evaluated at the interpolation nodes
     cdef double[:, ::1] y_tilde_values = np.empty((n_interpolation_points_1d, n_terms))
-    if dof != 1:
-        matrix_multiply_fft_1d(sq_kernel_tilde, w_coefficients[:, :2], y_tilde_values[:, :2], num_threads)
-        matrix_multiply_fft_1d(kernel_tilde, w_coefficients[:, 2:], y_tilde_values[:, 2:], num_threads)
-    else:
-        matrix_multiply_fft_1d(sq_kernel_tilde, w_coefficients, y_tilde_values, num_threads)
+    matrix_multiply_fft_1d(sq_kernel_tilde, w_coefficients, y_tilde_values, num_threads)
 
     # The dof-gradient potential is a convolution of the M kernel against unit
     # charges, which are exactly the w coefficients of the first term
@@ -1441,23 +1461,28 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     # STEP 3: Compute the potentials \tilde{\phi(y_i)}
     cdef double[:, ::1] phi = np.zeros((n_samples, n_terms), dtype=float)
     cdef double dof_grad_neg_unnormalized = _gather_1d(
-        phi, interpolated_values, y_tilde_values, dof_y_tilde_values,
-        point_box_idx, n_samples, n_interpolation_points, compute_dof_grad,
-        num_threads,
+        without_norm_term, phi, interpolated_values, y_tilde_values,
+        dof_y_tilde_values, point_box_idx, n_samples,
+        n_interpolation_points, compute_dof_grad, num_threads,
     )
 
     PyMem_Free(point_box_idx)
 
     # Compute the normalization term Z or sum of q_{ij}s
-    cdef double sum_Q = 0
-    if dof != 1:
-        for i in range(n_samples):
-            sum_Q += phi[i, 2]
-    else:
-        for i in range(n_samples):
-            sum_Q += (1 + embedding[i] ** 2) * phi[i, 0] - \
-                     2 * embedding[i] * phi[i, 1] + \
-                     phi[i, 2]
+    cdef double sum_Q = 0, sum_Q_spread = 0
+    # The unnormalized q_ij = (1 + d_ij / dof)^-dof, with d_ij = |y_i - y_j|^2, is
+    # k~_ij (1 + d_ij / dof), where k~ is the squared kernel the potentials
+    # interpolate. The interpolated k~ is symmetric as well, so
+    # sum_ij k~_ij d_ij = 2 sum_i y_i . (y_i phi_0[i] - phi_1[i]), and
+    # Z = sum_i phi_0[i] + 2 / dof sum_i y_i . (y_i phi_0[i] - phi_1[i]).
+    # The two sums are accumulated apart. While the embedding is compact, their
+    # combined summands are nearly equal at every point, to within about one
+    # unit in the last place of the total, so a single running sum would round
+    # in the same direction at most steps.
+    for i in range(n_samples):
+        sum_Q += phi[i, 0]
+        sum_Q_spread += embedding[i] * (embedding[i] * phi[i, 0] - phi[i, 1])
+    sum_Q += 2 / dof * sum_Q_spread
 
     sum_Q -= n_samples
 
@@ -1468,7 +1493,6 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     if compute_dof_grad:
         alpha_grad_neg = dof_grad_neg_unnormalized / (sum_Q + EPSILON)
 
-    # The phis used here are not affected if dof != 1
     for i in range(n_samples):
         gradient[i] -= (embedding[i] * phi[i, 0] - phi[i, 1]) / (sum_Q + EPSILON)
 
@@ -1574,8 +1598,9 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_1d(
 
     # Actually compute w_{ij}s
     cdef double[:, ::1] w_coefficients = np.zeros((n_interpolation_points_1d, n_terms), dtype=float)
+    cdef _WithNormTerm with_norm_term = _WithNormTerm(unused=0)
     _scatter_1d(
-        w_coefficients, reference_interpolated_values, q_j,
+        with_norm_term, w_coefficients, reference_interpolated_values, q_j,
         reference_point_box_idx, n_reference_samples, n_boxes,
         n_interpolation_points, num_threads,
     )
@@ -1652,8 +1677,12 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
 
     # Actually compute \tilde{\phi(y_i)}
     cdef double[:, ::1] phi = np.zeros((n_samples, n_terms), dtype=float)
+    cdef _WithNormTerm with_norm_term = _WithNormTerm(unused=0)
+    # Never read, but the gather takes it either way
+    cdef double[:, ::1] dof_y_tilde_values = np.empty((1, 1), dtype=float)
     _gather_1d(
-        phi, interpolated_values, y_tilde_values, np.empty((1, 1), dtype=float),
+        with_norm_term, phi, interpolated_values, y_tilde_values,
+        dof_y_tilde_values,
         point_box_idx, n_samples, n_interpolation_points, False, num_threads,
     )
 
@@ -1886,12 +1915,6 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     cdef double[:, ::1] sq_kernel_tilde = compute_kernel_tilde_2d(
          KERNEL_CAUCHY_SQUARED, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
     )
-    # The non-square cauchy kernel is only used if dof != 1, so don't do unnecessary work
-    cdef double[:, ::1] kernel_tilde
-    if dof != 1:
-        kernel_tilde = compute_kernel_tilde_2d(
-            KERNEL_CAUCHY, n_interpolation_points * n_boxes_1d, coord_min, h * box_width, dof, num_threads,
-        )
     # The dof-gradient kernel M = k * g is only needed when learning dof
     cdef double[:, ::1] dof_kernel_tilde
     if compute_dof_grad:
@@ -1901,20 +1924,13 @@ cpdef tuple estimate_negative_gradient_fft_2d(
 
     # STEP 1: Compute the w coefficients
     # Set up q_j values
-    cdef int n_terms = 4
+    cdef int n_terms = N_TERMS_2D - 1
+    cdef _WithoutNormTerm without_norm_term = _WithoutNormTerm(unused=0)
     cdef double[:, ::1] q_j = np.empty((n_samples, n_terms), dtype=float)
-    if dof != 1:
-        for i in range(n_samples):
-            q_j[i, 0] = 1
-            q_j[i, 1] = embedding[i, 0]
-            q_j[i, 2] = embedding[i, 1]
-            q_j[i, 3] = 1
-    else:
-        for i in range(n_samples):
-            q_j[i, 0] = 1
-            q_j[i, 1] = embedding[i, 0]
-            q_j[i, 2] = embedding[i, 1]
-            q_j[i, 3] = embedding[i, 0] ** 2 + embedding[i, 1] ** 2
+    for i in range(n_samples):
+        q_j[i, 0] = 1
+        q_j[i, 1] = embedding[i, 0]
+        q_j[i, 2] = embedding[i, 1]
 
     # Compute the relative position of each reference point in its box
     cdef:
@@ -1939,18 +1955,14 @@ cpdef tuple estimate_negative_gradient_fft_2d(
         double[:, ::1] w_coefficients = np.zeros((total_interpolation_points, n_terms), dtype=float)
 
     _scatter_2d(
-        w_coefficients, x_interpolated_values, y_interpolated_values, q_j,
-        point_box_idx, n_samples, n_boxes_1d, n_interpolation_points,
-        num_threads,
+        without_norm_term, w_coefficients, x_interpolated_values,
+        y_interpolated_values, q_j, point_box_idx, n_samples, n_boxes_1d,
+        n_interpolation_points, num_threads,
     )
 
     # STEP 2: Compute the kernel values evaluated at the interpolation nodes
     cdef double[:, ::1] y_tilde_values = np.empty((total_interpolation_points, n_terms))
-    if dof != 1:
-        matrix_multiply_fft_2d(sq_kernel_tilde, w_coefficients[:, :3], y_tilde_values[:, :3], num_threads)
-        matrix_multiply_fft_2d(kernel_tilde, w_coefficients[:, 3:], y_tilde_values[:, 3:], num_threads)
-    else:
-        matrix_multiply_fft_2d(sq_kernel_tilde, w_coefficients, y_tilde_values, num_threads)
+    matrix_multiply_fft_2d(sq_kernel_tilde, w_coefficients, y_tilde_values, num_threads)
 
     # The dof-gradient potential is a convolution of the M kernel against unit
     # charges, which are exactly the w coefficients of the first term
@@ -1965,26 +1977,33 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     # STEP 3: Compute the potentials \tilde{\phi(y_i)}
     cdef double[:, ::1] phi = np.zeros((n_samples, n_terms), dtype=float)
     cdef double dof_grad_neg_unnormalized = _gather_2d(
-        phi, x_interpolated_values, y_interpolated_values, y_tilde_values,
-        dof_y_tilde_values, point_box_idx, n_samples, n_boxes_1d,
-        n_interpolation_points, compute_dof_grad, num_threads,
+        without_norm_term, phi, x_interpolated_values,
+        y_interpolated_values, y_tilde_values, dof_y_tilde_values,
+        point_box_idx, n_samples, n_boxes_1d, n_interpolation_points,
+        compute_dof_grad, num_threads,
     )
 
     PyMem_Free(point_box_idx)
 
     # Compute the normalization term Z or sum of q_{ij}s
-    cdef double sum_Q = 0, y1, y2
-    if dof != 1:
-        for i in range(n_samples):
-            sum_Q += phi[i, 3]
-    else:
-        for i in range(n_samples):
-            y1 = embedding[i, 0]
-            y2 = embedding[i, 1]
+    cdef double sum_Q = 0, sum_Q_spread = 0, y1, y2
+    # The unnormalized q_ij = (1 + d_ij / dof)^-dof, with d_ij = |y_i - y_j|^2, is
+    # k~_ij (1 + d_ij / dof), where k~ is the squared kernel the potentials
+    # interpolate. The interpolated k~ is symmetric as well, so
+    # sum_ij k~_ij d_ij = 2 sum_i y_i . (y_i phi_0[i] - phi_{1,2}[i]), and
+    # Z = sum_i phi_0[i] + 2 / dof sum_i y_i . (y_i phi_0[i] - phi_{1,2}[i]).
+    # The two sums are accumulated apart. While the embedding is compact, their
+    # combined summands are nearly equal at every point, to within about one
+    # unit in the last place of the total, so a single running sum would round
+    # in the same direction at most steps.
+    for i in range(n_samples):
+        y1 = embedding[i, 0]
+        y2 = embedding[i, 1]
 
-            sum_Q += (1 + y1 ** 2 + y2 ** 2) * phi[i, 0] - \
-                     2 * (y1 * phi[i, 1] + y2 * phi[i, 2]) + \
-                     phi[i, 3]
+        sum_Q += phi[i, 0]
+        sum_Q_spread += y1 * (y1 * phi[i, 0] - phi[i, 1]) + \
+                        y2 * (y2 * phi[i, 0] - phi[i, 2])
+    sum_Q += 2 / dof * sum_Q_spread
 
     sum_Q -= n_samples
 
@@ -1995,7 +2014,6 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     if compute_dof_grad:
         alpha_grad_neg = dof_grad_neg_unnormalized / (sum_Q + EPSILON)
 
-    # The phis used here are not affected if dof != 1
     for i in range(n_samples):
         gradient[i, 0] -= (embedding[i, 0] * phi[i, 0] - phi[i, 1]) / (sum_Q + EPSILON)
         gradient[i, 1] -= (embedding[i, 1] * phi[i, 0] - phi[i, 2]) / (sum_Q + EPSILON)
@@ -2131,8 +2149,9 @@ cpdef tuple prepare_negative_gradient_fft_interpolation_grid_2d(
         int total_interpolation_points = n_total_boxes * n_interpolation_points ** 2
         double[:, ::1] w_coefficients = np.zeros((total_interpolation_points, n_terms), dtype=float)
 
+    cdef _WithNormTerm with_norm_term = _WithNormTerm(unused=0)
     _scatter_2d(
-        w_coefficients, reference_x_interpolated_values,
+        with_norm_term, w_coefficients, reference_x_interpolated_values,
         reference_y_interpolated_values, q_j, reference_point_box_idx,
         n_reference_samples, n_boxes_1d, n_interpolation_points,
         num_threads,
@@ -2228,9 +2247,12 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
 
     # Actually compute \tilde{\phi(y_i)}
     cdef double[:, ::1] phi = np.zeros((n_samples, n_terms), dtype=float)
+    cdef _WithNormTerm with_norm_term = _WithNormTerm(unused=0)
+    # Never read, but the gather takes it either way
+    cdef double[:, ::1] dof_y_tilde_values = np.empty((1, 1), dtype=float)
     _gather_2d(
-        phi, x_interpolated_values, y_interpolated_values, y_tilde_values,
-        np.empty((1, 1), dtype=float), point_box_idx, n_samples, n_boxes_1d,
+        with_norm_term, phi, x_interpolated_values, y_interpolated_values,
+        y_tilde_values, dof_y_tilde_values, point_box_idx, n_samples, n_boxes_1d,
         n_interpolation_points, False, num_threads,
     )
 

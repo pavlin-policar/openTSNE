@@ -441,7 +441,7 @@ class TestFFTGradientConcurrentThreads(unittest.TestCase):
         random_state = np.random.RandomState(0)
         # Different spans give different grid sizes, so the threads also
         # disagree on the size of every buffer they ask for. Computing the dof
-        # gradient adds a third kernel, and with it a third buffer
+        # gradient adds a second kernel, and with it a second buffer
         cases = [
             (random_state.normal(0, span, (2000, n_dims)), dof, compute_dof_grad)
             for span in spans
@@ -683,6 +683,53 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(gradient, reference, rtol=1e-10, atol=atol)
                     np.testing.assert_allclose(sum_q, results[0][1], rtol=1e-10)
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
+
+
+class TestFFTGradientMatchesExact(unittest.TestCase):
+    """The gradient and its normalization approximate the all-pairs sums for
+    every dof, and get closer with more interpolation points."""
+
+    def check_matches_exact(self, n_dims, f):
+        random_state = np.random.RandomState(0)
+        for span in (1e-4, 1, 10):
+            embedding = random_state.normal(3, span, (500, n_dims))
+            diff = embedding[:, None] - embedding[None]
+            sq_dist = np.sum(diff ** 2, axis=-1)
+            for dof in (0.3, 0.7, 1, 1.5, 5):
+                base = 1 + sq_dist / dof
+                exp_sum_q = np.sum(base ** -dof) - len(embedding)
+                exp_gradient = -np.sum(
+                    base[..., None] ** -(dof + 1) * diff, axis=1
+                ) / exp_sum_q
+                scale = np.sqrt(np.mean(exp_gradient ** 2))
+
+                for n_interpolation_points, sum_q_tol, gradient_tol in (
+                    (3, 5e-2, 1e-1), (7, 1e-3, 1e-2)
+                ):
+                    with self.subTest(
+                        span=span, dof=dof, points=n_interpolation_points
+                    ):
+                        gradient = np.zeros_like(embedding)
+                        args = embedding, gradient
+                        if n_dims == 1:
+                            args = embedding.ravel(), gradient.ravel()
+                        sum_q, _ = f(
+                            *args, dof=dof,
+                            n_interpolation_points=n_interpolation_points,
+                        )
+                        np.testing.assert_allclose(sum_q, exp_sum_q, rtol=sum_q_tol)
+                        error = np.sqrt(np.mean((gradient - exp_gradient) ** 2))
+                        self.assertLess(error / scale, gradient_tol)
+
+    def test_1d(self):
+        from openTSNE import _tsne
+
+        self.check_matches_exact(1, _tsne.estimate_negative_gradient_fft_1d)
+
+    def test_2d(self):
+        from openTSNE import _tsne
+
+        self.check_matches_exact(2, _tsne.estimate_negative_gradient_fft_2d)
 
 
 class TestFFTGradientPointOrder(unittest.TestCase):
