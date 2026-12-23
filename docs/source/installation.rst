@@ -33,12 +33,12 @@ If you wish to install openTSNE from source, please run
 
 .. code-block:: text
 
-    python setup.py install
+    pip install .
 
 in the root directory to install the appropriate dependencies and compile the necessary binary files.
 
-Please note that openTSNE requires a C/C++ compiler to be available on the system. Additionally, numpy must be pre-installed in the active environment.
+Please note that openTSNE requires a C/C++ compiler and a `Rust toolchain <https://rustup.rs>`_, version 1.89 or newer, to be available on the system.
 
-In order for openTSNE to utilize multiple threads, the C/C++ compiler must support ``OpenMP``. In practice, almost all compilers implement this with the exception of older version of ``clang`` on OSX systems.
+In order for openTSNE to utilize multiple threads, the C/C++ compiler must support ``OpenMP``. Without it, only the repulsive forces of ``negative_gradient_method="h2"`` and the search for nearest neighbors use more than one thread. In practice, almost all compilers implement this with the exception of older version of ``clang`` on OSX systems.
 
 To squeeze the most out of openTSNE, you may also consider installing FFTW3 prior to installation. FFTW3 implements the Fast Fourier Transform, which is heavily used in openTSNE. If FFTW3 is not available, openTSNE will use scipy’s implementation of the FFT, which is slower than FFTW. The difference is most noticeable when running on multiple threads (``n_jobs``) and when the embedding needs a large interpolation grid, e.g. with larger data sets or a finer grid (``ints_in_interval``).

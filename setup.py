@@ -13,6 +13,7 @@ from os.path import join, isdir
 import setuptools
 from Cython.Distutils.build_ext import new_build_ext as build_ext
 from setuptools import setup, Extension
+from setuptools_rust import Binding, RustExtension
 
 
 def optimize_png_bytes(data, colors=256):
@@ -178,8 +179,11 @@ def has_c_library(library, extension=".c", include_dirs=(), library_dirs=(),
 
         try:
             # Try to compile the file using the C compiler
+            # Keep the object file in the temporary directory: for an absolute
+            # source path, the default is a copy of that path under the current one
             objects = compiler.compile(
                 [name],
+                output_dir=directory,
                 extra_preargs=list(extra_preargs),
                 extra_postargs=list(extra_postargs),
             )
@@ -214,7 +218,7 @@ def has_compiler_flag(flag, compiler_type):
         compiler = ccompiler.new_compiler()
         customize_compiler(compiler)
         try:
-            compiler.compile([name], extra_postargs=["-Werror", flag])
+            compiler.compile([name], output_dir=directory, extra_postargs=["-Werror", flag])
             return True
         except (CompileError, LinkError):
             return False
@@ -347,9 +351,10 @@ class CythonBuildExt(build_ext):
         else:
             warnings.warn(
                 "You appear to be using a compiler which does not support "
-                "openMP, meaning that the library will not be able to run on "
-                "multiple cores. Please install/enable openMP to use multiple "
-                "cores."
+                "openMP, meaning that most of the library will not be able to run "
+                "on multiple cores. Only the repulsive forces of the H2 method and "
+                "the search for nearest neighbors will. Please install/enable "
+                "openMP to use multiple cores."
             )
 
         for extension in self.extensions:
@@ -413,6 +418,18 @@ else:
     extensions.append(extension_)
 
 
+rust_extensions = [
+    RustExtension(
+        "openTSNE._h2",
+        path="rust/bindings/Cargo.toml",
+        binding=Binding.PyO3,
+        args=["--locked"],
+        # Editable installs are unoptimized otherwise, and many times slower
+        debug=False,
+    )
+]
+
+
 def readme():
     with open("README.rst", encoding="utf-8") as f:
         return f.read()
@@ -428,6 +445,12 @@ setup(
     long_description=readme(),
     version=__version__,
     license="BSD-3-Clause",
+    license_files=[
+        "LICENSE",
+        "rust/h2pack/LICENSE",
+        # Of what the extension is linked with. `tests/test_h2.py` compares it to `Cargo.lock`
+        "rust/bindings/THIRD-PARTY-LICENSES",
+    ],
 
     author="Pavlin Poličar",
     author_email="pavlin.g.p@gmail.com",
@@ -467,5 +490,6 @@ setup(
         "pynndescent": "pynndescent>=0.5.0,<0.9",
     },
     ext_modules=extensions,
+    rust_extensions=rust_extensions,
     cmdclass={"build_ext": CythonBuildExt, "convert_notebooks": ConvertNotebooksToDocs},
 )

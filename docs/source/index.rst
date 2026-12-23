@@ -1,7 +1,7 @@
 openTSNE: Extensible, parallel implementations of t-SNE
 =======================================================
 
-openTSNE is a modular Python implementation of t-Distributed Stochasitc Neighbor Embedding (t-SNE) [1]_, a popular dimensionality-reduction algorithm for visualizing high-dimensional data sets. openTSNE incorporates the latest improvements to the t-SNE algorithm, including the ability to add new data points to existing embeddings [2]_, massive speed improvements [3]_ [4]_, enabling t-SNE to scale to millions of data points and various tricks to improve global alignment of the resulting visualizations [5]_.
+openTSNE is a modular Python implementation of t-Distributed Stochasitc Neighbor Embedding (t-SNE) [1]_, a popular dimensionality-reduction algorithm for visualizing high-dimensional data sets. openTSNE incorporates the latest improvements to the t-SNE algorithm, including the ability to add new data points to existing embeddings [2]_, massive speed improvements [3]_ [4]_ [7]_, enabling t-SNE to scale to millions of data points and various tricks to improve global alignment of the resulting visualizations [5]_.
 
 .. figure:: images/macosko_2015.png
    :width: 500px
@@ -43,3 +43,5 @@ References
 .. [5] Kobak, Dmitry, and Berens, Philipp. `“The art of using t-SNE for single-cell transcriptomics” <https://www.nature.com/articles/s41467-019-13056-x>`__, Nature Communications (2019).
 
 .. [6] Macosko, Evan Z., et al. \ `“Highly parallel genome-wide expression profiling of individual cells using nanoliter droplets” <https://www.sciencedirect.com/science/article/pii/S0092867415005498>`__, Cell (2015).
+
+.. [7] Xing, Xin. `“h2-tsne: Linear-Time t-SNE via H² Matrix-Vector Multiplication” <https://arxiv.org/abs/2612.14547>`__, arXiv:2612.14547 (2026).

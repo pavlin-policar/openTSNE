@@ -1,5 +1,7 @@
 recursive-include openTSNE/ *.py *.h *.c *.cpp *.pyx *.pxd
 
+recursive-include rust *.rs *.toml Cargo.lock LICENSE THIRD-PARTY-LICENSES
+prune rust/target
 include LICENSE
 include README.rst
 include docs/source/images/macosko_2015.png

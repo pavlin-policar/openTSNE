@@ -15,6 +15,7 @@ from openTSNE.tsne import (
     IterationState,
     kl_divergence_bh,
     kl_divergence_fft,
+    kl_divergence_h2,
 )
 
 np.random.seed(42)
@@ -305,6 +306,78 @@ class TestKLDivergenceFFTReturnType(_ObjectiveFnMixin, unittest.TestCase):
         ).dof_grad
         rel_err = abs(fft - exact) / abs(exact)
         self.assertLess(rel_err, 1e-3, f"fft={fft:.10g}, exact={exact:.10g}")
+
+
+class TestKLDivergenceH2ReturnType(_ObjectiveFnMixin, unittest.TestCase):
+    """Below 1,000 points H2 sums over all pairs, so these check the plumbing of
+    kl_divergence_h2 against exact values; tests/test_h2.py covers the H2 matrix."""
+
+    h2_params = {"tolerance": 1e-3}
+
+    def test_returns_gradient_result(self):
+        result = kl_divergence_h2(
+            self.embedding.copy(),
+            self.P,
+            dof=1.0,
+            h2_params=self.h2_params,
+            should_eval_error=True,
+        )
+        self.assertIsInstance(result, GradientResult)
+        self.assertEqual(result.gradient.shape, self.embedding.shape)
+        self.assertTrue(np.isfinite(result.error))
+
+    def test_compute_dof_grad_false_yields_zero(self):
+        result = kl_divergence_h2(
+            self.embedding.copy(),
+            self.P,
+            dof=1.0,
+            h2_params=self.h2_params,
+            compute_dof_grad=False,
+        )
+        self.assertEqual(result.dof_grad, 0.0)
+
+    def test_gradient_unaffected_by_compute_dof_grad(self):
+        r1 = kl_divergence_h2(
+            self.embedding.copy(), self.P, dof=1.0, h2_params=self.h2_params
+        )
+        r2 = kl_divergence_h2(
+            self.embedding.copy(),
+            self.P,
+            dof=1.0,
+            h2_params=self.h2_params,
+            compute_dof_grad=True,
+        )
+        np.testing.assert_allclose(r1.gradient, r2.gradient)
+
+    def test_dof_grad_matches_finite_difference(self):
+        rng = np.random.RandomState(7)
+        embedding = rng.randn(self.embedding.shape[0], 2) * 0.5
+        h = 1e-4
+
+        for dof in (0.5, 1.0, 2.5):
+            with self.subTest(dof=dof):
+                analytical = kl_divergence_h2(
+                    embedding.copy(),
+                    self.P,
+                    dof=dof,
+                    h2_params=self.h2_params,
+                    compute_dof_grad=True,
+                ).dof_grad
+                kl_plus, kl_minus = (
+                    kl_divergence_h2(
+                        embedding.copy(),
+                        self.P,
+                        dof=dof + step,
+                        h2_params=self.h2_params,
+                        should_eval_error=True,
+                    ).error
+                    for step in (h, -h)
+                )
+                finite_diff = (kl_plus - kl_minus) / (2 * h)
+
+                self.assertGreater(abs(analytical), 1e-3)
+                rel_err = abs(analytical - finite_diff) / abs(analytical)
+                self.assertLess(rel_err, 1e-4)
 
 
 class TestOptimizerReturnShape(unittest.TestCase):

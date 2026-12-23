@@ -89,9 +89,10 @@ value is written to ``dof_`` once optimization finishes:
     embedding = TSNE(dof="auto").fit(x)
     embedding.dof_                   # e.g. 0.73, the learned value
 
-Learning the degrees of freedom is supported with both the Barnes-Hut
-(``negative_gradient_method="bh"``) and the interpolation-based FFT
-(``negative_gradient_method="fft"``) gradients.
+Learning the degrees of freedom is supported with the Barnes-Hut
+(``negative_gradient_method="bh"``), the interpolation-based FFT
+(``negative_gradient_method="fft"``) and the H2
+(``negative_gradient_method="h2"``) gradients.
 
 Learning and exaggeration
 ~~~~~~~~~~~~~~~~~~~~~~~~~

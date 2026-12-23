@@ -3,7 +3,7 @@ openTSNE
 
 |Build Status| |ReadTheDocs Badge| |License Badge|
 
-openTSNE is a modular Python implementation of t-Distributed Stochasitc Neighbor Embedding (t-SNE) [1]_, a popular dimensionality-reduction algorithm for visualizing high-dimensional data sets. openTSNE incorporates the latest improvements to the t-SNE algorithm, including the ability to add new data points to existing embeddings [2]_, massive speed improvements [3]_ [4]_ [5]_, enabling t-SNE to scale to millions of data points and various tricks to improve global alignment of the resulting visualizations [6]_.
+openTSNE is a modular Python implementation of t-Distributed Stochasitc Neighbor Embedding (t-SNE) [1]_, a popular dimensionality-reduction algorithm for visualizing high-dimensional data sets. openTSNE incorporates the latest improvements to the t-SNE algorithm, including the ability to add new data points to existing embeddings [2]_, massive speed improvements [3]_ [4]_ [5]_ [8]_, enabling t-SNE to scale to millions of data points and various tricks to improve global alignment of the resulting visualizations [6]_.
 
 .. figure:: docs/source/images/macosko_2015.png
    :alt: Macosko 2015 mouse retina t-SNE embedding
@@ -55,10 +55,13 @@ If you wish to install openTSNE from source, please run
 
 in the root directory to install the appropriate dependencies and compile the necessary binary files.
 
-Please note that openTSNE requires a C/C++ compiler to be available on the system.
+Please note that openTSNE requires a C/C++ compiler and a `Rust toolchain
+<https://rustup.rs>`__ (1.89 or newer) to be available on the system.
 
 In order for openTSNE to utilize multiple threads, the C/C++ compiler
-must support ``OpenMP``. In practice, almost all compilers
+must support ``OpenMP``. Without it, only the repulsive forces of the H2
+method and the search for nearest neighbors use more than one thread. In
+practice, almost all compilers
 implement this with the exception of older version of ``clang`` on OSX
 systems.
 
@@ -109,7 +112,7 @@ If you make use of openTSNE for your work we would appreciate it if you would ci
         url={https://www.jstatsoft.org/index.php/jss/article/view/v109i03}
     }
     
-openTSNE implements two efficient algorithms for t-SNE. Please consider citing the original authors of the algorithm that you use. If you use FIt-SNE (default), then the citation is [5]_ below, but if you use Barnes-Hut the citations are [3]_ and [4]_.
+openTSNE implements three efficient algorithms for t-SNE. Please consider citing the original authors of the algorithm that you use. By default, openTSNE uses Barnes-Hut for fewer than 10,000 points and FIt-SNE for more. If you use FIt-SNE, then the citation is [5]_ below, if you use Barnes-Hut the citations are [3]_ and [4]_, and if you use H2 (``negative_gradient_method="h2"``) the citation is [8]_.
 
 
 References
@@ -131,6 +134,8 @@ References
     individual cells using nanoliter droplets.”
     <https://www.sciencedirect.com/science/article/pii/S0092867415005498>`__
     Cell 161.5 (2015): 1202-1214.
+.. [8] Xing, Xin. `“h2-tsne: Linear-Time t-SNE via H² Matrix-Vector Multiplication.”
+    <https://arxiv.org/abs/2612.14547>`__ arXiv preprint arXiv:2612.14547 (2026).
 
 .. |Build Status| image:: https://dev.azure.com/pavlingp/openTSNE/_apis/build/status/Test?branchName=master
    :target: https://dev.azure.com/pavlingp/openTSNE/_build/latest?definitionId=1&branchName=master
