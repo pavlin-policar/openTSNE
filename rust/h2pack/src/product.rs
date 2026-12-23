@@ -559,10 +559,15 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         shared.modes.to_modes::<N>(moments, section.modes.at_mut(self.in_modes(i)));
     }
 
-    /// Whether K is 1 between any points of the leaf, and to those of another such leaf next to
-    /// it. There may be any number of points.
-    fn is_flat(&self, leaf: usize) -> bool {
-        self.tree.nodes[leaf].bounds.width[0] <= self.flat_width
+    /// Whether K is 1 between all points of two leaves, which may be the same. There may be any
+    /// number of points.
+    fn are_flat(&self, a: usize, b: usize) -> bool {
+        // The flat width is for points that lie at most three such boxes apart in each dimension.
+        // Two leaves next to each other do. Far pairs may not, least of all those of a lowered tree
+        let widths = [a, b].map(|leaf| self.tree.nodes[leaf].bounds.width[0]);
+        let between = 0.5 * (widths[0] + widths[1]);
+        widths.iter().all(|&width| width <= self.flat_width)
+            && self.offset(a, b).iter().all(|v| v.abs() + between <= 3.0 * self.flat_width)
     }
 
     /// The fastest way to take each far pair, and what it costs, in pairs of points.
@@ -608,7 +613,7 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         let tree = self.tree;
         let points = |i: usize| tree.nodes[i].points.len();
         let near = |[a, b]: [usize; 2]| {
-            if self.is_flat(a) && self.is_flat(b) {
+            if self.are_flat(a, b) {
                 points(a) + points(b)
             } else {
                 (self.weight * (points(a) * points(b)) as f32) as usize
@@ -663,7 +668,7 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
                 for &leaf in &self.tree.leaves[range.clone()] {
                     let place = self.leaf_place(leaf, &mut part, scratch);
                     let (points, out) = (self.leaf(leaf), &mut part.values[place]);
-                    let sum = if self.is_flat(leaf) {
+                    let sum = if self.are_flat(leaf, leaf) {
                         within_flat_leaf(points, out)
                     } else {
                         within_leaf(self.kernel, points, out, self.with_dof, &mut scratch.buffer)
@@ -702,13 +707,11 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         let places = [self.leaf_place(a, part, scratch), self.leaf_place(b, part, scratch)];
         let out = part.values.get_disjoint_mut(places).expect("a pair has two different sides");
         let shift = self.offset(a, b).map(T::of);
-        let sum = if self.is_flat(a) && self.is_flat(b) {
+        let sum = if self.are_flat(a, b) {
             flat_leaves(self.leaf(a), shift, self.leaf(b), out)
         } else {
-            {
-                let (a, b, buffer) = (self.leaf(a), self.leaf(b), &mut scratch.buffer);
-                leaf_leaf::<T, D>(self.kernel, a, shift, b, out, self.with_dof, buffer)
-            }
+            let (a, b, buffer) = (self.leaf(a), self.leaf(b), &mut scratch.buffer);
+            leaf_leaf::<T, D>(self.kernel, a, shift, b, out, self.with_dof, buffer)
         };
         part.sum = part.sum.plus(sum);
     }

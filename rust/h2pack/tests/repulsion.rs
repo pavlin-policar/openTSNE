@@ -44,11 +44,11 @@ fn exact<const D: usize>(points: &[[f64; D]], dof: f64) -> Repulsion<D> {
     Repulsion { force: rows.iter().map(|row| row.0.map(|g| g / z)).collect(), z, dof_term, compressed: false }
 }
 
-fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, compressed: bool, limit: f64) {
+fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, limit: f64) {
     let actual = repulsion(points, Kernel::new(dof), tolerance, true).unwrap();
     let alone = repulsion(points, Kernel::new(dof), tolerance, false).unwrap();
     let expected = exact(points, dof);
-    assert_eq!((actual.compressed, alone.compressed, alone.dof_term), (compressed, compressed, 0.0));
+    assert_eq!(alone.dof_term, 0.0);
     let errors = [
         relative_error(actual.force.as_flattened(), expected.force.as_flattened()),
         relative_error(alone.force.as_flattened(), expected.force.as_flattened()),
@@ -69,25 +69,81 @@ fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, compress
 #[test]
 fn repulsions_are_those_of_all_pairs() {
     for dof in [1.0, 0.6, 3.0] {
-        for (n, compressed) in [(999, false), (4000, true)] {
-            let limit = if compressed { 5e-3 } else { 1e-11 };
-            check(&points::<2>(1, n, 20.0), dof, 1e-3, compressed, limit);
-            check(&points::<3>(2, n, 8.0), dof, 1e-3, compressed, limit);
+        for (n, limit) in [(999, 1e-11), (4000, 5e-3)] {
+            check(&points::<2>(1, n, 20.0), dof, 1e-3, limit);
+            check(&points::<3>(2, n, 8.0), dof, 1e-3, limit);
         }
     }
-    check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, true, 5e-6);
+    check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, 5e-6);
     for dof in [1.0, 0.5] {
         // A normal layout, whose forces are small next to their terms
         let tight = points::<3>(3, 4000, 2.0);
-        check(&tight, dof, 1e-5, true, 3e-5);
+        check(&tight, dof, 1e-5, 3e-5);
     }
+}
+
+/// The other tests have to cover all three ways to sum.
+#[test]
+fn boxes_that_lie_apart_are_compressed_where_it_is_faster() {
+    fn is_compressed<const D: usize>(points: &[[f64; D]], with_dof: bool) -> bool {
+        repulsion(points, Kernel::new(1.0), 1e-3, with_dof).unwrap().compressed
+    }
+    // All pairs
+    assert!(!is_compressed(&points::<2>(1, 999, 20.0), false));
+    // Pairs of points in the boxes of a tree: with the dof term, for smaller layouts in 3-D
+    assert!(!is_compressed(&points::<3>(2, 4000, 8.0), true));
+    assert!(!is_compressed(&[[2.5, -1.0]; 2500], true));
+    // Bases
+    assert!(is_compressed(&points::<2>(1, 4000, 20.0), true));
+    assert!(is_compressed(&points::<3>(2, 4000, 8.0), false));
+    assert!(is_compressed(&points::<3>(2, 16_000, 12.0), true));
 }
 
 /// With the dof term, smaller layouts in 3-D are summed point by point.
 #[test]
 fn dof_terms_of_large_layouts() {
     for dof in [1.0, 0.55] {
-        check(&points::<3>(2, 16_000, 12.0), dof, 1e-3, true, 1e-3);
+        check(&points::<3>(2, 16_000, 12.0), dof, 1e-3, 1e-3);
+    }
+}
+
+/// Points in a few places far apart. In 3-D with the dof term, their small boxes meet in sums over
+/// pairs of points, where K is 1 only within a box and between boxes next to each other.
+#[test]
+fn tight_groups_far_apart() {
+    fn groups<const D: usize>(n: usize, distance: f64, spread: f64) -> Vec<[f64; D]> {
+        let mut layout = points::<D>(15, n, spread);
+        layout[n / 2..].iter_mut().for_each(|p| p[0] += distance);
+        layout
+    }
+    for n in [999, 1000, 1200, 4000] {
+        for spread in [0.0, 1e-7, 1e-4] {
+            for (distance, dof) in [(10.0, 1.0), (10.0, 0.6), (3.0, 5.0), (1e-2, 1.0)] {
+                // A box is accurate relative to the largest K next to it, and here all of the force
+                // comes from one box farther away, where K has fallen
+                let limit = match n {
+                    999 => 1e-10,
+                    _ if dof > 1.0 => 5e-2,
+                    _ => 1e-2,
+                };
+                check(&groups::<2>(n, distance, spread), dof, 1e-3, limit);
+                check(&groups::<3>(n, distance, spread), dof, 1e-3, limit);
+            }
+        }
+        check(&groups::<3>(n, 10.0, 1e-7), 1.0, 1e-6, 1e-5);
+    }
+}
+
+/// At high dof, x = r² / dof is so small that 1 + x has few of its digits, and K is a high power of
+/// that.
+#[test]
+fn kernels_that_are_almost_normal() {
+    for dof in [1e4, 1e6, 1e8, 1e12] {
+        for n in [999, 1200] {
+            let limit = if n < 1000 { 1e-10 } else { 1e-3 };
+            check(&points::<2>(16, n, 2.0), dof, 1e-3, limit);
+            check(&points::<3>(16, n, 2.0), dof, 1e-3, limit);
+        }
     }
 }
 
@@ -96,19 +152,19 @@ fn dof_terms_of_large_layouts() {
 fn kernels_with_the_bases_of_others() {
     for steps in [-24.5f64, -0.5, 0.49, 20.5] {
         let dof = (steps / 16.0).exp2();
-        check(&points::<2>(1, 4000, 20.0), dof, 1e-3, true, 1e-3);
-        check(&points::<3>(2, 4000, 8.0), dof, 1e-3, true, 1e-3);
-        check(&points::<3>(3, 4000, 2.0), dof, 1e-5, true, 1e-5);
+        check(&points::<2>(1, 4000, 20.0), dof, 1e-3, 1e-3);
+        check(&points::<3>(2, 4000, 8.0), dof, 1e-3, 1e-3);
+        check(&points::<3>(3, 4000, 2.0), dof, 1e-5, 1e-5);
     }
 }
 
 #[test]
 fn layouts_of_any_extent() {
     for extent in [1e-9, 1e-3, 1e3, 1e6, 1e12] {
-        check(&points::<2>(4, 2500, extent), 1.0, 1e-3, true, 5e-3);
+        check(&points::<2>(4, 2500, extent), 1.0, 1e-3, 5e-3);
     }
     // Narrower than any box needs to be, and without any extent
-    check(&points::<2>(4, 2500, 1e-13), 1.0, 1e-3, true, 5e-3);
+    check(&points::<2>(4, 2500, 1e-13), 1.0, 1e-3, 5e-3);
     let one_place = repulsion(&[[2.5, -1.0]; 2500], Kernel::new(1.0), 1e-3, true).unwrap();
     assert!((one_place.z / (2500.0 * 2499.0) - 1.0).abs() < 1e-12, "{}", one_place.z);
     assert!(
@@ -116,7 +172,7 @@ fn layouts_of_any_extent() {
     );
     // Far from the origin
     let shifted: Vec<[f64; 2]> = points::<2>(4, 2500, 20.0).iter().map(|p| p.map(|v| v + 1e6)).collect();
-    check(&shifted, 1.0, 1e-3, true, 5e-3);
+    check(&shifted, 1.0, 1e-3, 5e-3);
 }
 
 /// Any number of points in one place, or almost, cost no more than others and no accuracy.
@@ -129,12 +185,12 @@ fn points_in_one_place() {
             for (p, offset) in layout.iter_mut().zip(&offsets) {
                 *p = [1.0 + offset[0], 2.0 + offset[1]];
             }
-            check(&layout, dof, 1e-3, true, 5e-3);
+            check(&layout, dof, 1e-3, 5e-3);
         }
     }
     let mut layout = points::<3>(5, 4300, 8.0);
     layout[..3000].fill([1.0, 2.0, -1.0]);
-    check(&layout, 1.0, 1e-3, true, 5e-3);
+    check(&layout, 1.0, 1e-3, 5e-3);
 }
 
 /// The forces within a tight group are small differences of large sums. They have to be
@@ -187,8 +243,8 @@ fn dof_terms_are_accurate_relative_to_themselves() {
 fn kernels_that_fall_fast() {
     // The last is 0 a box width away from the larger boxes
     for dof in [10.0, 50.0, 200.0, 1e3] {
-        check(&points::<2>(12, 4000, 60.0), dof, 1e-3, true, 5e-3);
-        check(&points::<3>(12, 4000, 20.0), dof, 1e-3, true, 5e-3);
+        check(&points::<2>(12, 4000, 60.0), dof, 1e-3, 5e-3);
+        check(&points::<3>(12, 4000, 20.0), dof, 1e-3, 5e-3);
     }
 }
 
@@ -201,14 +257,14 @@ fn forces_across_a_distance_count() {
         (0..side.pow(D as u32)).map(|i| std::array::from_fn(|k| place(i, k))).collect()
     }
     // Next to K of a point and itself, that of neighbors is below single precision
-    check(&lattice::<2>(55, 1e3), 1.0, 1e-3, true, 1e-3);
-    check(&lattice::<3>(15, 10.0), 5.0, 1e-3, true, 1e-3);
+    check(&lattice::<2>(55, 1e3), 1.0, 1e-3, 1e-3);
+    check(&lattice::<3>(15, 10.0), 5.0, 1e-3, 1e-3);
     for dof in [12.0, 50.0, 200.0] {
-        check(&points::<2>(14, 3000, 3e3), dof, 1e-3, true, 1e-4);
-        check(&points::<3>(14, 3000, 200.0), dof, 1e-3, true, 1e-4);
+        check(&points::<2>(14, 3000, 3e3), dof, 1e-3, 1e-4);
+        check(&points::<3>(14, 3000, 200.0), dof, 1e-3, 1e-4);
         for distance in [1.0, 4.5, 10.0] {
-            check(&lattice::<2>(55, distance), dof, 1e-3, true, 1e-3);
-            check(&lattice::<3>(15, distance), dof, 1e-3, true, 1e-3);
+            check(&lattice::<2>(55, distance), dof, 1e-3, 1e-3);
+            check(&lattice::<3>(15, distance), dof, 1e-3, 1e-3);
         }
     }
 }

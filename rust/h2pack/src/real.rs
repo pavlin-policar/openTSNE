@@ -47,8 +47,7 @@ pub(crate) trait Real:
     /// log(1 + x) and log(1 + x) - x for x >= 0, as in FreeBSD's `log1p`. The error is a few units
     /// in the last place, for the difference and a small x of its second-order term x² / 2.
     fn log1p_and_rest<S: Simd<Real = Self>>(self) -> (Self, Self);
-    /// The logarithm of 1 + x to the base 2 for x >= 0. The error is a few units in the last place
-    /// of the result or of 1, whichever is larger.
+    /// The logarithm of 1 + x to the base 2 for x >= 0. The error is a few units in the last place.
     fn log2_of_successor<S: Simd<Real = Self>>(self) -> Self;
     /// 2^x for x <= 0, and 0 where the result is below the normal numbers. The error is a
     /// few units in the last place.
@@ -128,8 +127,7 @@ macro_rules! real {
 
             #[inline(always)]
             fn log2_of_successor<S: Simd<Real = Self>>(self) -> Self {
-                // As in `reduced` and `log1p_and_rest`, but to the base 2. What rounding takes from a small x
-                // in 1 + x does not matter to a power of that
+                // As in `reduced` and `log1p_and_rest`, but to the base 2
                 const ONE: $bits = (1.0 as $real).to_bits();
                 const HALF_SQRT: $bits = $half_sqrt;
                 const MANTISSA: $bits = (1 << $digits) - 1;
@@ -138,7 +136,8 @@ macro_rules! real {
                 let bits = (1.0 + self).to_bits() + (ONE - HALF_SQRT);
                 let k = $real::from_bits((bits >> $digits) | WHOLE.to_bits()) - (WHOLE + $bias as $real);
                 let m = $real::from_bits((bits & MANTISSA) + HALF_SQRT);
-                let s = (m - 1.0) / (m + 1.0);
+                let f = if k == 0.0 { self } else { m - 1.0 };
+                let s = f / (2.0 + f);
                 let z = s * s;
                 let p = polynomial!(S, z, $($log * LOG2_E),*, 2.0 * LOG2_E);
                 mul_add::<S>(s, p, k)
@@ -225,6 +224,14 @@ mod tests {
             ("log1p", worst(spread(-18.0, largest), |x: T| x.log1p_and_rest::<P>().0, f64::ln_1p)),
             ("log1p near 1", worst(near_one(), log, f64::ln_1p)),
             ("log1p near 1", worst(near_one(), |x: T| x.log1p_and_rest::<P>().0, f64::ln_1p)),
+            (
+                "log2",
+                worst(
+                    spread(-18.0, largest),
+                    |x: T| x.log2_of_successor::<T::Baseline>(),
+                    |x| x.ln_1p() * std::f64::consts::LOG2_E,
+                ),
+            ),
             (
                 "power",
                 worst(

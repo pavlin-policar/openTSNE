@@ -83,7 +83,8 @@ pub struct Repulsion<const D: usize> {
     /// (1 / Z) Σ_ij q_ij (log(1 + x_ij) - x_ij / (1 + x_ij)) with x = r² / a, or 0 if it was
     /// not asked for
     pub dof_term: f64,
-    /// Whether the far field was compressed. Otherwise the sums ran over all pairs.
+    /// Whether boxes that lie apart acted on each other through their bases. Otherwise all sums
+    /// ran over pairs of points: all of them, or with a tree those that add anything.
     pub compressed: bool,
 }
 
@@ -157,7 +158,9 @@ fn add_repulsion<const D: usize>(
             add_forces(&tree, &bases, kernel, tolerance, with_dof, None, factor, out)?
         }
     };
-    Ok(Repulsion { force: Vec::new(), z, dof_term: m / z, compressed: true })
+    // The tree is the lowered one if that gave the sums
+    let compressed = !tree.far.is_empty();
+    Ok(Repulsion { force: Vec::new(), z, dof_term: m / z, compressed })
 }
 
 /// [`add_forces`] without bases of boxes of their own. With many degrees of freedom, the kernel
