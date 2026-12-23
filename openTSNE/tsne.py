@@ -2846,6 +2846,17 @@ class gradient_descent:
             dof_ = dof
             compute_dof_grad = False
 
+        # For the callbacks
+        objective = partial(
+            objective_function,
+            bh_params=bh_params,
+            fft_params=fft_params,
+            reference_embedding=reference_embedding,
+            n_jobs=n_jobs,
+            should_eval_error=False,
+            compute_dof_grad=compute_dof_grad,
+        )
+
         initial_iter = getattr(embedding, "optimization_iters_", 0) or 0
 
         # New points may start anywhere, but the interpolation is only valid on the
@@ -2914,15 +2925,7 @@ class gradient_descent:
                     dof_grad=dof_grad,
                     learning_rate=float(learning_rate_schedule[iteration]),
                     momentum=momentum,
-                    objective=partial(
-                        objective_function,
-                        bh_params=bh_params,
-                        fft_params=fft_params,
-                        reference_embedding=reference_embedding,
-                        n_jobs=n_jobs,
-                        should_eval_error=False,
-                        compute_dof_grad=compute_dof_grad,
-                    ),
+                    objective=objective,
                 )
                 # Continue only if all the callbacks say so
                 should_stop = any(bool(c(state)) for c in callbacks)
