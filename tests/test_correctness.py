@@ -90,6 +90,11 @@ class TestTSNECorrectness(unittest.TestCase):
         np.testing.assert_allclose(
             approximations.bh_errors, [s.error for s in states], rtol=1e-10
         )
+        # Below 1,000 points, H2 sums over all pairs
+        np.testing.assert_allclose(
+            approximations.h2_errors, approximations.exact_errors, rtol=1e-10
+        )
+        approximations.report()
 
     def test_iris(self):
         x, y = self.iris.data, self.iris.target

@@ -6,9 +6,10 @@ import multiprocessing
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import partial
 from time import time
 from types import SimpleNamespace
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from sklearn.base import BaseEstimator
@@ -101,6 +102,13 @@ class IterationState:
 
     momentum: Optional[float]
         The momentum of this iteration's update.
+
+    objective: Optional[Callable[..., GradientResult]]
+        The objective function with the parameters of this run, which may
+        differ from those the embedding was created with. Call it as
+        ``state.objective(state.embedding, P, dof=state.dof)``, with
+        ``should_eval_error=True`` for the KL divergence. Pickles of the state
+        leave it out.
     """
 
     iteration: int
@@ -112,6 +120,11 @@ class IterationState:
     dof_grad: float
     learning_rate: Optional[float] = None
     momentum: Optional[float] = None
+    objective: Optional[Callable[..., GradientResult]] = None
+
+    def __getstate__(self):
+        # Not every objective can be pickled
+        return {**self.__dict__, "objective": None}
 
 
 def _snapshot_embedding(embedding, dof, optimization_iters):
@@ -451,6 +464,12 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         indicates that no approximation is to be made and produces exact results
         also producing longer runtime.
 
+    h2_tol: float
+        Only used when ``negative_gradient_method="h2"``. The relative accuracy
+        to which the hierarchical matrix is compressed, between 0 and 1. Lower
+        values provide more accurate gradient estimations at the cost of
+        longer runtime.
+
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
         The number of interpolation points to use within each grid cell for
@@ -621,6 +640,12 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             tree approximation method. Typical values range from 0.2 to 0.8. The
             value 0 indicates that no approximation is to be made and produces
             exact results also producing longer runtime.
+
+        h2_tol: float
+            Only used when ``negative_gradient_method="h2"``. The relative accuracy
+            to which the hierarchical matrix is compressed, between 0 and 1. Lower
+            values provide more accurate gradient estimations at the cost of
+            longer runtime.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -1949,6 +1974,10 @@ class TSNE(BaseEstimator):
         self.random_state = random_state
         self.verbose = verbose
 
+    def __setstate__(self, state):
+        # Pickles from before H2 was added have no tolerance
+        super().__setstate__({"h2_tol": 1e-3, **state})
+
     def fit(self, X=None, affinities=None, initialization=None):
         """Fit a t-SNE embedding for a given data set.
 
@@ -2514,7 +2543,6 @@ class gradient_descent:
         min_num_intervals=50,
         ints_in_interval=1,
         max_num_intervals=1000,
-        h2_tol=1e-3,
         reference_embedding=None,
         n_jobs=1,
         use_callbacks=False,
@@ -2522,6 +2550,7 @@ class gradient_descent:
         callbacks_every_iters=50,
         eval_error_every_iter=50,
         verbose=False,
+        h2_tol=1e-3,
     ):
         """Perform batch gradient descent with momentum and gains.
 
@@ -2761,11 +2790,15 @@ class gradient_descent:
             "ints_in_interval": ints_in_interval,
             "max_num_intervals": max_num_intervals,
         }
-        h2_params = {"tolerance": h2_tol}
-        if reference_embedding is not None and objective_function is kl_divergence_h2:
-            h2_params["reference"] = _get_h2_reference(
-                reference_embedding, dof, h2_tol, n_jobs
-            )
+        # Only H2 gets its parameters: custom objectives may not accept others than
+        # those below
+        if objective_function is kl_divergence_h2:
+            h2_params = {"tolerance": h2_tol}
+            if reference_embedding is not None:
+                h2_params["reference"] = _get_h2_reference(
+                    reference_embedding, dof, h2_tol, n_jobs
+                )
+            objective_function = partial(objective_function, h2_params=h2_params)
 
         # Lie about the P values for bigger attraction forces: during the loop,
         # `P` holds the affinities multiplied by `current_exaggeration`. It is
@@ -2842,7 +2875,6 @@ class gradient_descent:
                 dof=dof_,
                 bh_params=bh_params,
                 fft_params=fft_params,
-                h2_params=h2_params,
                 reference_embedding=reference_embedding,
                 n_jobs=n_jobs,
                 should_eval_error=should_eval_error,
@@ -2882,6 +2914,15 @@ class gradient_descent:
                     dof_grad=dof_grad,
                     learning_rate=float(learning_rate_schedule[iteration]),
                     momentum=momentum,
+                    objective=partial(
+                        objective_function,
+                        bh_params=bh_params,
+                        fft_params=fft_params,
+                        reference_embedding=reference_embedding,
+                        n_jobs=n_jobs,
+                        should_eval_error=False,
+                        compute_dof_grad=compute_dof_grad,
+                    ),
                 )
                 # Continue only if all the callbacks say so
                 should_stop = any(bool(c(state)) for c in callbacks)
@@ -2961,7 +3002,6 @@ class gradient_descent:
             dof=dof_,
             bh_params=bh_params,
             fft_params=fft_params,
-            h2_params=h2_params,
             reference_embedding=reference_embedding,
             n_jobs=n_jobs,
             should_eval_error=True,

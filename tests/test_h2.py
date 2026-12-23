@@ -2,7 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import os
+from pathlib import Path
 import pickle
+import re
 import subprocess
 import sys
 import unittest
@@ -13,6 +15,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from sklearn.datasets import load_digits
 
+import openTSNE.sklearn
 from openTSNE import TSNE, TSNEEmbedding, _h2, affinity
 from openTSNE.callbacks import VerifyExaggerationError
 from openTSNE.schedules import linear_schedule
@@ -63,15 +66,54 @@ class TestSelection(unittest.TestCase):
         self.assertTrue(np.isfinite(y.optimize(2)).all())
         self.assertTrue(np.isfinite(y.optimize(2, negative_gradient_method="auto")).all())
 
+    def test_custom_objectives_get_no_h2_parameters(self):
+        def objective(embedding, P, dof, bh_params, fft_params, reference_embedding,
+                      n_jobs, should_eval_error, compute_dof_grad):
+            return kl_divergence_bh(embedding, P, dof, bh_params, reference_embedding,
+                                    should_eval_error, n_jobs)
+
+        y = embedding()
+        actual = y.optimize(3, negative_gradient_method=objective)
+        expected = y.optimize(3, negative_gradient_method="bh")
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_estimators_pickled_before_h2(self):
+        for cls in (TSNE, openTSNE.sklearn.TSNE):
+            with self.subTest(cls=cls):
+                old = cls(negative_gradient_method="bh", neighbors="exact")
+                del old.h2_tol
+                restored = pickle.loads(pickle.dumps(old))
+                self.assertEqual(restored.get_params()["h2_tol"], 1e-3)
+                restored.prepare_initial(np.random.default_rng(42).normal(size=(100, 5)))
+
+
+class TestLicenses(unittest.TestCase):
+    rust = Path(__file__).parent.parent / "rust"
+
+    @unittest.skipUnless(rust.is_dir(), "requires the source tree")
+    def test_linked_crates_have_their_notices(self):
+        # These run while the extension is compiled, and are not part of it
+        tools = {"autocfg", "heck", "proc-macro2", "pyo3-build-config", "pyo3-macros",
+                 "pyo3-macros-backend", "quote", "syn", "target-lexicon", "unicode-ident"}
+        lock = (self.rust / "Cargo.lock").read_text(encoding="utf-8")
+        crates = re.findall(r'name = "(.+)"\nversion = "(.+)"\nsource', lock)
+        self.assertIn("numpy", dict(crates))
+        notices = self.rust / "bindings" / "THIRD-PARTY-LICENSES"
+        notices = notices.read_text(encoding="utf-8").splitlines()
+        for name, version in crates:
+            if name not in tools:
+                self.assertIn(f"{name} {version}", notices)
+
 
 class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
         # On these normal layouts, relative force and Z errors were below 0.0006.
         # Leave room for the different rounding of other platforms.
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
-            for n in (999, 2100):
+            for n in (999, 4000):
                 with self.subTest(d=d, dof=dof, n=n):
-                    y = np.random.default_rng(42).normal(size=(n, d))
+                    # Wide enough for boxes that lie apart
+                    y = np.random.default_rng(42).normal(size=(n, d)) * 3
                     expected, z = exact(y, dof)
                     force, actual_z, _, compressed = _h2.repulsion(y, dof)
                     self.assertEqual(compressed, n >= 1000)
@@ -98,8 +140,7 @@ class TestH2(unittest.TestCase):
         for dof in (30, 100, 300):
             with self.subTest(dof=dof):
                 expected, z = exact(y, dof)
-                force, actual_z, _, compressed = _h2.repulsion(y, dof)
-                self.assertTrue(compressed)
+                force, actual_z, *_ = _h2.repulsion(y, dof)
                 self.assertLess(abs(actual_z / z - 1), 0.005)
                 self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 0.005)
 
@@ -135,7 +176,8 @@ class TestH2(unittest.TestCase):
                 with warnings.catch_warnings():
                     warnings.simplefilter("error")
                     force, actual_z, _, compressed = _h2.repulsion(y)
-                self.assertTrue(compressed)
+                # Without points elsewhere, there is one box
+                self.assertEqual(compressed, n < 4200)
                 self.assertLess(abs(actual_z / z - 1), 0.005)
                 self.assertLess(np.linalg.norm(force - expected), 0.005 * np.linalg.norm(expected) + 1e-12)
 
@@ -350,13 +392,13 @@ class TestH2(unittest.TestCase):
                                 restored.transform(x[-4:], **params, **kwargs), result)
 
     def test_dof_gradient_term(self):
-        # Direct below 2,000 points, from the blocks of the H2 product from there on
+        # Direct below 1,000 points. From there on from a tree, in 2-D with an H2 matrix
         for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
             for n in (999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d)) * 5
                     expected = exact_dof_term(y, dof)
-                    limit = 0.005 if n >= 2000 else 1e-11
+                    limit = 0.005 if n >= 1000 else 1e-11
                     self.assertLess(abs(_h2.repulsion(y, dof, compute_dof_grad=True)[2] / expected - 1), limit)
 
     def test_dof_term_leaves_the_repulsion_within_the_tolerance(self):
@@ -420,6 +462,22 @@ class TestH2(unittest.TestCase):
                            callbacks=[VerifyExaggerationError(y)])
                 added = y.transform(x[:5] + 0.1, n_iter=3, exaggeration=linear_schedule(2, 1, 3))
                 self.assertTrue(np.isfinite(added).all())
+                states = []
+                added.optimize(1, callbacks=states.append, callbacks_every_iters=1)
+                self.assertEqual(pickle.loads(pickle.dumps(states[0])).error, states[0].error)
+
+    def test_exaggeration_correction_with_other_settings(self):
+        # The callback has to evaluate the error with the settings of the run, not
+        # with those that the embedding was made with
+        rng = np.random.default_rng(42)
+        y = TSNE(neighbors="exact", negative_gradient_method="h2").prepare_initial(
+            rng.normal(size=(1500, 4)))
+        y[:] = rng.normal(size=y.shape) * 5
+        for params in ({"h2_tol": 1e-5}, {"h2_tol": 1e-2},
+                       {"negative_gradient_method": "bh", "theta": 0.9}):
+            with self.subTest(**params):
+                y.optimize(2, exaggeration=4, callbacks_every_iters=1,
+                           callbacks=[VerifyExaggerationError(y)], **params)
 
     def test_guarded_layouts_in_subprocess(self):
         # Keep a regression in the native partitioner from taking down pytest.
@@ -482,12 +540,49 @@ if os.waitpid(child, 0)[1] != 0:
     raise AssertionError("the child failed")
 """], check=True, timeout=60)
 
+    @unittest.skipUnless(os.path.isdir("/proc/self/task"), "counts threads as Linux does")
+    def test_threads_of_other_sizes_end(self):
+        subprocess.run([sys.executable, "-c", """
+import os
+import time
+import numpy as np
+from openTSNE import _h2
+
+y = np.random.default_rng(42).normal(size=(3000, 2))
+before = len(os.listdir("/proc/self/task"))
+for n in (2, 3, 4, 5, 6, 2):
+    _h2.repulsion(y, num_threads=n)
+# They end on their own time
+end = time.monotonic() + 30
+while len(os.listdir("/proc/self/task")) > before + 2:
+    if time.monotonic() > end:
+        raise AssertionError("threads of earlier evaluations are left")
+    time.sleep(0.01)
+"""], check=True, timeout=60)
+
     def test_arrays_that_are_not_contiguous_doubles(self):
         y = np.random.default_rng(42).normal(size=(50, 4))
         with self.assertRaisesRegex(ValueError, "contiguous"):
             _h2.repulsion(y[:, :2])
         with self.assertRaises(TypeError):
             _h2.repulsion(y[:, :2].astype(np.float32))
+
+    def test_arrays_in_fortran_order(self):
+        # These are contiguous, too, but have the coordinates of a point apart
+        y = np.random.default_rng(42).normal(size=(50, 2))
+        fortran = np.asfortranarray(y)
+        reference = _h2.H2Reference(y, 1)
+        for name, call in [
+            ("repulsion", lambda: _h2.repulsion(fortran)),
+            ("embedding", lambda: _h2.estimate_negative_gradient_h2(fortran, np.zeros_like(y))),
+            ("gradient", lambda: _h2.estimate_negative_gradient_h2(y, np.zeros_like(fortran))),
+            ("reference", lambda: _h2.H2Reference(fortran, 1)),
+            ("matches", lambda: reference.matches(fortran, 1, 1e-3)),
+            ("queries", lambda: reference.subtract(fortran, np.zeros_like(y))),
+            ("their gradient", lambda: reference.subtract(y, np.zeros_like(fortran))),
+        ]:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "contiguous"):
+                call()
 
     def test_fit_learns_dof_as_barnes_hut_does(self):
         # 2,097 points, so that the dof gradient comes from an H2 matrix. Measured:

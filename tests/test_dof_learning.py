@@ -309,7 +309,7 @@ class TestKLDivergenceFFTReturnType(_ObjectiveFnMixin, unittest.TestCase):
 
 
 class TestKLDivergenceH2ReturnType(_ObjectiveFnMixin, unittest.TestCase):
-    """Below 2,000 points H2 sums over all pairs, so these check the plumbing of
+    """Below 1,000 points H2 sums over all pairs, so these check the plumbing of
     kl_divergence_h2 against exact values; tests/test_h2.py covers the H2 matrix."""
 
     h2_params = {"tolerance": 1e-3}

@@ -1,5 +1,4 @@
 import logging
-from functools import partial
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -45,49 +44,11 @@ class VerifyExaggerationError(Callback):
         self.P = self.embedding.affinities.P.copy()
 
     def __call__(self, state: IterationState):
-        params = self.embedding.gradient_descent_params
-        method = params["negative_gradient_method"]
-        if method == "auto":
-            # Mirrors the size threshold the optimizer uses for "auto"
-            method = "bh" if state.embedding.shape[0] < 10_000 else "fft"
-
-        if method in {"fft", "FFT", "interpolation"}:
-            f = partial(
-                kl_divergence.kl_divergence_approx_fft,
-                n_interpolation_points=params["n_interpolation_points"],
-                min_num_intervals=params["min_num_intervals"],
-                ints_in_interval=params["ints_in_interval"],
-                max_num_intervals=params.get("max_num_intervals", 1000),
-                dof=state.dof,
-            )
-        elif method in {"bh", "BH", "barnes-hut"}:
-            f = partial(
-                kl_divergence.kl_divergence_approx_bh,
-                theta=params["theta"],
-                dof=state.dof,
-            )
-        elif method in {"h2", "H2"}:
-            def f(indices, indptr, data, embedding):
-                P = csr_matrix((data, indices, indptr), shape=(len(embedding),) * 2)
-                return kl_divergence_h2(
-                    embedding,
-                    P,
-                    dof=state.dof,
-                    h2_params={"tolerance": params.get("h2_tol", 1e-3)},
-                    should_eval_error=True,
-                    # With the dof gradient, H2 matrices have other bases, and
-                    # sums differ within the tolerance
-                    compute_dof_grad=state.dof_grad != 0,
-                ).error
-        else:
-            raise ValueError(
-                "`VerifyExaggerationError` supports only the built-in negative "
-                "gradient methods; got %r." % (method,)
-            )
-
-        P = self.P
-
-        true_error = f(P.indices, P.indptr, P.data, state.embedding)
+        # With the parameters of this run, and with the dof gradient where the run
+        # has it: H2 may then sum in another way, within its tolerance
+        true_error = state.objective(
+            state.embedding, self.P, dof=state.dof, should_eval_error=True
+        ).error
         if abs(true_error - state.error) > 1e-8:
             raise RuntimeError("Correction term is wrong.")
         else:
@@ -106,6 +67,7 @@ class ErrorApproximations(Callback):
         self.exact_errors = []
         self.bh_errors = []
         self.fft_errors = []
+        self.h2_errors = []
 
     def __call__(self, state: IterationState):
         embedding = state.embedding
@@ -118,6 +80,13 @@ class ErrorApproximations(Callback):
         fft_error = kl_divergence.kl_divergence_approx_fft(
             self.P.indices, self.P.indptr, self.P.data, embedding, dof=state.dof
         )
+
+        # H2 has no 1-D embeddings
+        if embedding.shape[1] > 1:
+            h2_error = kl_divergence_h2(
+                embedding, self.P, state.dof, {"tolerance": 1e-3}, should_eval_error=True
+            ).error
+            self.h2_errors.append(h2_error)
 
         self.exact_errors.append(exact_error)
         self.bh_errors.append(bh_error)
@@ -139,3 +108,7 @@ class ErrorApproximations(Callback):
             "Interpolation: mean difference %.4f (±%.4f)"
             % (np.mean(fft_diff), np.std(fft_diff))
         )
+
+        if self.h2_errors:
+            h2_diff = np.array(self.h2_errors) - exact_errors
+            print("H2: mean difference %.4f (±%.4f)" % (np.mean(h2_diff), np.std(h2_diff)))
