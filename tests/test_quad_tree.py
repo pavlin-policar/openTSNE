@@ -175,8 +175,8 @@ class TestBarnesHutAgainstAllPairs(unittest.TestCase):
             with self.subTest(**params):
                 expected, _ = self.all_pairs(y, dof)
                 gradient, sum_q = self.bh(y, dof)
-                # The gradient is the negative of the force, divided by sum_q + EPSILON
-                actual = -gradient * (sum_q + np.finfo(float).eps)
+                # The gradient is the negative of the force, divided by sum_q
+                actual = -gradient * sum_q
                 error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
                 self.assertLess(error, 1e-10)
 

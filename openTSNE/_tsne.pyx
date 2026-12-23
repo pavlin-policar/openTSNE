@@ -10,6 +10,7 @@ import numpy as np
 import threading
 from cython.parallel import prange, parallel
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from libc.float cimport DBL_MIN
 from libc.stdlib cimport malloc, free
 
 from .quad_tree cimport QuadTree, Node, is_close
@@ -17,6 +18,11 @@ from ._matrix_mul.matrix_mul cimport matrix_multiply_fft_1d, matrix_multiply_fft
 
 
 cdef double EPSILON = np.finfo(np.float64).eps
+
+# The least normalization that the FFT gradients divide by. Their sums of q_{ij}
+# are convolutions over a grid, with an absolute rounding error of about this
+# size or more, whatever the sum: what is below it is noise, of either sign.
+cdef double FFT_MIN_NORMALIZATION = EPSILON
 
 
 cpdef int next_smooth_size(int n):
@@ -54,6 +60,7 @@ cdef Py_ssize_t _box_limit(object max_num_intervals) except -1:
 cdef extern from "math.h":
     double sqrt(double x) nogil
     double log(double x) nogil
+    double log1p(double x) nogil
     double pow(double x, double y) nogil
     double exp(double x) nogil
     double fabs(double x) nogil
@@ -181,6 +188,30 @@ cpdef tuple compute_gaussian_perplexity(
     return P, tau, converged
 
 
+cdef double kl_pair_term(double p_ij, double sq_dist, double dof) noexcept nogil:
+    """p_ij * log(p_ij / q_ij), with q_ij = (1 + sq_dist / dof) ** -dof unnormalized.
+
+    q_ij itself is never formed: at high dof it underflows for distant points,
+    while its logarithm is an ordinary number.
+    """
+    if p_ij == 0:
+        return 0
+    if dof == 1:
+        return p_ij * log(p_ij * (1 + sq_dist))
+    return p_ij * (log(p_ij) + dof * log1p(sq_dist / dof))
+
+
+cpdef double log_normalization(double sum_Q) noexcept nogil:
+    """The logarithm of the normalization, for the KL divergence.
+
+    Where every q_{ij} underflows, the sum is only known to be below the
+    smallest normal number. The logarithm of that number is returned then,
+    which makes the KL divergence an upper bound rather than minus infinity.
+    """
+    # Not `fmax`, which would hide a nan
+    return log(DBL_MIN if sum_Q < DBL_MIN else sum_Q)
+
+
 # The attractive forces. `estimate_positive_gradient_nn` dispatches to one of
 # the functions below, each of which adds sum_j p_ij q_ij (y_i - y_j) to every
 # point's gradient with q_ij left unnormalized; the caller normalizes once
@@ -271,11 +302,7 @@ cdef void _positive_gradient_1d(
 
             if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                 sum_P_i = sum_P_i + p_ij
-                if dof != 1:
-                    # Now we need to do the exp by dof
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
-                else:
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                kl_divergence_i = kl_divergence_i + kl_pair_term(p_ij, d_ij, dof)
 
         grad[i] += grad_0
         if _positive_gradient_mode is not _Plain:
@@ -339,11 +366,7 @@ cdef void _positive_gradient_2d(
 
             if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                 sum_P_i = sum_P_i + p_ij
-                if dof != 1:
-                    # Now we need to do the exp by dof
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
-                else:
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                kl_divergence_i = kl_divergence_i + kl_pair_term(p_ij, d_ij, dof)
 
         grad[2 * i] += grad_0
         grad[2 * i + 1] += grad_1
@@ -412,11 +435,7 @@ cdef void _positive_gradient_3d(
 
             if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                 sum_P_i = sum_P_i + p_ij
-                if dof != 1:
-                    # Now we need to do the exp by dof
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
-                else:
-                    kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                kl_divergence_i = kl_divergence_i + kl_pair_term(p_ij, d_ij, dof)
 
         grad[3 * i] += grad_0
         grad[3 * i + 1] += grad_1
@@ -491,11 +510,7 @@ cdef int _positive_gradient_nd(
 
                 if _positive_gradient_mode is _Error or _positive_gradient_mode is _Both:
                     sum_P_i = sum_P_i + p_ij
-                    if dof != 1:
-                        # Now we need to do the exp by dof
-                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (pow(q_ij, dof) + EPSILON)) + EPSILON)
-                    else:
-                        kl_divergence_i = kl_divergence_i + p_ij * log((p_ij / (q_ij + EPSILON)) + EPSILON)
+                    kl_divergence_i = kl_divergence_i + kl_pair_term(p_ij, d_ij, dof)
 
             if _positive_gradient_mode is not _Plain:
                 row_terms[3 * i] = sum_P_i
@@ -640,10 +655,14 @@ cpdef tuple estimate_negative_gradient_bh(
     such, this must be run before estimating the positive gradients, since
     the negative gradient must be normalized at the end with the sum of
     q_{ij}s.
+
+    The q_{ij}s are summed directly, so even a tiny sum has all of its digits
+    and is divided by as it is. Only where the q_{ij}s underflow is the
+    direction of the repulsion lost, and the repulsion is set to zero.
     """
     cdef:
         Py_ssize_t i, j, num_points = embedding.shape[0]
-        double sum_Q = 0.0
+        double sum_Q = 0.0, normalization
         double alpha_grad_neg = 0.0
         double[::1] sum_Qi = np.zeros(num_points, dtype=float)
         double[::1] alpha_grad_neg_i = np.zeros(num_points, dtype=float)
@@ -670,20 +689,25 @@ cpdef tuple estimate_negative_gradient_bh(
     for i in range(num_points):
         sum_Q += sum_Qi[i]
 
-    # Normalize q_{ij}s
+    # Normalize q_{ij}s. Subnormal sums count as underflow too: they have lost
+    # digits, and the reciprocal that the compiler may multiply by overflows
     for i in range(gradient.shape[0]):
+        normalization = sum_Q if pairwise_normalization else sum_Qi[i]
         for j in range(gradient.shape[1]):
-            if pairwise_normalization:
-                gradient[i, j] /= sum_Q + EPSILON
+            if normalization < DBL_MIN:
+                gradient[i, j] = 0
             else:
-                gradient[i, j] /= sum_Qi[i] + EPSILON
+                gradient[i, j] /= normalization
 
     # The dof gradient is only computed for self-embeddings, whose q_{ij}s
     # share the single normalization sum_Q
     if compute_dof_grad:
         for i in range(num_points):
             alpha_grad_neg += alpha_grad_neg_i[i]
-        alpha_grad_neg /= sum_Q + EPSILON
+        if sum_Q < DBL_MIN:
+            alpha_grad_neg = 0
+        else:
+            alpha_grad_neg /= sum_Q
     return sum_Q, alpha_grad_neg
 
 
@@ -1318,7 +1342,9 @@ cpdef tuple estimate_negative_gradient_fft_1d(
     Returns
     -------
     sum_Q : double
-        The sum of all q_{ij} values.
+        The sum of all q_{ij} values, at least ``FFT_MIN_NORMALIZATION``. If the
+        interpolated sum is below that, it has no correct digits, and the
+        repulsion and ``alpha_grad_neg`` are zero.
     alpha_grad_neg : double
         The negative term of the gradient with respect to alpha, i.e.
         (1/Z) sum_ij k(d_ij) g(d_ij). Zero unless ``compute_dof_grad`` is set.
@@ -1459,18 +1485,22 @@ cpdef tuple estimate_negative_gradient_fft_1d(
                      2 * embedding[i] * phi[i, 1] + \
                      phi[i, 2]
 
+    # With the self-interactions go most of the digits of a sparse embedding's
+    # sum. What is left can be negative, and says nothing about the forces then
     sum_Q -= n_samples
+    if sum_Q < FFT_MIN_NORMALIZATION:
+        return FFT_MIN_NORMALIZATION, 0.0
 
     # The negative dof-gradient term shares the normalization Z = sum_Q. The
     # M kernel vanishes at zero distance, so unlike sum_Q it needs no
     # self-interaction correction.
     cdef double alpha_grad_neg = 0
     if compute_dof_grad:
-        alpha_grad_neg = dof_grad_neg_unnormalized / (sum_Q + EPSILON)
+        alpha_grad_neg = dof_grad_neg_unnormalized / sum_Q
 
     # The phis used here are not affected if dof != 1
     for i in range(n_samples):
-        gradient[i] -= (embedding[i] * phi[i, 0] - phi[i, 1]) / (sum_Q + EPSILON)
+        gradient[i] -= (embedding[i] * phi[i, 0] - phi[i, 1]) / sum_Q
 
     return sum_Q, alpha_grad_neg
 
@@ -1674,11 +1704,16 @@ cpdef double estimate_negative_gradient_fft_1d_with_grid(
     for i in range(n_samples):
         sum_Q += sum_Qi[i]
 
-    # The phis used here are not affected if dof != 1
+    # The phis used here are not affected if dof != 1. A point whose
+    # normalization has no correct digits gets no repulsion. At high dof, the
+    # interpolation error can make larger ones negative, but it does the same to
+    # the force, and their ratio remains usable
     for i in range(n_samples):
-        gradient[i] -= (embedding[i] * phi[i, 0] - phi[i, 1]) / (sum_Qi[i] + EPSILON)
+        if fabs(sum_Qi[i]) < FFT_MIN_NORMALIZATION:
+            continue
+        gradient[i] -= (embedding[i] * phi[i, 0] - phi[i, 1]) / sum_Qi[i]
 
-    return sum_Q
+    return FFT_MIN_NORMALIZATION if sum_Q < FFT_MIN_NORMALIZATION else sum_Q
 
 
 cdef inline void _kernel_rows_2d(
@@ -1806,7 +1841,9 @@ cpdef tuple estimate_negative_gradient_fft_2d(
     Returns
     -------
     sum_Q : double
-        The sum of all q_{ij} values.
+        The sum of all q_{ij} values, at least ``FFT_MIN_NORMALIZATION``. If the
+        interpolated sum is below that, it has no correct digits, and the
+        repulsion and ``alpha_grad_neg`` are zero.
     alpha_grad_neg : double
         The negative term of the gradient with respect to alpha, i.e.
         (1/Z) sum_ij k(d_ij) g(d_ij). Zero unless ``compute_dof_grad`` is set.
@@ -1986,19 +2023,23 @@ cpdef tuple estimate_negative_gradient_fft_2d(
                      2 * (y1 * phi[i, 1] + y2 * phi[i, 2]) + \
                      phi[i, 3]
 
+    # With the self-interactions go most of the digits of a sparse embedding's
+    # sum. What is left can be negative, and says nothing about the forces then
     sum_Q -= n_samples
+    if sum_Q < FFT_MIN_NORMALIZATION:
+        return FFT_MIN_NORMALIZATION, 0.0
 
     # The negative dof-gradient term shares the normalization Z = sum_Q. The
     # M kernel vanishes at zero distance, so unlike sum_Q it needs no
     # self-interaction correction.
     cdef double alpha_grad_neg = 0
     if compute_dof_grad:
-        alpha_grad_neg = dof_grad_neg_unnormalized / (sum_Q + EPSILON)
+        alpha_grad_neg = dof_grad_neg_unnormalized / sum_Q
 
     # The phis used here are not affected if dof != 1
     for i in range(n_samples):
-        gradient[i, 0] -= (embedding[i, 0] * phi[i, 0] - phi[i, 1]) / (sum_Q + EPSILON)
-        gradient[i, 1] -= (embedding[i, 1] * phi[i, 0] - phi[i, 2]) / (sum_Q + EPSILON)
+        gradient[i, 0] -= (embedding[i, 0] * phi[i, 0] - phi[i, 1]) / sum_Q
+        gradient[i, 1] -= (embedding[i, 1] * phi[i, 0] - phi[i, 2]) / sum_Q
 
     return sum_Q, alpha_grad_neg
 
@@ -2255,9 +2296,14 @@ cpdef double estimate_negative_gradient_fft_2d_with_grid(
     for i in range(n_samples):
         sum_Q += sum_Qi[i]
 
-    # The phis used here are not affected if dof != 1
+    # The phis used here are not affected if dof != 1. A point whose
+    # normalization has no correct digits gets no repulsion. At high dof, the
+    # interpolation error can make larger ones negative, but it does the same to
+    # the force, and their ratio remains usable
     for i in range(n_samples):
-        gradient[i, 0] -= (embedding[i, 0] * phi[i, 0] - phi[i, 1]) / (sum_Qi[i] + EPSILON)
-        gradient[i, 1] -= (embedding[i, 1] * phi[i, 0] - phi[i, 2]) / (sum_Qi[i] + EPSILON)
+        if fabs(sum_Qi[i]) < FFT_MIN_NORMALIZATION:
+            continue
+        gradient[i, 0] -= (embedding[i, 0] * phi[i, 0] - phi[i, 1]) / sum_Qi[i]
+        gradient[i, 1] -= (embedding[i, 1] * phi[i, 0] - phi[i, 2]) / sum_Qi[i]
 
-    return sum_Q
+    return FFT_MIN_NORMALIZATION if sum_Q < FFT_MIN_NORMALIZATION else sum_Q
