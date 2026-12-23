@@ -5,7 +5,7 @@ import logging
 import multiprocessing
 import warnings
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from time import time
 from types import SimpleNamespace
@@ -107,8 +107,11 @@ class IterationState:
         The objective function with the parameters of this run, which may
         differ from those the embedding was created with. Call it as
         ``state.objective(state.embedding, P, dof=state.dof)``, with
-        ``should_eval_error=True`` for the KL divergence. Pickles of the state
-        leave it out.
+        ``should_eval_error=True`` for the KL divergence. When adding new
+        points, it evaluates against the reference embedding as it is at the
+        time of the call. The FFT method raises a ``ValueError`` there if the
+        reference has moved or if ``dof`` is not that of the run. Pickles and
+        deep copies of the state leave the objective out.
     """
 
     iteration: int
@@ -125,6 +128,9 @@ class IterationState:
     def __getstate__(self):
         # Not every objective can be pickled
         return {**self.__dict__, "objective": None}
+
+    def __copy__(self):
+        return replace(self)
 
 
 def _snapshot_embedding(embedding, dof, optimization_iters):
@@ -273,9 +279,13 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
     elif negative_gradient_method in {"fft", "FFT", "interpolation"}:
         negative_gradient_method = kl_divergence_fft
     elif negative_gradient_method in {"h2", "H2"}:
-        # Check the dimension and tolerance before the optimization starts and
-        # exaggerates P
-        _h2.check_settings(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
+        # Raise for invalid settings before the optimization starts
+        dof = optim_params.get("dof", 1)
+        _h2.check_settings(
+            embedding.shape[1],
+            optim_params.get("h2_tol", 1e-3),
+            None if isinstance(dof, str) else dof,
+        )
         negative_gradient_method = kl_divergence_h2
     else:
         raise ValueError(
@@ -468,7 +478,8 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         Only used when ``negative_gradient_method="h2"``. The relative accuracy
         to which the hierarchical matrix is compressed, between 0 and 1. Lower
         values provide more accurate gradient estimations at the cost of
-        longer runtime.
+        longer runtime. It is not a bound on the error of the gradient, which
+        at the default 0.001 is a few tenths of a percent.
 
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
@@ -645,7 +656,8 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             Only used when ``negative_gradient_method="h2"``. The relative accuracy
             to which the hierarchical matrix is compressed, between 0 and 1. Lower
             values provide more accurate gradient estimations at the cost of
-            longer runtime.
+            longer runtime. It is not a bound on the error of the gradient, which
+            at the default 0.001 is a few tenths of a percent.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -2436,6 +2448,37 @@ def kl_divergence_fft(
     )
 
 
+def _kl_divergence_fft_of_run(embedding, P, dof, reference_embedding, **kwargs):
+    """``kl_divergence_fft`` for the callbacks of a run that adds new points. The
+    grid of the reference is that of the run, so it has the repulsion for no other
+    dof, and only until the reference points move."""
+    if (
+        reference_embedding.interp_dof != dof
+        or reference_embedding.interp_positions_hash
+        != reference_embedding._positions_hash()
+    ):
+        raise ValueError(
+            "The interpolation grid of the reference embedding was built for other "
+            "coordinates or another `dof`."
+        )
+    return kl_divergence_fft(
+        embedding, P, dof, reference_embedding=reference_embedding, **kwargs
+    )
+
+
+def _accepts_h2_params(objective_function):
+    """Whether a custom objective takes ``h2_params``, by name or among any others."""
+    if objective_function in (kl_divergence_bh, kl_divergence_fft):
+        return False
+    try:
+        parameters = inspect.signature(objective_function).parameters
+    except (TypeError, ValueError):
+        return False
+    return "h2_params" in parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+
+
 def _get_h2_reference(reference_embedding, dof, tolerance, n_jobs):
     """The H2 tree of a reference embedding, kept on the embedding and built
     again only if its coordinates, the dof or the tolerance have changed."""
@@ -2476,10 +2519,12 @@ def kl_divergence_h2(
     else:
         if P.shape != (len(embedding), len(reference_embedding)):
             raise ValueError("Expected one affinity per query and reference point pair.")
+        # An optimization brings its own, which it has checked once. Otherwise, the
+        # coordinates and the dof have to be those of the attraction below
         reference = h2_params.get("reference")
         if reference is None:
-            reference = _h2.H2Reference(
-                reference_embedding, dof, num_threads=n_jobs, **h2_params
+            reference = _get_h2_reference(
+                reference_embedding, dof, h2_params["tolerance"], n_jobs
             )
         sum_Q = reference.subtract(embedding, gradient, n_jobs)
         alpha_grad_neg = 0.0
@@ -2791,15 +2836,25 @@ class gradient_descent:
             "ints_in_interval": ints_in_interval,
             "max_num_intervals": max_num_intervals,
         }
-        # Only H2 gets its parameters: custom objectives may not accept others than
-        # those below
+        # The callbacks may keep theirs, and call it after the reference has changed
+        # or with another dof
+        callback_objective = objective_function
         if objective_function is kl_divergence_h2:
             h2_params = {"tolerance": h2_tol}
+            callback_objective = partial(objective_function, h2_params=h2_params)
             if reference_embedding is not None:
-                h2_params["reference"] = _get_h2_reference(
-                    reference_embedding, dof, h2_tol, n_jobs
-                )
+                reference = _get_h2_reference(reference_embedding, dof, h2_tol, n_jobs)
+                h2_params = {**h2_params, "reference": reference}
             objective_function = partial(objective_function, h2_params=h2_params)
+        elif _accepts_h2_params(objective_function):
+            # Around the H2 objective, perhaps. Other custom objectives may not accept
+            # any parameters than those below
+            objective_function = partial(
+                objective_function, h2_params={"tolerance": h2_tol}
+            )
+            callback_objective = objective_function
+        elif objective_function is kl_divergence_fft and reference_embedding is not None:
+            callback_objective = _kl_divergence_fft_of_run
 
         # Lie about the P values for bigger attraction forces: during the loop,
         # `P` holds the affinities multiplied by `current_exaggeration`. It is
@@ -2847,9 +2902,8 @@ class gradient_descent:
             dof_ = dof
             compute_dof_grad = False
 
-        # For the callbacks
         objective = partial(
-            objective_function,
+            callback_objective,
             bh_params=bh_params,
             fft_params=fft_params,
             reference_embedding=reference_embedding,
@@ -3010,7 +3064,9 @@ class gradient_descent:
             reference_embedding=reference_embedding,
             n_jobs=n_jobs,
             should_eval_error=True,
-            compute_dof_grad=False,
+            # As in the loop: H2 sums in another way with it, within its tolerance, and
+            # the error should not jump where an optimization is continued
+            compute_dof_grad=compute_dof_grad,
         )
 
         return result.error, embedding

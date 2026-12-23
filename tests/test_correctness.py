@@ -96,6 +96,22 @@ class TestTSNECorrectness(unittest.TestCase):
         )
         approximations.report()
 
+    def test_error_approximations_of_every_dimension(self):
+        for d in (1, 2, 3):
+            with self.subTest(d=d):
+                tsne = TSNE(n_components=d, early_exaggeration_iter=0, n_iter=5,
+                            initialization="random", negative_gradient_method="bh")
+                embedding = tsne.fit(self.x)
+                approximations = ErrorApproximations(embedding.affinities.P)
+                embedding.optimize(2, callbacks=approximations, callbacks_every_iters=1,
+                                   inplace=True)
+                self.assertEqual(len(approximations.fft_errors), 2 if d < 3 else 0)
+                self.assertEqual(len(approximations.h2_errors), 2 if d > 1 else 0)
+                for errors in (approximations.fft_errors, approximations.h2_errors):
+                    if errors:
+                        np.testing.assert_allclose(errors, approximations.exact_errors, rtol=0.05)
+                approximations.report()
+
     def test_iris(self):
         x, y = self.iris.data, self.iris.target
 

@@ -16,7 +16,7 @@ from scipy.sparse import csr_matrix
 from sklearn.datasets import load_digits
 
 import openTSNE.sklearn
-from openTSNE import TSNE, TSNEEmbedding, _h2, affinity
+from openTSNE import PartialTSNEEmbedding, TSNE, TSNEEmbedding, _h2, affinity
 from openTSNE.callbacks import VerifyExaggerationError
 from openTSNE.schedules import linear_schedule
 from openTSNE.tsne import kl_divergence_bh, kl_divergence_h2
@@ -76,6 +76,35 @@ class TestSelection(unittest.TestCase):
         actual = y.optimize(3, negative_gradient_method=objective)
         expected = y.optimize(3, negative_gradient_method="bh")
         np.testing.assert_array_equal(actual, expected)
+
+    def test_wrapped_objectives(self):
+        def forward(*args, **kwargs):
+            return kl_divergence_h2(*args, **kwargs)
+
+        def by_name(embedding, P, dof, h2_params, **kwargs):
+            seen.append(h2_params)
+            return kl_divergence_h2(embedding, P, dof, h2_params, **kwargs)
+
+        seen = []
+        y = embedding(n=1200)
+        P = csr_matrix(np.random.default_rng(2).random((20, 1200)))
+        P /= P.sum()
+        new = PartialTSNEEmbedding(np.random.default_rng(1).normal(size=(20, 2)), y, P)
+        for start, params in ((y, {}), (new, {"learning_rate": 0.1})):
+            params["h2_tol"] = 1e-4
+            expected = start.optimize(3, negative_gradient_method="h2", **params)
+            for objective in (forward, by_name):
+                actual = start.optimize(3, negative_gradient_method=objective, **params)
+                np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(seen[0], {"tolerance": 1e-4})
+
+    def test_error_where_an_optimization_continues(self):
+        for d in (2, 3):
+            with self.subTest(d=d):
+                y = embedding(n=1200, d=d).optimize(3, dof="auto")
+                states = []
+                y.optimize(1, dof="auto", callbacks=[states.append], callbacks_every_iters=1)
+                self.assertEqual(states[0].error, y.kl_divergence_)
 
     def test_estimators_pickled_before_h2(self):
         for cls in (TSNE, openTSNE.sklearn.TSNE):
@@ -165,6 +194,31 @@ class TestH2(unittest.TestCase):
                     error = np.linalg.norm(force[group] - expected[group])
                     self.assertLess(error / np.linalg.norm(expected[group]), 0.005)
 
+    def test_close_points_in_a_large_leaf(self):
+        # Single precision has no digits for the distance of the last two points
+        # relative to the box around them, and most of the force is between them
+        grid = np.stack(np.meshgrid(np.arange(33), np.arange(33)), -1).reshape(-1, 2)
+        for far in (1e3, 1e5):
+            y = np.vstack([grid[:998] * 30.0, [[far, far], [far + 0.001, far]]])
+            expected, z = exact(y)
+            for tolerance in (1e-3, 1e-5):
+                with self.subTest(far=far, tolerance=tolerance):
+                    force, actual_z, *_ = _h2.repulsion(y, tolerance=tolerance)
+                    self.assertLess(abs(actual_z / z - 1), tolerance)
+                    error = np.linalg.norm(force - expected)
+                    self.assertLess(error / np.linalg.norm(expected), 2 * tolerance)
+
+        # Nor has double precision, in coordinates relative to the center
+        grid = np.stack(np.meshgrid(np.arange(46), np.arange(46)), -1).reshape(-1, 2)
+        y = np.vstack([grid[:2098] * 30.0 + 1e9, [[0, 0], [1e-8, 0]]])
+        for spacing in (1.0, 1e3):
+            coords = np.vstack([(y[:-2] - 1e9) * spacing + 1e9, y[-2:]])
+            expected, z = exact(coords)
+            for dof_grad in (False, True):
+                force, actual_z, *_ = _h2.repulsion(coords, compute_dof_grad=dof_grad)
+                self.assertLess(abs(actual_z / z - 1), 1e-3)
+                self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), 1e-3)
+
     def test_many_points_in_one_place(self):
         # These take neither a sum over all pairs nor a warning
         for n, spread in [(2049, 0), (4000, 0), (4200, 0), (4000, 1e-9)]:
@@ -213,9 +267,23 @@ class TestH2(unittest.TestCase):
         for d in (1, 4):
             with self.assertRaisesRegex(ValueError, "2-D or 3-D"):
                 embedding(d=d).optimize(1)
-        for dof in (0, -1, np.nan, np.inf):
-            with self.assertRaises(ValueError):
-                _h2.repulsion(np.zeros((8, 2)), dof)
+        for dof in (0, -1, np.nan, np.inf, 1e-315, 1e-11, 1e16, 1e308):
+            for n in (8, 1000):
+                with self.assertRaisesRegex(ValueError, "degrees of freedom"):
+                    _h2.repulsion(np.zeros((n, 2)), dof)
+        for tolerance in (0, -1, 1, np.nan, 1e-15, 1e-320):
+            with self.assertRaisesRegex(ValueError, "tolerance"):
+                _h2.repulsion(np.zeros((1000, 2)), tolerance=tolerance)
+        for dof in (1e-10, 1e15):
+            _h2.repulsion(np.zeros((1000, 2)), dof)
+        # Before the optimization starts
+        started = []
+        y = embedding()
+        with self.assertRaisesRegex(ValueError, "degrees of freedom"):
+            y.optimize(1, exaggeration=12, dof=0, callbacks=[started.append],
+                       callbacks_every_iters=1)
+        self.assertFalse(started)
+        self.assertAlmostEqual(y.affinities.P.sum(), 1)
         for n in (8, 2000):
             y = np.zeros((n, 2))
             y[0, 0] = np.nan
@@ -266,6 +334,69 @@ class TestH2(unittest.TestCase):
                     tree = _h2.H2Reference(ref, dof)
                     masses = [tree.subtract(row[None], np.zeros((1, d))) for row in query]
                     np.testing.assert_allclose(masses, q.sum(axis=1), rtol=limit)
+
+    def test_partial_gradient_with_a_tiny_normalization(self):
+        # The only affinity is with the closer point, which also has all of q
+        reference = np.array([[0.0, 0.0], [30.0, 0.0]])
+        P = csr_matrix([[1.0, 0.0]])
+        result = kl_divergence_h2(np.array([[10.0, 0.0]]), P, 100, {"tolerance": 1e-3},
+                                  reference_embedding=reference)
+        np.testing.assert_allclose(result.gradient, 0, atol=1e-10)
+
+    def test_transform_between_distant_clusters_at_high_dof(self):
+        rng = np.random.default_rng(42)
+        reference = rng.normal(size=(3000, 2))
+        reference[1500:] += 30
+        y = rng.uniform(-10, 40, size=(500, 2))
+        for dof in (3, 10, 100):
+            with self.subTest(dof=dof):
+                d = y[:, None] - reference
+                log = np.log1p((d ** 2).sum(-1) / dof)
+                q = np.exp(-dof * log)
+                expected = np.einsum("ij,ijk->ik", q * np.exp(-log), d) / q.sum(1)[:, None]
+                gradient = np.zeros_like(y)
+                _h2.H2Reference(reference, dof).subtract(y, gradient)
+                error = np.linalg.norm(gradient + expected, axis=1)
+                self.assertLess((error / np.linalg.norm(expected, axis=1)).max(), 0.02)
+
+    def test_objective_of_a_partial_run_in_callbacks(self):
+        # Kept by a callback, it follows the reference and takes any dof
+        for method in ("h2", "bh", "fft"):
+            with self.subTest(method=method):
+                reference = embedding(n=1200)
+                P = csr_matrix(np.random.default_rng(2).random((20, 1200)))
+                P /= P.sum()
+                partial = PartialTSNEEmbedding(
+                    np.random.default_rng(1).normal(size=(20, 2)), reference, P,
+                    negative_gradient_method=method,
+                )
+                states = []
+                partial.optimize(2, learning_rate=0.1, callbacks=[states.append],
+                                 callbacks_every_iters=1)
+                state = states[-1]
+
+                def compare(dof):
+                    actual = state.objective(state.embedding, P, dof=dof, should_eval_error=True)
+                    fresh = kl_divergence_bh(np.asarray(state.embedding), P, dof, {"theta": 0},
+                                             reference_embedding=np.asarray(reference),
+                                             should_eval_error=True)
+                    self.assertLess(abs(actual.error - fresh.error), 0.05 * abs(fresh.error))
+                    self.assertLess(np.linalg.norm(actual.gradient - fresh.gradient),
+                                    0.05 * np.linalg.norm(fresh.gradient))
+
+                compare(1)
+                self.assertIs(copy.copy(state).objective, state.objective)
+                self.assertIsNone(pickle.loads(pickle.dumps(state)).objective)
+                if method == "fft":
+                    with self.assertRaisesRegex(ValueError, "grid"):
+                        compare(2)
+                    reference += 3
+                    with self.assertRaisesRegex(ValueError, "grid"):
+                        compare(1)
+                else:
+                    compare(2)
+                    reference += 3
+                    compare(1)
 
     def test_transform_with_many_coincident_reference_points(self):
         rng = np.random.default_rng(42)

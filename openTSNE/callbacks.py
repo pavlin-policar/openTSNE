@@ -60,7 +60,10 @@ class VerifyExaggerationError(Callback):
 
 class ErrorApproximations(Callback):
     """Check how good the error approximations are. Of course, we use an
-    approximation for P so this itself is an approximation."""
+    approximation for P so this itself is an approximation.
+
+    The errors of methods that do not support the dimension of the embedding stay
+    empty: interpolation has no 3-D embeddings, and H2 no 1-D ones."""
 
     def __init__(self, P: csr_matrix):
         self.P = P.copy()
@@ -77,12 +80,13 @@ class ErrorApproximations(Callback):
         bh_error = kl_divergence.kl_divergence_approx_bh(
             self.P.indices, self.P.indptr, self.P.data, embedding, dof=state.dof
         )
-        fft_error = kl_divergence.kl_divergence_approx_fft(
-            self.P.indices, self.P.indptr, self.P.data, embedding, dof=state.dof
-        )
+        if embedding.shape[1] in (1, 2):
+            fft_error = kl_divergence.kl_divergence_approx_fft(
+                self.P.indices, self.P.indptr, self.P.data, embedding, dof=state.dof
+            )
+            self.fft_errors.append(fft_error)
 
-        # H2 has no 1-D embeddings
-        if embedding.shape[1] > 1:
+        if embedding.shape[1] in (2, 3):
             h2_error = kl_divergence_h2(
                 embedding, self.P, state.dof, {"tolerance": 1e-3}, should_eval_error=True
             ).error
@@ -90,12 +94,10 @@ class ErrorApproximations(Callback):
 
         self.exact_errors.append(exact_error)
         self.bh_errors.append(bh_error)
-        self.fft_errors.append(fft_error)
 
     def report(self):
         exact_errors = np.array(self.exact_errors)
         bh_errors = np.array(self.bh_errors)
-        fft_errors = np.array(self.fft_errors)
 
         bh_diff = bh_errors - exact_errors
         print(
@@ -103,11 +105,12 @@ class ErrorApproximations(Callback):
             % (np.mean(bh_diff), np.std(bh_diff))
         )
 
-        fft_diff = fft_errors - exact_errors
-        print(
-            "Interpolation: mean difference %.4f (±%.4f)"
-            % (np.mean(fft_diff), np.std(fft_diff))
-        )
+        if self.fft_errors:
+            fft_diff = np.array(self.fft_errors) - exact_errors
+            print(
+                "Interpolation: mean difference %.4f (±%.4f)"
+                % (np.mean(fft_diff), np.std(fft_diff))
+            )
 
         if self.h2_errors:
             h2_diff = np.array(self.h2_errors) - exact_errors
