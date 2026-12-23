@@ -306,8 +306,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
     /// Write the squared distances of a block: vector after vector of columns, for each the rows.
     #[inline(always)]
     fn fill(&self, block: Block, to: &mut [S::Real]) {
-        let x: [[S; D]; ROWS] =
-            array::from_fn(|r| self.point(block.first + r.min(block.rows - 1)).map(S::splat));
+        let x: [[S; D]; ROWS] = self.wide_points(block.first, block.rows);
         for (to, j) in to.chunks_exact_mut(block.rows * S::LANES).zip((block.start..).step_by(S::LANES)) {
             let places = self.columns.places.map(|x| &x[j..][..S::LANES]);
             for (to, x) in to.chunks_exact_mut(S::LANES).zip(&x) {
@@ -324,6 +323,18 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
     #[inline(always)]
     fn point(&self, i: usize) -> [S::Real; D] {
         array::from_fn(|d| self.points.places[d][i] + self.shift[d])
+    }
+
+    /// The first `rows` points from `first` on in the coordinates of the columns, the last of them
+    /// again for the rest. In a loop: on x86, the compiler left a closure as a function without the
+    /// instruction set of its caller.
+    #[inline(always)]
+    fn wide_points<const R: usize>(&self, first: usize, rows: usize) -> [[S; D]; R] {
+        let mut wide = [[S::splat(S::Real::ZERO); D]; R];
+        for (r, wide) in wide.iter_mut().enumerate() {
+            *wide = self.point(first + r.min(rows - 1)).map(S::splat);
+        }
+        wide
     }
 
     #[inline(always)]
@@ -361,7 +372,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
         kernel: impl Fn(usize, usize, [S; D]) -> S,
     ) -> f64 {
         let zero = S::splat(S::Real::ZERO);
-        let x: [[S; D]; R] = array::from_fn(|r| self.point(first + r).map(S::splat));
+        let x: [[S; D]; R] = self.wide_points(first, R);
         let places = self.columns.places.map(<[_]>::as_ptr);
         let (mut total, mut sums) = ([zero; R], [[zero; D]; R]);
         // SAFETY: a vector from before the last point on ends in the padding; the rest is the

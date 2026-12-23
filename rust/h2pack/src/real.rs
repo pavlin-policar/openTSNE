@@ -32,6 +32,8 @@ pub(crate) trait Real:
     type Baseline: Simd<Real = Self>;
     #[cfg(target_arch = "x86_64")]
     type Avx2: Simd<Real = Self>;
+    #[cfg(target_arch = "x86_64")]
+    type Avx512: Simd<Real = Self>;
 
     fn of(value: f64) -> Self;
     fn wide(self) -> f64;
@@ -72,7 +74,7 @@ macro_rules! real {
         // Fitted to (log(1 + f) - 2 s) / s^3 in s^2, by its Chebyshev series, with s = f / (2 + f)
         log: $($log:expr),*;
         exp: $($exp:expr),*;
-        neon: $neon:ty, avx2: $avx2:ty, lanes: $lanes:expr
+        neon: $neon:ty, sse2: $sse2:ty, avx2: $avx2:ty, avx512: $avx512:ty, lanes: $lanes:expr
     ) => {
         impl Real for $real {
             const ZERO: Self = 0.0;
@@ -82,10 +84,14 @@ macro_rules! real {
 
             #[cfg(target_arch = "aarch64")]
             type Baseline = crate::simd::neon::Neon<$neon>;
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            type Baseline = crate::simd::sse2::Sse2<$sse2>;
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             type Baseline = crate::simd::Portable<$real, $lanes>;
             #[cfg(target_arch = "x86_64")]
             type Avx2 = crate::simd::avx2::Avx2<$avx2>;
+            #[cfg(target_arch = "x86_64")]
+            type Avx512 = crate::simd::avx512::Avx512<$avx512>;
 
             #[inline(always)]
             fn of(value: f64) -> Self {
@@ -178,7 +184,8 @@ real! {
     exp: 2.5729324177362305e-11, 4.4558179083360645e-10, 7.0548973041554995e-09, 1.0178057087733941e-07,
         1.3215486808705563e-06, 1.5252733841556773e-05, 0.00015403530393370734, 0.001333355814640647,
         0.00961812910762848, 0.055504108664821625, 0.24022650695910072, std::f64::consts::LN_2;
-    neon: std::arch::aarch64::float64x2_t, avx2: std::arch::x86_64::__m256d, lanes: 2
+    neon: std::arch::aarch64::float64x2_t, sse2: std::arch::x86_64::__m128d, avx2: std::arch::x86_64::__m256d,
+    avx512: std::arch::x86_64::__m512d, lanes: 2
 }
 real! {
     f32, u32, 23, 127,
@@ -187,7 +194,8 @@ real! {
     log: 0.222_222_22, 0.285_714_3, 0.4, 0.666_666_7;
     exp: 0.000_154_531_63, 0.001_339_086_3, 0.009_618_083, 0.055_503_57, 0.240_226_5,
         std::f32::consts::LN_2;
-    neon: std::arch::aarch64::float32x4_t, avx2: std::arch::x86_64::__m256, lanes: 4
+    neon: std::arch::aarch64::float32x4_t, sse2: std::arch::x86_64::__m128, avx2: std::arch::x86_64::__m256,
+    avx512: std::arch::x86_64::__m512, lanes: 4
 }
 
 #[cfg(test)]

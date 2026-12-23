@@ -486,21 +486,41 @@ fn add_group<S: Simd, const K: usize, const U: usize>(
     let vectors = weights.len();
     assert!(values.len() == vectors * stride && first + K <= stride && out.len() == K);
     let mut sums = [[S::splat(S::Real::ZERO); K]; U];
-    let mut add = |i: usize, u: usize| {
-        for (k, sum) in sums[u].iter_mut().enumerate() {
-            // SAFETY: i is below the number of vectors, and the rest is checked above
-            let (value, w) =
-                unsafe { (*values.get_unchecked(i * stride + first + k), *weights.get_unchecked(i)) };
-            *sum = w.mul_add(value, *sum);
-        }
-    };
     let whole = vectors - vectors % U;
     for i in (0..whole).step_by(U) {
-        (0..U).for_each(|u| add(i + u, u));
+        for (u, sums) in sums.iter_mut().enumerate() {
+            // SAFETY: i + u is below the number of vectors, and the rest is checked above
+            unsafe { add_vector(weights, values, i + u, [stride, first], sums) };
+        }
     }
-    (whole..vectors).for_each(|i| add(i, i - whole));
+    for (i, sums) in (whole..vectors).zip(&mut sums) {
+        // SAFETY: as above
+        unsafe { add_vector(weights, values, i, [stride, first], sums) };
+    }
     for (k, out) in out.iter_mut().enumerate() {
         *out += (1..U).fold(sums[0][k], |sum, u| sum.plus(sums[u][k])).sum();
+    }
+}
+
+/// Add the terms of vector `i` of the points. Not a closure: on x86, the compiler left that as a
+/// function without the instruction set of its caller.
+///
+/// # Safety
+///
+/// `weights` has to have a value `i`, and `values` the `K` from `i * stride + first` on.
+#[inline(always)]
+unsafe fn add_vector<S: Simd, const K: usize>(
+    weights: &[S],
+    values: &[S],
+    i: usize,
+    [stride, first]: [usize; 2],
+    sums: &mut [S; K],
+) {
+    // SAFETY: the caller's
+    let weight = unsafe { *weights.get_unchecked(i) };
+    for (k, sum) in sums.iter_mut().enumerate() {
+        let value = unsafe { *values.get_unchecked(i * stride + first + k) };
+        *sum = weight.mul_add(value, *sum);
     }
 }
 

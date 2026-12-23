@@ -2,8 +2,8 @@
 //! machine turns out to have.
 //!
 //! A wheel is built for the oldest processor it supports. On x86-64, the inner loops are
-//! therefore compiled a second time for AVX2 and FMA, and the better version is picked at run
-//! time. Simple loops are left to the compiler to vectorize. It may not do so with sums, since
+//! therefore compiled again for AVX2 with FMA and for AVX-512, and the best version is picked at
+//! run time. Simple loops are left to the compiler to vectorize. It may not do so with sums, since
 //! that changes their rounding; these use [`Simd`].
 
 use crate::real::Real;
@@ -11,7 +11,9 @@ use crate::real::Real;
 /// A vector of numbers, and with it an instruction set.
 pub(crate) trait Simd: Copy {
     type Real: Real;
-    /// The longest vector with these instructions of at most four numbers
+    /// The longest vector with these instructions of at most eight numbers
+    type Middle: Simd<Real = Self::Real>;
+    /// The same of at most four
     type Short: Simd<Real = Self::Real>;
     const LANES: usize;
     /// Whether the target has an instruction for `a * b + c`
@@ -79,13 +81,14 @@ macro_rules! intrinsics {
 
 /// 16 bytes without instructions of their own, which the compiler turns into those of the
 /// target.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 mod portable {
     #[derive(Clone, Copy)]
     pub(crate) struct Portable<T, const N: usize>([T; N]);
 
     impl<T: super::Real, const N: usize> super::Simd for Portable<T, N> {
         type Real = T;
+        type Middle = Self;
         type Short = Self;
         const LANES: usize = N;
         const FUSED: bool = false;
@@ -134,7 +137,7 @@ mod portable {
         }
     }
 }
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 pub(crate) use portable::Portable;
 
 /// NEON, which every AArch64 processor has.
@@ -150,6 +153,7 @@ pub(crate) mod neon {
         ($real:ty, $vector:ty, $lanes:expr, $fma:ident $fms:ident $sum:ident, $($rest:ident)*) => {
             impl super::Simd for Neon<$vector> {
                 type Real = $real;
+                type Middle = Self;
                 type Short = Self;
                 const LANES: usize = $lanes;
                 const FUSED: bool = true;
@@ -176,6 +180,49 @@ pub(crate) mod neon {
         vdupq_n_f32 vld1q_f32 vst1q_f32 vaddq_f32 vsubq_f32 vmulq_f32 vdivq_f32);
 }
 
+/// SSE2, which every x86-64 processor has.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod sse2 {
+    use std::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Sse2<V>(V);
+
+    // SAFETY of the intrinsics: the target always has them. Loads and stores are the caller's
+    macro_rules! sse2 {
+        ($real:ty, $vector:ty, $lanes:expr, $sum:expr, $($rest:ident)*) => {
+            impl super::Simd for Sse2<$vector> {
+                type Real = $real;
+                type Middle = Self;
+                type Short = Self;
+                const LANES: usize = $lanes;
+                const FUSED: bool = false;
+
+                intrinsics!($($rest)*);
+                #[inline(always)]
+                fn mul_add(self, b: Self, c: Self) -> Self {
+                    self.times(b).plus(c)
+                }
+                #[inline(always)]
+                fn mul_sub_from(self, b: Self, c: Self) -> Self {
+                    c.minus(self.times(b))
+                }
+                #[inline(always)]
+                fn sum(self) -> $real {
+                    #[allow(clippy::redundant_closure_call)]
+                    unsafe { $sum(self.0) }
+                }
+            }
+        };
+    }
+    sse2!(f64, __m128d, 2, |v| _mm_cvtsd_f64(_mm_add_sd(v, _mm_unpackhi_pd(v, v))),
+        _mm_set1_pd _mm_loadu_pd _mm_storeu_pd _mm_add_pd _mm_sub_pd _mm_mul_pd _mm_div_pd);
+    sse2!(f32, __m128, 4, |v| {
+        let half = _mm_add_ps(v, _mm_movehl_ps(v, v));
+        _mm_cvtss_f32(_mm_add_ss(half, _mm_shuffle_ps::<1>(half, half)))
+    }, _mm_set1_ps _mm_loadu_ps _mm_storeu_ps _mm_add_ps _mm_sub_ps _mm_mul_ps _mm_div_ps);
+}
+
 /// AVX2 and FMA. Only code that `dispatch` compiles for these may use it.
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx2 {
@@ -190,6 +237,7 @@ pub(crate) mod avx2 {
         ($real:ty, $vector:ty, $short:ty, $lanes:expr, $fma:ident $fms:ident $sum:expr, $($rest:ident)*) => {
             impl super::Simd for Avx2<$vector> {
                 type Real = $real;
+                type Middle = Self;
                 type Short = Avx2<$short>;
                 const LANES: usize = $lanes;
                 const FUSED: bool = true;
@@ -226,6 +274,67 @@ pub(crate) mod avx2 {
     }, _mm_set1_ps _mm_loadu_ps _mm_storeu_ps _mm_add_ps _mm_sub_ps _mm_mul_ps _mm_div_ps);
 }
 
+/// AVX-512. Only code that `dispatch` compiles for it may use it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512 {
+    use std::arch::x86_64::*;
+
+    use super::avx2::Avx2;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Avx512<V>(V);
+
+    // SAFETY of the intrinsics: `dispatch` has checked that the processor has them. Loads and
+    // stores are the caller's
+    macro_rules! avx512 {
+        ($real:ty, $vector:ty, $middle:ty, $short:ty, $lanes:expr, $fma:ident $fms:ident $sum:ident, $($rest:ident)*) => {
+            impl super::Simd for Avx512<$vector> {
+                type Real = $real;
+                type Middle = $middle;
+                type Short = Avx2<$short>;
+                const LANES: usize = $lanes;
+                const FUSED: bool = true;
+
+                intrinsics!($($rest)*);
+                #[inline(always)]
+                fn mul_add(self, b: Self, c: Self) -> Self {
+                    Self(unsafe { $fma(self.0, b.0, c.0) })
+                }
+                #[inline(always)]
+                fn mul_sub_from(self, b: Self, c: Self) -> Self {
+                    Self(unsafe { $fms(self.0, b.0, c.0) })
+                }
+                #[inline(always)]
+                fn sum(self) -> $real {
+                    unsafe { $sum(self.0) }
+                }
+            }
+        };
+    }
+    avx512!(f64, __m512d, Self, __m256d, 8, _mm512_fmadd_pd _mm512_fnmadd_pd _mm512_reduce_add_pd,
+        _mm512_set1_pd _mm512_loadu_pd _mm512_storeu_pd _mm512_add_pd _mm512_sub_pd _mm512_mul_pd _mm512_div_pd);
+    avx512!(f32, __m512, Avx2<__m256>, __m128, 16, _mm512_fmadd_ps _mm512_fnmadd_ps _mm512_reduce_add_ps,
+        _mm512_set1_ps _mm512_loadu_ps _mm512_storeu_ps _mm512_add_ps _mm512_sub_ps _mm512_mul_ps _mm512_div_ps);
+}
+
+/// Whether the processor has what code for AVX2 is compiled for.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_avx2() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+/// The same for AVX-512.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_avx512() -> bool {
+    has_avx2()
+        && is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("avx512dq")
+        && is_x86_feature_detected!("avx512bw")
+}
+
 /// `a * b + c`, fused where there is an instruction for it. Elsewhere `mul_add` of the
 /// standard library would be a call per element.
 #[inline(always)]
@@ -252,7 +361,16 @@ macro_rules! dispatch {
                 fn avx2<T: $crate::real::Real, $(const $param: $kind),*>($($arg: $type),*) $(-> $ret)? {
                     $body::<T::Avx2, $($param),*>($($arg),*)
                 }
-                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512dq,avx512bw")]
+                #[allow(clippy::too_many_arguments)]
+                fn avx512<T: $crate::real::Real, $(const $param: $kind),*>($($arg: $type),*) $(-> $ret)? {
+                    $body::<T::Avx512, $($param),*>($($arg),*)
+                }
+                if $crate::simd::has_avx512() {
+                    // SAFETY: the features are there
+                    return unsafe { avx512::<T, $($param),*>($($arg),*) };
+                }
+                if $crate::simd::has_avx2() {
                     // SAFETY: the features are there
                     return unsafe { avx2::<T, $($param),*>($($arg),*) };
                 }
@@ -275,7 +393,16 @@ macro_rules! dispatch {
                 fn avx2<$(const $param: $kind),*>($($arg: $type),*) $(-> $ret)? {
                     $body::<<$real as $crate::real::Real>::Avx2, $($param),*>($($arg),*)
                 }
-                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512dq,avx512bw")]
+                #[allow(clippy::too_many_arguments)]
+                fn avx512<$(const $param: $kind),*>($($arg: $type),*) $(-> $ret)? {
+                    $body::<<$real as $crate::real::Real>::Avx512, $($param),*>($($arg),*)
+                }
+                if $crate::simd::has_avx512() {
+                    // SAFETY: the features are there
+                    return unsafe { avx512::<$($param),*>($($arg),*) };
+                }
+                if $crate::simd::has_avx2() {
                     // SAFETY: the features are there
                     return unsafe { avx2::<$($param),*>($($arg),*) };
                 }
@@ -377,4 +504,64 @@ pub(crate) fn sum<S: Simd>(values: &[S::Real]) -> S::Real {
     }
     let sum = sums[0].plus(sums[1]).plus(sums[2].plus(sums[3])).sum();
     chunks.remainder().iter().fold(sum, |sum, &v| sum + v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::real::Real;
+
+    /// The results are exact, so that every vector gives the same.
+    fn check<S: Simd>(name: &str) {
+        println!("{name}: {} lanes", S::LANES);
+        let numbers = |first: usize| -> [S::Real; 16] {
+            std::array::from_fn(|i| S::Real::of(((first + i * 5) % 13) as f64 - 6.0))
+        };
+        let of = |values: &[S::Real; 16]| unsafe { S::load(values.as_ptr()) };
+        let [x, y, z] = [numbers(1), numbers(4), numbers(9)];
+        let powers = y.map(|v| S::Real::of(v.wide().exp2()));
+        let is = |vector: S, expected: &dyn Fn(usize) -> S::Real| {
+            let mut values = [S::Real::of(-99.0); 17];
+            // Not aligned
+            unsafe { vector.store(values.as_mut_ptr().add(1)) };
+            for (i, v) in values.iter().enumerate() {
+                let is_lane = (1..=S::LANES).contains(&i);
+                assert_eq!(*v, if is_lane { expected(i - 1) } else { S::Real::of(-99.0) }, "{name}");
+            }
+        };
+        let (a, b, c) = (of(&x), of(&y), of(&z));
+        is(a, &|i| x[i]);
+        is(S::splat(x[2]), &|_| x[2]);
+        is(a.plus(b), &|i| x[i] + y[i]);
+        is(a.minus(b), &|i| x[i] - y[i]);
+        is(a.times(b), &|i| x[i] * y[i]);
+        is(a.over(of(&powers)), &|i| x[i] / powers[i]);
+        is(of(&powers).reciprocal(), &|i| S::Real::ONE / powers[i]);
+        is(a.mul_add(b, c), &|i| x[i] * y[i] + z[i]);
+        is(a.mul_sub_from(b, c), &|i| z[i] - x[i] * y[i]);
+        assert_eq!(a.sum(), x[..S::LANES].iter().fold(S::Real::ZERO, |sum, &v| sum + v));
+        assert!(S::Middle::LANES <= 8 && S::Short::LANES <= 4 && 16 % S::LANES == 0);
+    }
+
+    fn check_all<T: Real>() {
+        check::<Portable<T, 4>>("portable");
+        check::<T::Baseline>("baseline");
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx2() {
+                check::<T::Avx2>("AVX2");
+            }
+            if has_avx512() {
+                check::<T::Avx512>("AVX-512");
+                check::<<T::Avx512 as Simd>::Middle>("the middle vector of AVX-512");
+            }
+        }
+        check::<<T::Baseline as Simd>::Short>("a short vector");
+    }
+
+    #[test]
+    fn vectors_do_what_they_are_for() {
+        check_all::<f64>();
+        check_all::<f32>();
+    }
 }

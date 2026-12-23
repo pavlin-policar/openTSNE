@@ -5,7 +5,8 @@ use std::array;
 use crate::real::Real;
 use crate::simd::{Simd, dispatch};
 
-/// Rows of a panel. A multiple of the lanes of every vector.
+/// Rows of a panel. A multiple of the lanes of every vector but the longest, of which loops take
+/// the [`Middle`](Simd::Middle) ones.
 const ROWS: usize = 8;
 /// Vectors of rows that a pass over the columns takes at most
 const VECTORS: usize = 4;
@@ -85,7 +86,7 @@ fn add_product_body<S: Simd, const N: usize>(
     shift: [S::Real; N],
     y: &mut [S::Real],
 ) {
-    let vectors = ROWS / S::LANES;
+    let vectors = ROWS / S::Middle::LANES;
     assert!(
         entries.len() == rows.next_multiple_of(ROWS) * columns
             && x.len() == N * columns
@@ -99,9 +100,9 @@ fn add_product_body<S: Simd, const N: usize>(
         unsafe {
             let (from, to) = (entries.as_ptr().add(start * columns), y.as_mut_ptr().add(start));
             match count * vectors {
-                1 => add_rows::<S, N, 1>(from, columns, x.as_ptr(), &shift, to, rows, rows - start),
-                2 => add_rows::<S, N, 2>(from, columns, x.as_ptr(), &shift, to, rows, rows - start),
-                _ => add_rows::<S, N, 4>(from, columns, x.as_ptr(), &shift, to, rows, rows - start),
+                1 => add_rows::<S::Middle, N, 1>(from, columns, x.as_ptr(), &shift, to, rows, rows - start),
+                2 => add_rows::<S::Middle, N, 2>(from, columns, x.as_ptr(), &shift, to, rows, rows - start),
+                _ => add_rows::<S::Middle, N, 4>(from, columns, x.as_ptr(), &shift, to, rows, rows - start),
             }
         }
         start += count * ROWS;
@@ -222,7 +223,7 @@ fn staircase_product_body<S: Simd, const N: usize>(
     shift: [S::Real; N],
     y: &mut [S::Real],
 ) {
-    let vectors = ROWS / S::LANES;
+    let vectors = ROWS / S::Middle::LANES;
     assert!(
         a.entries.len() == ROWS * a.widths.iter().sum::<usize>() && a.widths.len() * ROWS < a.rows + ROWS
     );
@@ -236,22 +237,66 @@ fn staircase_product_body<S: Simd, const N: usize>(
             let to = y.as_mut_ptr().add(start);
             let (x, left) = (x.as_ptr(), a.rows - start);
             match (widths, vectors) {
-                (&[first, second], 1) => {
-                    add_steps::<S, N, 1, 2>(from, [first, second], x, a.columns, &shift, to, a.rows, left)
-                }
-                (&[first, second], 2) => {
-                    add_steps::<S, N, 2, 4>(from, [first, second], x, a.columns, &shift, to, a.rows, left)
-                }
-                (&[first, second], _) => {
-                    add_steps::<S, N, 4, 8>(from, [first, second], x, a.columns, &shift, to, a.rows, left)
-                }
-                (_, 1) => {
-                    add_steps::<S, N, 1, 1>(from, [widths[0], 0], x, a.columns, &shift, to, a.rows, left)
-                }
-                (_, 2) => {
-                    add_steps::<S, N, 2, 2>(from, [widths[0], 0], x, a.columns, &shift, to, a.rows, left)
-                }
-                _ => add_steps::<S, N, 4, 4>(from, [widths[0], 0], x, a.columns, &shift, to, a.rows, left),
+                (&[first, second], 1) => add_steps::<S::Middle, N, 1, 2>(
+                    from,
+                    [first, second],
+                    x,
+                    a.columns,
+                    &shift,
+                    to,
+                    a.rows,
+                    left,
+                ),
+                (&[first, second], 2) => add_steps::<S::Middle, N, 2, 4>(
+                    from,
+                    [first, second],
+                    x,
+                    a.columns,
+                    &shift,
+                    to,
+                    a.rows,
+                    left,
+                ),
+                (&[first, second], _) => add_steps::<S::Middle, N, 4, 8>(
+                    from,
+                    [first, second],
+                    x,
+                    a.columns,
+                    &shift,
+                    to,
+                    a.rows,
+                    left,
+                ),
+                (_, 1) => add_steps::<S::Middle, N, 1, 1>(
+                    from,
+                    [widths[0], 0],
+                    x,
+                    a.columns,
+                    &shift,
+                    to,
+                    a.rows,
+                    left,
+                ),
+                (_, 2) => add_steps::<S::Middle, N, 2, 2>(
+                    from,
+                    [widths[0], 0],
+                    x,
+                    a.columns,
+                    &shift,
+                    to,
+                    a.rows,
+                    left,
+                ),
+                _ => add_steps::<S::Middle, N, 4, 4>(
+                    from,
+                    [widths[0], 0],
+                    x,
+                    a.columns,
+                    &shift,
+                    to,
+                    a.rows,
+                    left,
+                ),
             }
             from = from.add(ROWS * widths.iter().sum::<usize>());
         }
