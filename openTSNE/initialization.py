@@ -1,3 +1,5 @@
+import numbers
+
 import numpy as np
 import scipy.sparse as sp
 from sklearn.decomposition import PCA
@@ -61,8 +63,8 @@ def random(n_samples, n_components=2, random_state=None, verbose=False):
 
     Parameters
     ----------
-    n_samples: Union[int, np.ndarray]
-        The number of samples. Also accepts a data matrix.
+    n_samples: Union[int, np.ndarray, scipy.sparse.spmatrix]
+        The number of samples. Also accepts a data matrix, dense or sparse.
 
     n_components: int
         The dimension of the embedding space.
@@ -81,7 +83,7 @@ def random(n_samples, n_components=2, random_state=None, verbose=False):
 
     """
     random_state = check_random_state(random_state)
-    if isinstance(n_samples, np.ndarray):
+    if not isinstance(n_samples, numbers.Integral):
         n_samples = n_samples.shape[0]
     embedding = random_state.normal(0, 1e-4, (n_samples, n_components))
     return np.ascontiguousarray(embedding)
