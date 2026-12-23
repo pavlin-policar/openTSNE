@@ -969,6 +969,17 @@ class TestNNDescent(KNNIndexTestMixin, unittest.TestCase):
         compiled_metric = knn_index.check_metric(manhattan)
         self.assertTrue(isinstance(compiled_metric, CPUDispatcher))
 
+    def test_compiled_callable_is_used_as_is(self):
+        # From here on it takes the same path as an uncompiled callable, which
+        # `test_uncompiled_callable_metric_same_result` runs in full
+        knn_index = nearest_neighbors.NNDescent(self.x1, 30, "manhattan")
+
+        @njit(fastmath=True)
+        def manhattan(x, y):
+            return np.sum(np.abs(x - y))
+
+        self.assertIs(knn_index.check_metric(manhattan), manhattan)
+
     def test_uncompiled_callable_metric_same_result(self):
         k = 15
 
@@ -976,31 +987,6 @@ class TestNNDescent(KNNIndexTestMixin, unittest.TestCase):
         knn_index.build()
         true_indices_, true_distances_ = knn_index.query(self.x2, k=k)
 
-        def manhattan(x, y):
-            result = 0.0
-            for i in range(x.shape[0]):
-                result += np.abs(x[i] - y[i])
-
-            return result
-
-        knn_index = self.knn_index(self.x1, k, manhattan, random_state=1)
-        knn_index.build()
-        indices, distances = knn_index.query(self.x2, k=k)
-        np.testing.assert_array_equal(
-            indices, true_indices_, err_msg="Nearest neighbors do not match"
-        )
-        np.testing.assert_allclose(
-            distances, true_distances_, err_msg="Distances do not match"
-        )
-
-    def test_numba_compiled_callable_metric_same_result(self):
-        k = 15
-
-        knn_index = self.knn_index(self.x1, k, "manhattan", random_state=1)
-        knn_index.build()
-        true_indices_, true_distances_ = knn_index.query(self.x2, k=k)
-
-        @njit(fastmath=True)
         def manhattan(x, y):
             result = 0.0
             for i in range(x.shape[0]):

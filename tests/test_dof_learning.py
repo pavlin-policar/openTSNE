@@ -1434,10 +1434,9 @@ class TestDofGradientDeterminism(unittest.TestCase):
 
     @staticmethod
     def random_affinities(random_state, n_samples, n_neighbors):
-        indices = np.concatenate([
-            random_state.choice(n_samples, n_neighbors, replace=False)
-            for _ in range(n_samples)
-        ]).astype(np.int32)
+        indices = random_state.randint(
+            n_samples, size=n_samples * n_neighbors, dtype=np.int32
+        )
         indptr = np.arange(0, n_samples * n_neighbors + 1, n_neighbors, dtype=np.int32)
         P_data = random_state.uniform(0, 1, n_samples * n_neighbors)
         P_data /= P_data.sum()

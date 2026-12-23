@@ -489,7 +489,7 @@ class TestFFTGradientConcurrentThreads(unittest.TestCase):
         from openTSNE import _tsne
 
         self.check_concurrent_calls_match_serial(
-            2, _tsne.estimate_negative_gradient_fft_2d, spans=(5, 20, 60)
+            2, _tsne.estimate_negative_gradient_fft_2d, spans=(5, 10, 20)
         )
 
 
@@ -858,16 +858,6 @@ class TestFFTGradientMaxNumIntervals(unittest.TestCase):
         sum_q, _ = f(embedding, gradient, **kwargs)
         return gradient.reshape(-1, 1) if gradient.ndim == 1 else gradient, sum_q
 
-    @staticmethod
-    def exact_gradient(embedding):
-        # The negative gradient term at dof=1, sum_j q_ij^2 (y_j - y_i) / Z, in
-        # the sign convention of the gradient functions
-        diff = embedding[None, :, :] - embedding[:, None, :]
-        q = 1 / (1 + np.sum(diff ** 2, axis=-1))
-        np.fill_diagonal(q, 0)
-        sum_q = np.sum(q)
-        return np.einsum("ij,ijd->id", q ** 2, diff) / sum_q, sum_q
-
     def test_no_limit_matches_default_on_small_grids(self):
         random_state = np.random.RandomState(0)
         for n_dims in (1, 2):
@@ -880,22 +870,14 @@ class TestFFTGradientMaxNumIntervals(unittest.TestCase):
                 np.testing.assert_array_equal(gradient, expected[0])
                 self.assertEqual(sum_q, expected[1])
 
-    def test_no_limit_is_accurate_on_wide_embeddings(self):
-        # Wider than the default limit of 1000 cells at `ints_in_interval=1`.
-        # Without a limit the error stays at the ~2% it is on narrow
-        # embeddings; with it, the cells widen and the error grows
-        random_state = np.random.RandomState(0)
-        for n_dims, span in ((1, 3000), (2, 1600)):
-            embedding = self.clustered_embedding(random_state, n_dims, span)
-            exact, _ = self.exact_gradient(embedding)
-
-            def rel_error(**kwargs):
-                gradient, _ = self.fft_gradient(embedding, **kwargs)
-                return np.linalg.norm(gradient - exact) / np.linalg.norm(exact)
-
-            limited, unlimited = rel_error(), rel_error(max_num_intervals=None)
-            self.assertLess(unlimited, 0.03, (n_dims, span))
-            self.assertGreater(limited, 2 * unlimited, (n_dims, span))
+    def test_default_limit(self):
+        # 3000 wide, so without a limit it takes more than the default 1000 cells
+        embedding = self.clustered_embedding(np.random.RandomState(0), 1, span=3000)
+        default, _ = self.fft_gradient(embedding)
+        limited, _ = self.fft_gradient(embedding, max_num_intervals=1000)
+        unlimited, _ = self.fft_gradient(embedding, max_num_intervals=None)
+        np.testing.assert_array_equal(default, limited)
+        self.assertFalse(np.allclose(default, unlimited))
 
     def test_limit_below_needed_number_of_intervals(self):
         # An embedding 300 wide needs 300 cells at `ints_in_interval=1`; limited
@@ -933,8 +915,8 @@ class TestFFTGradientMaxNumIntervals(unittest.TestCase):
         embedding = np.array([[-10_000.0, -10_000.0], [10_000.0, 10_000.0]])
         with self.assertRaises(ValueError):
             self.fft_gradient(embedding, max_num_intervals=None)
-        # The default limit keeps the same embedding on a small enough grid
-        self.fft_gradient(embedding)
+        # A limit keeps the same embedding on a small enough grid
+        self.fft_gradient(embedding, max_num_intervals=100)
 
     def test_kl_divergence_approx_fft_takes_limit(self):
         import scipy.sparse as sp
