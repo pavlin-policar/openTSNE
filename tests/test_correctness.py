@@ -1,3 +1,4 @@
+import os
 import unittest
 from functools import partial
 
@@ -683,6 +684,29 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(gradient, reference, rtol=1e-10, atol=atol)
                     np.testing.assert_allclose(sum_q, results[0][1], rtol=1e-10)
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
+
+
+class TestFFTGradientReusesThreads(unittest.TestCase):
+    @unittest.skipUnless(os.path.isdir("/proc/self/task"), "Lists threads in /proc")
+    def test_2d(self):
+        """libgomp ends threads when a parallel region asks for fewer than the
+        one before it, and starts new ones for the next larger region. That
+        took longer than the transforms themselves on small grids, so a
+        gradient must run on the same threads as the one before it."""
+        from openTSNE import _tsne
+
+        # Grids of 300 and 720 points a side, both too small to split for all
+        # eight threads
+        for extent in (45, 120):
+            embedding = np.random.RandomState(0).uniform(0, extent, (1000, 2))
+            threads = []
+            for _ in range(3):
+                _tsne.estimate_negative_gradient_fft_2d(
+                    embedding, np.zeros_like(embedding), num_threads=8,
+                )
+                threads.append(set(os.listdir("/proc/self/task")))
+            self.assertEqual(threads[0], threads[1])
+            self.assertEqual(threads[1], threads[2])
 
 
 class TestFFTGradientPointOrder(unittest.TestCase):
