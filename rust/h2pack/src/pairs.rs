@@ -245,8 +245,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
         let (m, n) = (self.points.n, self.columns.n);
         // Those of blocks that have each pair twice, and the others
         let (mut twice, mut totals) = (Totals::default(), Totals::default());
-        // Next to the diagonal are square blocks of whole vectors, which have each pair twice, and
-        // each point with itself
+        // Next to the diagonal are square blocks of whole vectors, which have each pair twice
         let block = if triangle { ROWS.max(S::LANES) } else { m.max(1) };
         for start in (0..m).step_by(block) {
             let end = (start + block).min(m);
@@ -263,9 +262,6 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
                     totals = totals.plus(self.block::<UNIT>(block, buffer));
                 }
             }
-        }
-        if triangle {
-            twice.k -= m as f64;
         }
         totals.plus(Totals { k: 0.5 * twice.k, m: 0.5 * twice.m })
     }
@@ -357,6 +353,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
     }
 
     /// Add the pairs of `R` rows and a range of columns, to the sums of the columns too if `BOTH`.
+    /// Otherwise the columns are those of the rows, from the start of a block that the rows are in.
     /// `kernel` gives K from the number of a vector in the range, that of a row, and the
     /// differences of the points. Returns Σ K.
     ///
@@ -386,7 +383,9 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
                 for r in 0..R {
                     let difference: [S; D] = array::from_fn(|d| x[r][d].minus(y[d]));
                     let k = kernel(v, r, difference);
-                    total[r] = total[r].plus(k);
+                    // K of a point and itself is 1, next to which those of a sparse layout are lost
+                    let counted = if BOTH { k } else { k.times(all_but::<S>(first + r, j)) };
+                    total[r] = total[r].plus(counted);
                     for d in 0..D {
                         sums[r][d] = k.mul_add(difference[d], sums[r][d]);
                         if BOTH {
@@ -408,6 +407,18 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
         }
         total.iter().map(|v| v.sum().wide()).sum()
     }
+}
+
+/// 1 for each of the columns of a vector from `start` on, but 0 for column `i`.
+#[inline(always)]
+fn all_but<S: Simd>(i: usize, start: usize) -> S {
+    let mut ones = [S::Real::ONE; PADDING];
+    if (start..start + S::LANES).contains(&i) {
+        ones[i - start] = S::Real::ZERO;
+    }
+    const { assert!(S::LANES <= PADDING) };
+    // SAFETY: just checked
+    unsafe { S::load(ones.as_ptr()) }
 }
 
 dispatch! {
