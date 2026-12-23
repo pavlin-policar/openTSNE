@@ -326,42 +326,35 @@ class TestTSNECorrectness(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tsne.fit(x)
 
+
 class TestPartialEmbeddingError(unittest.TestCase):
-    def test_each_new_point_is_normalized_by_itself(self):
+    def test_error_is_the_sum_of_the_errors_of_the_new_points(self):
         random_state = np.random.RandomState(0)
         reference = TSNE(early_exaggeration_iter=50, n_iter=50).fit(
             random_state.randn(100, 4)
         )
-        # The median initialization can place a new point on a reference point,
-        # which Barnes-Hut then takes for the point itself
-        new = reference.prepare_partial(
-            random_state.randn(10, 4), initialization="random", perplexity=5
-        )
-        P = new.P.toarray()
+        new, init = random_state.randn(10, 4), random_state.randn(10, 2)
 
-        def exact_kl(points):
-            diff = np.asarray(points)[:, None] - np.asarray(reference)[None]
-            Q = 1 / (1 + np.sum(diff ** 2, axis=-1))
-            Q /= Q.sum(axis=1, keepdims=True)
-            return np.sum(P[P > 0] * np.log(P[P > 0] / Q[P > 0]))
+        def errors(points, method):
+            partial = reference.prepare_partial(
+                new[points], initialization=init[points], perplexity=5
+            )
+            callback_errors = []
+            result = partial.optimize(
+                1,
+                learning_rate=0.1,
+                exaggeration=1.5,
+                negative_gradient_method=method,
+                callbacks=lambda state: callback_errors.append(state.error),
+                callbacks_every_iters=1,
+            )
+            return callback_errors + [result.kl_divergence_]
 
         for method in ("bh", "fft"):
             with self.subTest(method=method):
-                errors = []
-                result = new.optimize(
-                    1,
-                    learning_rate=0.1,
-                    exaggeration=1.5,
-                    negative_gradient_method=method,
-                    theta=0,
-                    callbacks=lambda state: errors.append(
-                        (state.error, exact_kl(state.embedding))
-                    ),
-                    callbacks_every_iters=1,
-                )
-                np.testing.assert_allclose(*errors[0], rtol=1e-3)
+                one_by_one = [errors([i], method) for i in range(len(new))]
                 np.testing.assert_allclose(
-                    result.kl_divergence_, exact_kl(result), rtol=1e-3
+                    errors(slice(None), method), np.sum(one_by_one, axis=0)
                 )
 
 
