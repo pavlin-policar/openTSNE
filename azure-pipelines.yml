@@ -104,8 +104,6 @@ jobs:
     timeoutInMinutes: 25
     displayName: 'Run unit tests'
 
-  # The Rust code does not depend on the version of Python
   - script: cargo test --locked --manifest-path rust/Cargo.toml -p h2pack
-    condition: and(succeeded(), eq(variables['python.version'], '3.14'))
-    timeoutInMinutes: 15
+    timeoutInMinutes: 25
     displayName: 'Run the unit tests of the H2 extension'
