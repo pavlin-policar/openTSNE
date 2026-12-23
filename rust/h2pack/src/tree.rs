@@ -118,13 +118,13 @@ impl<const D: usize> Tree<D> {
 
     /// Pairs instead of the far ones of nodes that both lie above a level: of nodes below these
     /// that do not both, or of leaves, which count as near. Those that `is_nothing` says so of are
-    /// left out. `None` if there would be more than twice as many pairs as now.
+    /// left out. `None` if there would be more pairs than `most`, with those that are near.
     pub(crate) fn lowered(
         &self,
         level: usize,
+        most: usize,
         is_nothing: impl Fn(usize, usize) -> bool + Sync,
     ) -> Option<Lowered> {
-        let most = 2 * (self.far.len() + self.near.len());
         // Threads that stop because of the others change nothing: there are too many then
         let number = AtomicUsize::new(self.near.len());
         let lower = |pairs: &[[usize; 2]]| {

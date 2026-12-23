@@ -13,28 +13,35 @@ fn points<const D: usize>(seed: u64, n: usize, extent: f64) -> Vec<[f64; D]> {
 
 /// The force, Z and the dof term, term by term.
 fn exact<const D: usize>(points: &[[f64; D]], dof: f64) -> Repulsion<D> {
-    let (mut z, mut dof_term) = (0.0, 0.0);
-    let mut force = Vec::new();
-    for (i, a) in points.iter().enumerate() {
-        let mut g = [0.0; D];
-        for (j, b) in points.iter().enumerate() {
-            if i == j {
+    let row = |a: &[f64; D]| {
+        let (mut g, mut z, mut dof_term) = ([0.0; D], 0.0, 0.0);
+        for b in points {
+            if std::ptr::eq(a, b) {
                 continue;
             }
             let x = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / dof;
-            let q = (-dof * x.ln_1p()).exp();
+            let log = x.ln_1p();
+            let q = (-dof * log).exp();
             z += q;
             // Of a small x, the difference leaves x² / 2
-            let term = if x < 1e-5 { x * x * (0.5 - x * 2.0 / 3.0) } else { x.ln_1p() - x / (1.0 + x) };
+            let term = if x < 1e-5 { x * x * (0.5 - x * 2.0 / 3.0) } else { log - x / (1.0 + x) };
             dof_term += q * term;
             for k in 0..D {
                 g[k] += q / (1.0 + x) * (a[k] - b[k]);
             }
         }
-        force.push(g);
-    }
-    let force = force.into_iter().map(|g| g.map(|g| g / z)).collect();
-    Repulsion { force, z, dof_term: dof_term / z, compressed: false }
+        (g, z, dof_term)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let rows: Vec<([f64; D], f64, f64)> = std::thread::scope(|scope| {
+        let parts = points.chunks(points.len().div_ceil(threads));
+        let parts: Vec<_> =
+            parts.map(|part| scope.spawn(|| part.iter().map(row).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap()).collect()
+    });
+    let z: f64 = rows.iter().map(|row| row.1).sum();
+    let dof_term = rows.iter().map(|row| row.2).sum::<f64>() / z;
+    Repulsion { force: rows.iter().map(|row| row.0.map(|g| g / z)).collect(), z, dof_term, compressed: false }
 }
 
 fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, compressed: bool, limit: f64) {
@@ -73,6 +80,14 @@ fn repulsions_are_those_of_all_pairs() {
         // A normal layout, whose forces are small next to their terms
         let tight = points::<3>(3, 4000, 2.0);
         check(&tight, dof, 1e-5, true, 3e-5);
+    }
+}
+
+/// With the dof term, smaller layouts in 3-D are summed point by point.
+#[test]
+fn dof_terms_of_large_layouts() {
+    for dof in [1.0, 0.55] {
+        check(&points::<3>(2, 16_000, 12.0), dof, 1e-3, true, 1e-3);
     }
 }
 

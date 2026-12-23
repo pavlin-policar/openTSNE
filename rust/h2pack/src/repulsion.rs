@@ -41,6 +41,8 @@ const LEFT_OUT: f64 = 0.1;
 /// What all pairs that are left out may add to a point, relative to the tolerance. Next to a point
 /// at a distance of about 1, this is little
 const LEFT_OUT_OF_POINT: f64 = 0.01;
+/// Up to this many points, many small pairs take less time than bases of single boxes.
+const FEW_POINTS: usize = 15_000;
 /// Points whose terms are added up at a time, so that sums do not depend on the threads
 const CHUNK: usize = 4096;
 
@@ -133,12 +135,15 @@ fn add_repulsion<const D: usize>(
     let is_single = tolerance >= SINGLE;
     // Single precision holds the kernel over the whole layout, and has digits to spare
     let is_held = kernel.at(diameter(&tree).powi(2)) > TINY;
+    let by_points = with_dof && points.len() <= points_without_bases::<D>(kernel, tolerance);
     let mut sums = None;
-    if kernel.dof() >= FAST {
+    if by_points || kernel.dof() >= FAST {
         sums = if is_single {
-            add_nearer_forces::<f32, D>(&mut tree, kernel, tolerance, with_dof, is_held, factor, out)
+            add_nearer_forces::<f32, D>(
+                &mut tree, kernel, tolerance, with_dof, by_points, is_held, factor, out,
+            )
         } else {
-            add_nearer_forces::<f64, D>(&mut tree, kernel, tolerance, with_dof, true, factor, out)
+            add_nearer_forces::<f64, D>(&mut tree, kernel, tolerance, with_dof, by_points, true, factor, out)
         };
     }
     if sums.is_none() && is_single && is_held {
@@ -160,16 +165,25 @@ fn add_repulsion<const D: usize>(
 /// else. But then, what these boxes add to each other is most often nothing next to the rest,
 /// except for parts of them that are next to each other. `None`, with `out` as it was, if it is more,
 /// or if there are no such boxes and the kernel `is_held` over the whole layout.
+///
+/// With `by_points`, no boxes have bases, and all pairs that are left are taken point by point.
+#[allow(clippy::too_many_arguments)]
 fn add_nearer_forces<T: Real, const D: usize>(
     tree: &mut Tree<D>,
     kernel: Kernel,
     tolerance: f64,
     with_dof: bool,
+    by_points: bool,
     is_held: bool,
     factor: f64,
     out: &mut [[f64; D]],
 ) -> Option<(f64, f64)> {
-    let bases = Bases::<T, D>::shared(tree, tree.min_far_level, kernel, tolerance, with_dof);
+    let (first, most) = match by_points {
+        true => (tree.levels.len(), usize::MAX),
+        false if tree.order().len() <= FEW_POINTS => (tree.min_far_level, usize::MAX),
+        false => (tree.min_far_level, 2 * (tree.far.len() + tree.near.len())),
+    };
+    let bases = Bases::<T, D>::shared(tree, first, kernel, tolerance, with_dof);
     let mut left_out = LeftOut::default();
     if !is_held {
         let n = tree.order().len() as f64;
@@ -194,9 +208,9 @@ fn add_nearer_forces<T: Real, const D: usize>(
     };
     let is_nothing = |a: usize, b: usize| {
         let (distance, terms) = terms(a, b);
-        distance >= FALLING && terms.iter().all(|&v| v <= limit_of_pair)
+        kernel.dof() >= FAST && distance >= FALLING && terms.iter().all(|&v| v <= limit_of_pair)
     };
-    let mut lowered = tree.lowered(bases.shared, is_nothing)?;
+    let mut lowered = tree.lowered(bases.shared, most, is_nothing)?;
     let mut forces = 0.0;
     for [a, b] in mem::take(&mut lowered.left_out) {
         let pairs = 2.0 * (tree.nodes[a].points.len() * tree.nodes[b].points.len()) as f64;
@@ -352,6 +366,23 @@ pub(crate) fn divide<const D: usize>(
     }
     let root = Aabb { corner: [-0.5 * width; D], width: [width; D] };
     Ok(Tree::new(coords, root, leaf_points, flat))
+}
+
+/// Up to how many points a product with the dof term is faster without bases. It is for a fit that
+/// learns the degrees of freedom, where each layout has others. What boxes of a level share then
+/// serves only one product, and in 3-D takes a time that does not depend on the points: longer the
+/// stricter the tolerance is and the faster the kernel falls. This has to follow from the arguments
+/// alone, and not from what has been kept, so that the same ones give the same result.
+fn points_without_bases<const D: usize>(kernel: Kernel, tolerance: f64) -> usize {
+    if D == 2 {
+        return 0;
+    }
+    // Measured. For fast kernels, most of the pairs are left out
+    let dof = kernel.dof();
+    let points = 15_000.0 * dof.sqrt() * (dof / 4.0).max(1.0) * (1e-3 / tolerance).powf(0.4);
+    // Pairs take twice as long in double precision
+    let points = if tolerance >= SINGLE { points } else { points / 2f64.sqrt() };
+    points.min(90_000.0) as usize
 }
 
 /// The number of points in a leaf at most, where a product is fastest.
