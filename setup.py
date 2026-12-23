@@ -351,9 +351,10 @@ class CythonBuildExt(build_ext):
         else:
             warnings.warn(
                 "You appear to be using a compiler which does not support "
-                "openMP, meaning that the library will not be able to run on "
-                "multiple cores. Please install/enable openMP to use multiple "
-                "cores."
+                "openMP, meaning that most of the library will not be able to run "
+                "on multiple cores. Only the repulsive forces of the H2 method and "
+                "the search for nearest neighbors will. Please install/enable "
+                "openMP to use multiple cores."
             )
 
         for extension in self.extensions:

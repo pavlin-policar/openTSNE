@@ -59,7 +59,9 @@ Please note that openTSNE requires a C/C++ compiler and a `Rust toolchain
 <https://rustup.rs>`__ (1.89 or newer) to be available on the system.
 
 In order for openTSNE to utilize multiple threads, the C/C++ compiler
-must support ``OpenMP``. In practice, almost all compilers
+must support ``OpenMP``. Without it, only the repulsive forces of the H2
+method and the search for nearest neighbors use more than one thread. In
+practice, almost all compilers
 implement this with the exception of older version of ``clang`` on OSX
 systems.
 
