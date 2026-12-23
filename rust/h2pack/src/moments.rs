@@ -529,10 +529,10 @@ dispatch! {
     /// `padded(n)` for each dimension.
     pub(crate) fn add_field<T, const D: usize>(
         points: Places<T, D>, n: usize, scale: T, order: usize, field: &[Columns<T>], out: &mut [T],
-    ) = add_loadedbody
+    ) = add_field_body
 }
 #[inline(always)]
-fn add_loadedbody<S: Simd, const D: usize>(
+fn add_field_body<S: Simd, const D: usize>(
     points: Places<S::Real, D>,
     n: usize,
     scale: S::Real,

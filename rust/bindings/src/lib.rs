@@ -250,6 +250,10 @@ impl H2Reference {
         })
     }
 
+    fn __copy__(slf: PyRef<Self>) -> PyRef<Self> {
+        slf
+    }
+
     fn __deepcopy__<'py>(slf: PyRef<'py, Self>, _memo: Bound<'py, PyAny>) -> PyRef<'py, Self> {
         slf
     }

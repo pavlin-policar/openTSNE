@@ -106,6 +106,11 @@ class TestSelection(unittest.TestCase):
                 y.optimize(1, dof="auto", callbacks=[states.append], callbacks_every_iters=1)
                 self.assertEqual(states[0].error, y.kl_divergence_)
 
+    def test_copies_of_a_reference(self):
+        reference = _h2.H2Reference(np.random.default_rng(0).normal(size=(50, 2)), 1.0)
+        for copied in (copy.copy(reference), copy.deepcopy(reference)):
+            self.assertIs(copied, reference)
+
     def test_estimators_pickled_before_h2(self):
         for cls in (TSNE, openTSNE.sklearn.TSNE):
             with self.subTest(cls=cls):

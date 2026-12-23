@@ -478,8 +478,10 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         Only used when ``negative_gradient_method="h2"``. The relative accuracy
         to which the hierarchical matrix is compressed, between 0 and 1. Lower
         values provide more accurate gradient estimations at the cost of
-        longer runtime. It is not a bound on the error of the gradient, which
-        at the default 0.001 is a few tenths of a percent.
+        longer runtime. It is not a bound on the error. At the default 0.001,
+        repulsive forces are typically within 0.1% as a whole. The gradient is
+        what is left of them next to the attractive forces, so its relative error
+        grows where the two nearly cancel.
 
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
@@ -656,8 +658,10 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             Only used when ``negative_gradient_method="h2"``. The relative accuracy
             to which the hierarchical matrix is compressed, between 0 and 1. Lower
             values provide more accurate gradient estimations at the cost of
-            longer runtime. It is not a bound on the error of the gradient, which
-            at the default 0.001 is a few tenths of a percent.
+            longer runtime. It is not a bound on the error. At the default 0.001,
+            repulsive forces are typically within 0.1% as a whole. The gradient is
+            what is left of them next to the attractive forces, so its relative error
+            grows where the two nearly cancel.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -870,8 +874,10 @@ class TSNEEmbedding(_EmbeddingArray):
         Only used when ``negative_gradient_method="h2"``. The relative accuracy
         to which the hierarchical matrix is compressed, between 0 and 1. Lower
         values provide more accurate gradient estimations at the cost of
-        longer runtime. It is not a bound on the error of the gradient, which
-        at the default 0.001 is a few tenths of a percent.
+        longer runtime. It is not a bound on the error. At the default 0.001,
+        repulsive forces are typically within 0.1% as a whole. The gradient is
+        what is left of them next to the attractive forces, so its relative error
+        grows where the two nearly cancel.
 
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
@@ -1131,8 +1137,10 @@ class TSNEEmbedding(_EmbeddingArray):
             Only used when ``negative_gradient_method="h2"``. The relative accuracy
             to which the hierarchical matrix is compressed, between 0 and 1. Lower
             values provide more accurate gradient estimations at the cost of
-            longer runtime. It is not a bound on the error of the gradient, which
-            at the default 0.001 is a few tenths of a percent.
+            longer runtime. It is not a bound on the error. At the default 0.001,
+            repulsive forces are typically within 0.1% as a whole. The gradient is
+            what is left of them next to the attractive forces, so its relative error
+            grows where the two nearly cancel.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -1791,8 +1799,10 @@ class TSNE(BaseEstimator):
         Only used when ``negative_gradient_method="h2"``. The relative accuracy
         to which the hierarchical matrix is compressed, between 0 and 1. Lower
         values provide more accurate gradient estimations at the cost of
-        longer runtime. It is not a bound on the error of the gradient, which
-        at the default 0.001 is a few tenths of a percent.
+        longer runtime. It is not a bound on the error. At the default 0.001,
+        repulsive forces are typically within 0.1% as a whole. The gradient is
+        what is left of them next to the attractive forces, so its relative error
+        grows where the two nearly cancel.
 
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
@@ -2680,8 +2690,10 @@ class gradient_descent:
             Only used when ``negative_gradient_method="h2"``. The relative accuracy
             to which the hierarchical matrix is compressed, between 0 and 1. Lower
             values provide more accurate gradient estimations at the cost of
-            longer runtime. It is not a bound on the error of the gradient, which
-            at the default 0.001 is a few tenths of a percent.
+            longer runtime. It is not a bound on the error. At the default 0.001,
+            repulsive forces are typically within 0.1% as a whole. The gradient is
+            what is left of them next to the attractive forces, so its relative error
+            grows where the two nearly cancel.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other

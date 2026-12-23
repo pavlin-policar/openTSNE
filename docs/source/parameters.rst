@@ -63,7 +63,7 @@ H2 parameters
 Please refer to :ref:`h2` for a description of the algorithm. It has to be selected with ``negative_gradient_method="h2"``: ``"auto"`` never chooses it.
 
 h2_tol: float
-    The relative accuracy to which the interactions between distant boxes are compressed. Lower values give more accurate gradients at the cost of longer runtime. The error of the gradient as a whole, at the default 0.001, is typically a few tenths of a percent or less. The smallest value is 1e-14. No value turns the approximation off, as ``theta=0`` does for Barnes-Hut.
+    The relative accuracy to which the interactions between distant boxes are compressed. Lower values give more accurate gradients at the cost of longer runtime. It is not a bound on the error. At the default 0.001, the repulsive forces are typically within 0.1% as a whole. The gradient is what is left of them next to the attractive forces, so its relative error grows where the two nearly cancel, as with any approximation: near the end of an optimization, and more so at high degrees of freedom. The smallest value is 1e-14. No value turns the approximation off, as ``theta=0`` does for Barnes-Hut.
 
 
 Interpolation parameters

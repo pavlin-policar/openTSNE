@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 use crate::simd::{Simd, dispatch, mul_add};
 
 /// The largest order that is tried.
-pub(crate) const MAX_ORDER: usize = 10;
+pub(crate) const LARGEST_ORDER: usize = 10;
 /// Fields that share one polynomial: Σ q and the up to 3 components of a force.
 pub(crate) const FIELDS: usize = 4;
 type Values = [f64; FIELDS];
@@ -50,7 +50,7 @@ impl<const D: usize> Expansion<D> {
         let tests: Vec<[f64; D]> = (0..9usize.pow(D as u32))
             .map(|i| array::from_fn(|k| (i / 9usize.pow(k as u32) % 9) as f64 * 0.25 - 1.0))
             .collect();
-        (3..=MAX_ORDER).map(Self::new).find(|expansion| {
+        (3..=LARGEST_ORDER).map(Self::new).find(|expansion| {
             sources.clone().all(|source| {
                 // The logarithm of q and the difference to the source
                 let at = |x: [f64; D]| {
@@ -129,14 +129,14 @@ fn evaluate_body<S: Simd<Real = f64>, const D: usize>(
     order: usize,
     x: [f64; D],
 ) -> Values {
-    let mut basis = [[1.0; MAX_ORDER]; D];
+    let mut basis = [[1.0; LARGEST_ORDER]; D];
     for (basis, x) in basis.iter_mut().zip(x) {
         basis[1] = x;
         for k in 2..order {
             basis[k] = 2.0 * x * basis[k - 1] - basis[k - 2];
         }
     }
-    let combine = |values: &[Values], basis: &[f64; MAX_ORDER]| {
+    let combine = |values: &[Values], basis: &[f64; LARGEST_ORDER]| {
         let mut sums = [0.0; FIELDS];
         for (values, b) in values.iter().zip(basis) {
             for (sum, v) in sums.iter_mut().zip(values) {
@@ -145,7 +145,7 @@ fn evaluate_body<S: Simd<Real = f64>, const D: usize>(
         }
         sums
     };
-    let mut reduced = [[0.0; FIELDS]; MAX_ORDER * MAX_ORDER];
+    let mut reduced = [[0.0; FIELDS]; LARGEST_ORDER * LARGEST_ORDER];
     let mut n = coefficients.len() / order;
     for (to, row) in reduced.iter_mut().zip(coefficients.chunks_exact(order)) {
         *to = combine(row, &basis[D - 1]);
