@@ -1,6 +1,5 @@
 //! `openTSNE._h2`: the repulsion of t-SNE from H2 matrices.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use h2pack::{Error, Kernel, Reference};
@@ -23,29 +22,29 @@ fn failed(error: Error) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
 }
 
-type Pools = HashMap<usize, Arc<ThreadPool>>;
-/// The pools of threads that calls have asked for, by size, and the process they belong to.
-static POOLS: Mutex<Option<(u32, Pools)>> = Mutex::new(None);
+/// The threads of the last call, and the process they belong to. A fit has as many in all of its
+/// calls. Those of another number end once no call uses them any more.
+static POOL: Mutex<Option<(u32, Arc<ThreadPool>)>> = Mutex::new(None);
 
 fn pool(threads: usize) -> PyResult<Arc<ThreadPool>> {
     if threads < 1 {
         return Err(invalid("H2 requires at least one thread."));
     }
-    let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = POOL.lock().unwrap_or_else(PoisonError::into_inner);
     let process = std::process::id();
-    if !matches!(&*pools, Some((owner, _)) if *owner == process) {
-        // A fork has copied the pools but not their threads, and dropping a pool waits for
-        // them
-        std::mem::forget(pools.replace((process, HashMap::new())));
+    if let Some((_, pool)) = last.take_if(|(owner, _)| *owner != process) {
+        // A fork has copied the pool but not its threads, which dropping it would wake
+        std::mem::forget(pool);
     }
-    let (_, pools) = pools.as_mut().unwrap();
-    if let Some(pool) = pools.get(&threads) {
+    if let Some((_, pool)) = &*last
+        && pool.current_num_threads() == threads
+    {
         return Ok(pool.clone());
     }
     let pool = ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("h2-{i}")).build();
     let pool =
         Arc::new(pool.map_err(|e| PyRuntimeError::new_err(format!("H2 could not start its threads: {e}")))?);
-    pools.insert(threads, pool.clone());
+    *last = Some((process, pool.clone()));
     Ok(pool)
 }
 
@@ -75,7 +74,11 @@ fn coordinates<'a>(points: &'a PyReadonlyArray2<f64>) -> PyResult<&'a [f64]> {
     if points.shape()[0] >= u32::MAX as usize {
         return Err(PyOverflowError::new_err("H2 numbers points with 32 bits."));
     }
-    points.as_slice().map_err(|_| invalid("H2 requires C-contiguous coordinates."))
+    // A slice may also be one in Fortran order
+    match points.as_slice() {
+        Ok(values) if points.is_c_contiguous() => Ok(values),
+        _ => Err(invalid("H2 requires C-contiguous coordinates.")),
+    }
 }
 
 fn as_points<const D: usize>(values: &[f64]) -> &[[f64; D]] {
@@ -97,11 +100,15 @@ fn check_gradient(gradient: &PyReadwriteArray2<f64>, embedding: &PyReadonlyArray
 }
 
 fn contiguous<'a>(gradient: &'a mut PyReadwriteArray2<f64>) -> PyResult<&'a mut [f64]> {
-    gradient.as_slice_mut().map_err(|_| invalid("H2 requires a C-contiguous gradient."))
+    let is_c_contiguous = gradient.is_c_contiguous();
+    match gradient.as_slice_mut() {
+        Ok(values) if is_c_contiguous => Ok(values),
+        _ => Err(invalid("H2 requires a C-contiguous gradient.")),
+    }
 }
 
 /// Subtract the repulsion on each point from `gradient`. Returns Z, the dof term, and whether
-/// the sums came from an H2 matrix.
+/// any of it came from compressed blocks.
 fn evaluate(
     py: Python,
     embedding: &PyReadonlyArray2<f64>,
@@ -153,8 +160,8 @@ fn check_settings(n_dim: usize, tolerance: f64) -> PyResult<()> {
 }
 
 /// The repulsion on each point divided by the normalization Z, Z, the repulsive term of the
-/// gradient of the degrees of freedom, which is 0 unless `compute_dof_grad`, and whether the
-/// sums came from an H2 matrix.
+/// gradient of the degrees of freedom, which is 0 unless `compute_dof_grad`, and whether any of
+/// it came from compressed blocks, and not all from sums over pairs of points.
 ///
 /// The result does not depend on the number of threads.
 #[pyfunction]
