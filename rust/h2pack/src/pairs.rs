@@ -10,7 +10,8 @@
 //!
 //! Leaves are small, so what is left of a row after its last whole vector would take as long as
 //! the vectors. Instead, each column of a [`Leaf`] ends with points that are so far away that
-//! what they add is 0 next to anything else.
+//! what they add is 0 next to anything else. With few degrees of freedom, the kernel falls slowly:
+//! this takes a layout that is much smaller than that distance, see [`Real::FAR_AWAY`].
 
 use std::array;
 use std::ops::Range;
@@ -21,8 +22,6 @@ use crate::simd::{Simd, dispatch, sum};
 
 /// The length of columns is a multiple of this, which is one of the lanes of every vector.
 const PADDING: usize = 16;
-/// The coordinates of points that are no points. Their squares are no more than `Real::LARGEST`.
-const FAR_AWAY: f64 = 1e18;
 /// Rows that are taken at a time: their sums stay in registers, and those of the columns are
 /// loaded and stored once for all of them.
 const ROWS: usize = 4;
@@ -105,7 +104,7 @@ impl<'a, T: Real, const D: usize> Leaf<'a, T, D> {
     /// Write a column with these coordinates.
     pub(crate) fn fill(column: &mut [T], coordinates: impl Iterator<Item = T>) {
         let mut rest = column.iter_mut();
-        for (to, x) in rest.by_ref().zip(coordinates.chain([T::of(FAR_AWAY); PADDING])) {
+        for (to, x) in rest.by_ref().zip(coordinates.chain([T::of(T::FAR_AWAY); PADDING])) {
             *to = x;
         }
     }

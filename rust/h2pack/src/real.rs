@@ -27,6 +27,8 @@ pub(crate) trait Real:
     const EPSILON: f64;
     /// Scaled squared distances are cut here, so that nothing computed from them overflows
     const LARGEST: Self;
+    /// The coordinates of points that only fill up vectors. Their squares are less than `LARGEST`.
+    const FAR_AWAY: f64;
 
     /// The vectors that every machine of the target has
     type Baseline: Simd<Real = Self>;
@@ -67,7 +69,7 @@ macro_rules! polynomial {
 macro_rules! real {
     (
         $real:ident, $bits:ty, $digits:expr, $bias:expr,
-        largest: $largest:expr, smallest_exponent: $smallest:expr,
+        largest: $largest:expr, far_away: $far_away:expr, smallest_exponent: $smallest:expr,
         half_sqrt: $half_sqrt:expr,
         // Fitted to (log(1 + f) - 2 s) / s^3 in s^2, by its Chebyshev series, with s = f / (2 + f)
         log: $($log:expr),*;
@@ -79,6 +81,7 @@ macro_rules! real {
             const ONE: Self = 1.0;
             const EPSILON: f64 = $real::EPSILON as f64;
             const LARGEST: Self = $largest;
+            const FAR_AWAY: f64 = $far_away;
 
             #[cfg(target_arch = "aarch64")]
             type Baseline = crate::simd::neon::Neon<$neon>;
@@ -175,7 +178,7 @@ macro_rules! real {
 
 real! {
     f64, u64, 52, 1023,
-    largest: 1e300, smallest_exponent: -1022.0,
+    largest: 1e300, far_away: 1e140, smallest_exponent: -1022.0,
     half_sqrt: 0x3fe6_a09e_0000_0000,
     log: 0.14616585424888623, 0.15331710618210773, 0.18182889455674947, 0.22222211130259878,
         0.2857142862600327, 0.39999999999899444, 0.666666666666667;
@@ -187,7 +190,7 @@ real! {
 }
 real! {
     f32, u32, 23, 127,
-    largest: 1e37, smallest_exponent: -126.0,
+    largest: 1e37, far_away: 1e18, smallest_exponent: -126.0,
     half_sqrt: 0x3f35_04f3,
     log: 0.222_222_22, 0.285_714_3, 0.4, 0.666_666_7;
     exp: 0.000_154_531_63, 0.001_339_086_3, 0.009_618_083, 0.055_503_57, 0.240_226_5,

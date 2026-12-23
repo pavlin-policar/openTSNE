@@ -163,6 +163,12 @@ fn layouts_of_any_extent() {
     for extent in [1e-9, 1e-3, 1e3, 1e6, 1e12] {
         check(&points::<2>(4, 2500, extent), 1.0, 1e-3, 5e-3);
     }
+    // With few degrees of freedom, the kernel falls slowly: what fills up vectors must be far away
+    for extent in [1e14, 1e19, 1e30] {
+        check(&points::<2>(4, 2500, extent), 0.1, 1e-3, 1e-3);
+        check(&points::<3>(4, 2500, extent), 0.1, 1e-3, 1e-3);
+        check(&points::<2>(4, 2500, extent), 0.1, 1e-10, 1e-9);
+    }
     // Narrower than any box needs to be, and without any extent
     check(&points::<2>(4, 2500, 1e-13), 1.0, 1e-3, 5e-3);
     let one_place = repulsion(&[[2.5, -1.0]; 2500], Kernel::new(1.0), 1e-3, true).unwrap();
@@ -319,6 +325,8 @@ fn layouts_without_a_repulsion() {
     (wide[0], wide[1]) = ([1.7e308; 2], [-1.7e308; 2]);
     assert_eq!(run(&wide), Error::Extent);
     assert_eq!(run(&[[1.7e308; 2]; 2100]), Error::Extent);
+    // Wide enough for the squares of the kernel to become 0
+    assert_eq!(run(&points::<2>(6, 2100, 1e60)), Error::Extent);
 }
 
 #[test]

@@ -37,6 +37,12 @@ const ROUNDING: f64 = 4.0;
 const ROUNDING_OF_FORCES: f64 = 4.0;
 /// Tolerances from which on sums are taken in single precision
 const SINGLE: f64 = 1e-5;
+/// The widest layouts in single and in double precision. The points that fill up vectors are more than
+/// 1e7 times as far away, so that their forces are below any tolerance of that precision
+const WIDEST_SINGLE: f64 = 1e10;
+const WIDEST: f64 = 1e120;
+/// Squares of kernel values that are not much smaller than this become 0
+const SMALLEST: f64 = 1e-140;
 /// What it does not need to hold
 const TINY: f64 = 1e-30;
 /// Degrees of freedom from which on the kernel may fall so fast that boxes share no bases. All its
@@ -55,7 +61,7 @@ const CHUNK: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
-    /// The points spread over more than what floating-point numbers can hold.
+    /// The points spread over more than what the sums can be evaluated for with floating-point numbers.
     Extent,
     /// Z is not positive and finite.
     Normalization,
@@ -66,7 +72,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Extent => write!(f, "H2 requires an embedding of finite extent."),
+            Self::Extent => write!(f, "H2 cannot evaluate an embedding of such a large extent."),
             Self::Normalization => {
                 write!(f, "H2 requires an embedding whose normalization is positive and finite.")
             }
@@ -138,10 +144,15 @@ fn add_repulsion<const D: usize>(
         return Ok(Repulsion { force: Vec::new(), z, dof_term: sums.m / z, compressed: false });
     }
     let mut tree = divide(center(points)?, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
+    // From FAST on, terms this small are nothing next to those of closer points
+    let smallest = kernel.at(diameter(&tree).powi(2));
+    if diameter(&tree) > WIDEST || (kernel.dof() < FAST && smallest < SMALLEST) {
+        return Err(Error::Extent);
+    }
     level::begin();
-    let is_single = tolerance >= SINGLE;
+    let is_single = tolerance >= SINGLE && diameter(&tree) <= WIDEST_SINGLE;
     // Single precision holds the kernel over the whole layout, and has digits to spare
-    let is_held = kernel.at(diameter(&tree).powi(2)) > TINY;
+    let is_held = smallest > TINY;
     let by_points = with_dof && points.len() <= points_without_bases::<D>(kernel, tolerance);
     let mut sums = None;
     if by_points || kernel.dof() >= FAST {
