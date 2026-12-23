@@ -72,7 +72,8 @@ pub(crate) fn by_leaf<'a, T, const D: usize>(
 /// Σ_j K_ij (x_i - x_j) for each point, and Σ_ij K_ij over i ≠ j and Σ_ij M_ij, the latter only if
 /// `with_dof`. `N` is `D` + 1.
 ///
-/// The sums are divided by leaf, with D columns of `padded` values for each.
+/// The sums are divided by leaf, with D columns of `padded` values for each. Returns also what
+/// `of_leaf` makes of each leaf and its sums.
 ///
 /// Leaves of up to `flat_width` count as points in one place, with K = 1 between them.
 ///
@@ -80,9 +81,9 @@ pub(crate) fn by_leaf<'a, T, const D: usize>(
 /// after one product.
 ///
 /// What stands for a node in the far field are coefficients, of polynomials or at its skeleton:
-/// going up the tree Σ 1 and Σ x, and going down Σ K and Σ K x. Here, too, x is relative to the center of the box
-/// of the node, since the sums over K (x - y) are differences of these: relative to anything
-/// far away, they would lose the accuracy of their terms.
+/// going up the tree Σ 1 and Σ x, and going down Σ K and Σ K x. Here, too, x is relative to the
+/// center of the box of the node, since the sums over K (x - y) are differences of these: relative
+/// to anything far away, they would lose the accuracy of their terms.
 pub(crate) fn product<T: Real, const D: usize, const N: usize, R: Send>(
     tree: &Tree<D>,
     bases: &Bases<T, D>,

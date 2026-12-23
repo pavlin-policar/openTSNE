@@ -1,11 +1,12 @@
 //! Bases that all boxes of a level share.
 //!
 //! Seen from a box width away, the kernel is smooth over a box: a polynomial of low degree
-//! stands for it. A box has the same shape as every other one of its level, so one set of
-//! places in it, the skeleton, and one polynomial for each of these serve them all, whatever
-//! points they hold. For two boxes of a level, the kernel between their skeletons depends on
-//! nothing but the offset between the two. None of this depends on the layout, and a fit
-//! needs it for a few levels only, so it is kept between evaluations.
+//! stands for it. A box has the same shape as every other one of its level, so the same
+//! polynomials serve them all, whatever points they hold. For two boxes of a level, the kernel in
+//! polynomials, or in the modes made of them, depends on nothing but the offset between the two.
+//! Next to boxes of other sizes and to points, the values at a set of places in the box, the
+//! skeleton, take the role of the polynomials. None of this depends on the layout, and a fit needs
+//! it for a few levels only, so it is kept between evaluations.
 
 use std::any::{Any, TypeId};
 use std::array;
