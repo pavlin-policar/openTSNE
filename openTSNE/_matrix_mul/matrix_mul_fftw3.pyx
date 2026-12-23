@@ -238,8 +238,12 @@ cdef class _Pass:
         _destroy_plan(self.last)
 
 
-# A parallel region costs more than the transforms it splits unless each
-# thread gets enough of them; small grids run on fewer threads
+# Splitting a pass costs more than it saves unless each thread gets enough
+# transforms, so small grids are split for fewer threads. Only the split gets
+# smaller, never the OpenMP team: when a parallel region is smaller than the one
+# before it, libgomp ends the surplus threads, and the next full-size region has
+# to start new ones. With as many threads as cores, that region then waited
+# about 7 ms for them, longer than the whole product takes on a small grid.
 cdef enum:
     MIN_TRANSFORMS_PER_THREAD = 64
 
@@ -270,6 +274,7 @@ cdef class _Plans2D:
     Together that removes about a quarter of the transform work.
     """
     cdef:
+        # The grid size, and the number of threads the passes are split for
         readonly Py_ssize_t n, num_threads
         # The kernel and its full 2d spectrum, (n, n // 2 + 1)
         cnp.ndarray kernel_in, kernel_spec
@@ -459,8 +464,8 @@ cdef void matrix_multiply_fft_2d(
     out : memoryview
         Output matrix. Must be same size as ``w_coefficients``.
     num_threads : Py_ssize_t
-        The most threads to split the transforms across; small grids use
-        fewer.
+        The size of the OpenMP team. On small grids, only some of its threads
+        get transforms to run.
 
     """
     cdef:
@@ -468,14 +473,16 @@ cdef void matrix_multiply_fft_2d(
         Py_ssize_t n_fft_coeffs = kernel_tilde.shape[0]
         Py_ssize_t half = n_fft_coeffs // 2
         Py_ssize_t d, i, j
+        Py_ssize_t split_threads
         double norm = <double>n_fft_coeffs * n_fft_coeffs
         _Plans2D plans
         double *rows_in
         double *rows_out
 
-    num_threads = max(1, min(num_threads, half // MIN_TRANSFORMS_PER_THREAD))
+    num_threads = max(1, num_threads)
+    split_threads = max(1, min(num_threads, half // MIN_TRANSFORMS_PER_THREAD))
 
-    plans = _get_plans_2d(n_fft_coeffs, num_threads)
+    plans = _get_plans_2d(n_fft_coeffs, split_threads)
     rows_in = plans.rows_in_ptr
     rows_out = plans.rows_out_ptr
 
