@@ -155,6 +155,18 @@ class TestH2(unittest.TestCase):
                     self.assertLess(abs(actual_z / z - 1), limit)
                     self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected), limit)
 
+    def test_dense_lines(self):
+        # Points of a smooth 1-D layout have about as many others on either side, so that less than
+        # a tenth of the forces is left, and all of their errors
+        y = np.random.default_rng(0).normal(size=(6000, 1))
+        for scale, dof in [(10, 1), (30, 1), (30, 3), (100, 0.5)]:
+            expected, _ = exact(y * scale, dof)
+            for tolerance in (1e-2, 1e-3, 1e-5):
+                with self.subTest(scale=scale, dof=dof, tolerance=tolerance):
+                    force = _h2.repulsion(y * scale, dof, tolerance)[0]
+                    self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected),
+                                    0.5 * tolerance)
+
     def test_spread_out_and_shifted_layouts(self):
         # Neither the self term of a point, which dwarfs the rest of its row once the
         # points are far apart, nor the distance from the origin may cost accuracy

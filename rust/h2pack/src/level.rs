@@ -25,7 +25,7 @@ use crate::real::Real;
 /// The errors of the polynomials at most, relative to the tolerance. With these and the errors
 /// of the skeletons, forces are within the tolerance. In 1-D, those of different boxes cancel less,
 /// and higher orders cost next to nothing.
-const POLYNOMIALS: [f64; 3] = [0.2, 2.0, 2.0];
+const POLYNOMIALS: [f64; 3] = [0.02, 2.0, 2.0];
 /// The tolerance that skeletons are selected with, relative to the tolerance, in 1-D stricter for the
 /// same reasons
 pub(crate) const SKELETONS: [f64; 3] = [0.05, 0.5, 0.5];
