@@ -169,7 +169,7 @@ impl<T: Real, const D: usize> Bases<T, D> {
             );
             columns *= 2;
         }
-        let selected = decompose(&mut block, columns, SKELETONS * tolerance);
+        let selected = decompose(&mut block, columns, SKELETONS[D - 1] * tolerance);
         let rank = selected.skeleton.len();
         let skeleton: [Vec<f64>; D] =
             array::from_fn(|d| selected.skeleton.iter().map(|&i| places[d][i]).collect());

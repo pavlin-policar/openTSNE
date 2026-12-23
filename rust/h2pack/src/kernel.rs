@@ -63,7 +63,7 @@ impl Kernel {
         self.at(r2) * (x * x.ln_1p() + (x.ln_1p() - x))
     }
 
-    /// The width of boxes, in 2-D or 3-D, that K does not change across: next to its value at
+    /// The width of boxes, in up to 3-D, that K does not change across: next to its value at
     /// 0, by less than a small part of the tolerance over a few of them. A power of two.
     pub(crate) fn flat_width(&self, tolerance: f64) -> f64 {
         // Of 1 - K <= (dof + 1) / dof r² with r a diagonal of three boxes, in at most 3-D

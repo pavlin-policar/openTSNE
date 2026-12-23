@@ -18,7 +18,7 @@ use crate::simd::{Four, Simd, dispatch};
 
 /// Polynomials in a dimension at most
 pub(crate) const MAX_ORDER: usize = 17;
-/// The coefficients of a product. In 2-D, the last one is not in use
+/// The coefficients of a product. The last ones are only in use in 2-D or 3-D
 pub(crate) type Columns<T> = [T; 4];
 
 /// The coefficients of a child, if there is one, and a shift of its coordinates
@@ -236,6 +236,9 @@ fn filled<T: Copy, const N: usize>(buffer: &mut [MaybeUninit<T>; N], n: usize, v
 /// The start of the products whose first dimensions have the degrees `k`.
 #[inline(always)]
 fn start<const D: usize>(order: usize, k0: usize, k1: usize) -> usize {
+    if D == 1 {
+        return 0;
+    }
     let skipped = products(D, order) - products(D, order - k0);
     if D == 2 { skipped } else { skipped + products(2, order - k0) - products(2, order - k0 - k1) }
 }
@@ -374,17 +377,19 @@ fn add_points_body<S: Simd, const D: usize>(
     add_values::<S, D>(points, n, scale, order + 1, sums);
     let half = S::Real::of(0.5 / scale.wide());
     let mut at = 0;
-    for k0 in 0..order {
-        for k1 in 0..if D == 2 { 1 } else { order - k0 } {
+    for k0 in 0..if D == 1 { 1 } else { order } {
+        for k1 in 0..if D == 3 { order - k0 } else { 1 } {
             let size = order - k0 - k1;
             let row = |k0: usize, k1: usize| &sums[start::<D>(order + 1, k0, k1)..][..size];
             // Along the last dimension, and along the others
             let line = &sums[start::<D>(order + 1, k0, k1)..][..size + 1];
             let first = [row(k0 + 1, k1), row(k0.abs_diff(1), k1)];
-            let second = if D == 2 { first } else { [row(k0, k1 + 1), row(k0, k1.abs_diff(1))] };
+            let second = if D == 3 { [row(k0, k1 + 1), row(k0, k1.abs_diff(1))] } else { first };
             for (k, out) in out[at..][..size].iter_mut().enumerate() {
                 out[0] += line[k];
-                out[1] += half * (first[0][k] + first[1][k]);
+                if D >= 2 {
+                    out[1] += half * (first[0][k] + first[1][k]);
+                }
                 if D == 3 {
                     out[2] += half * (second[0][k] + second[1][k]);
                 }
@@ -434,12 +439,13 @@ fn add_values<S: Simd, const D: usize>(
             }
         }
         let mut to = 0;
-        for k0 in 0..order {
+        // In 1-D, the only one is T_0, which leaves out what fills up the last vector
+        for k0 in 0..if D == 1 { 1 } else { order } {
             for (plane, values) in planes.iter_mut().zip(values.chunks_exact(stride)) {
                 *plane = values[k0];
             }
-            if D == 2 {
-                add_lines::<S>(planes, values, [stride, order], &mut out[to..][..order - k0]);
+            if D <= 2 {
+                add_lines::<S>(planes, values, [stride, stride - order], &mut out[to..][..order - k0]);
                 to += order - k0;
                 continue;
             }
@@ -583,7 +589,10 @@ fn add_field_body<S: Simd, const D: usize>(
                 }
             }
         };
-        for k0 in 0..order {
+        if D == 1 {
+            sums = line(&mut from, order, &values[0]);
+        }
+        for k0 in 0..if D == 1 { 0 } else { order } {
             let plane = if D == 2 {
                 line(&mut from, order - k0, &values[1])
             } else {
@@ -730,6 +739,7 @@ mod tests {
 
     #[test]
     fn moments_and_fields_are_those_of_the_definition() {
+        check::<1>();
         check::<2>();
         check::<3>();
     }

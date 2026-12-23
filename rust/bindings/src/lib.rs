@@ -50,8 +50,8 @@ fn pool(threads: usize) -> PyResult<Arc<ThreadPool>> {
 
 fn check_dimension(n_dim: usize) -> PyResult<()> {
     match n_dim {
-        2 | 3 => Ok(()),
-        _ => Err(invalid("H2 requires a 2-D or 3-D embedding.")),
+        1..=3 => Ok(()),
+        _ => Err(invalid("H2 requires a 1-D, 2-D or 3-D embedding.")),
     }
 }
 
@@ -144,6 +144,7 @@ fn evaluate(
         pool.install(|| {
             check_finite(values)?;
             match n_dim {
+                1 => run::<1>(values, gradient, kernel, tolerance, compute_dof_grad),
                 2 => run::<2>(values, gradient, kernel, tolerance, compute_dof_grad),
                 _ => run::<3>(values, gradient, kernel, tolerance, compute_dof_grad),
             }
@@ -205,6 +206,7 @@ fn estimate_negative_gradient_h2(
 }
 
 enum AnyReference {
+    One(Reference<1>),
     Two(Reference<2>),
     Three(Reference<3>),
 }
@@ -239,6 +241,9 @@ impl H2Reference {
             pool.install(|| {
                 check_finite(values)?;
                 Ok(Self(match n_dim {
+                    1 => AnyReference::One(
+                        Reference::new(as_points(values), kernel, tolerance).map_err(failed)?,
+                    ),
                     2 => AnyReference::Two(
                         Reference::new(as_points(values), kernel, tolerance).map_err(failed)?,
                     ),
@@ -262,6 +267,7 @@ impl H2Reference {
     #[getter]
     fn compressed(&self) -> bool {
         match &self.0 {
+            AnyReference::One(r) => r.is_compressed(),
             AnyReference::Two(r) => r.is_compressed(),
             AnyReference::Three(r) => r.is_compressed(),
         }
@@ -272,6 +278,7 @@ impl H2Reference {
     #[getter]
     fn order(&self) -> usize {
         match &self.0 {
+            AnyReference::One(r) => r.order(),
             AnyReference::Two(r) => r.order(),
             AnyReference::Three(r) => r.order(),
         }
@@ -281,6 +288,7 @@ impl H2Reference {
     fn matches(&self, reference: PyReadonlyArray2<f64>, dof: f64, tolerance: f64) -> PyResult<bool> {
         let (values, kernel) = (coordinates(&reference)?, kernel(dof)?);
         Ok(match (&self.0, reference.shape()[1]) {
+            (AnyReference::One(r), 1) => r.matches(as_points(values), kernel, tolerance),
             (AnyReference::Two(r), 2) => r.matches(as_points(values), kernel, tolerance),
             (AnyReference::Three(r), 3) => r.matches(as_points(values), kernel, tolerance),
             _ => false,
@@ -299,6 +307,7 @@ impl H2Reference {
     ) -> PyResult<f64> {
         check_gradient(&gradient, &embedding)?;
         let n_dim = match self.0 {
+            AnyReference::One(_) => 1,
             AnyReference::Two(_) => 2,
             AnyReference::Three(_) => 3,
         };
@@ -332,6 +341,7 @@ impl H2Reference {
             pool.install(|| {
                 check_finite(values)?;
                 match &self.0 {
+                    AnyReference::One(r) => run(r, values, gradient),
                     AnyReference::Two(r) => run(r, values, gradient),
                     AnyReference::Three(r) => run(r, values, gradient),
                 }

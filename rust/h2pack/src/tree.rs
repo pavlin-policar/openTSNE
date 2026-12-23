@@ -60,11 +60,11 @@ impl<const D: usize> Tree<D> {
     ///
     /// # Panics
     ///
-    /// If `D` is not 2 or 3, there are no points or 2³² or more, the dimensions differ in
+    /// If `D` is not 1, 2 or 3, there are no points or 2³² or more, the dimensions differ in
     /// length, `max_leaf_points` is 0, `min_leaf_width` is not positive, or the
     /// root box is not finite.
     pub fn new(points: [Vec<f64>; D], root: Aabb<D>, max_leaf_points: usize, min_leaf_width: f64) -> Self {
-        const { assert!(D == 2 || D == 3) };
+        const { assert!(1 <= D && D <= 3) };
         let n = points[0].len();
         assert!(n > 0 && u32::try_from(n).is_ok(), "unsupported number of points: {n}");
         assert!(points.iter().all(|x| x.len() == n), "dimensions differ in length");
@@ -388,7 +388,10 @@ fn sort_by_part<const D: usize>(
             for (part, x) in part_of.iter_mut().zip(&x[points.clone()]) {
                 let place = (((x - corner) * scale) as u32).min(last);
                 // Bit l of the place is bit D l + j of the part
-                let place = (place & 1) | (place & 2) << (D - 1) | (place & 4) << (2 * (D - 1));
+                let place = match D {
+                    1 => place,
+                    _ => (place & 1) | (place & 2) << (D - 1) | (place & 4) << (2 * (D - 1)),
+                };
                 *part |= (place << j) as u8;
             }
         }

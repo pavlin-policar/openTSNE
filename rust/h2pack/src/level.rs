@@ -23,10 +23,12 @@ use crate::panels::{Panels, Staircase};
 use crate::real::Real;
 
 /// The errors of the polynomials at most, relative to the tolerance. With these and the errors
-/// of the skeletons, forces are within the tolerance.
-const POLYNOMIALS: f64 = 2.0;
-/// The tolerance that skeletons are selected with, relative to the tolerance
-pub(crate) const SKELETONS: f64 = 0.5;
+/// of the skeletons, forces are within the tolerance. In 1-D, those of different boxes cancel less,
+/// and higher orders cost next to nothing.
+const POLYNOMIALS: [f64; 3] = [0.2, 2.0, 2.0];
+/// The tolerance that skeletons are selected with, relative to the tolerance, in 1-D stricter for the
+/// same reasons
+pub(crate) const SKELETONS: [f64; 3] = [0.05, 0.5, 0.5];
 /// Beyond these orders, bases of the points of each box are better.
 const LARGEST_ORDER: usize = MAX_ORDER;
 /// The largest offset between two boxes of a level whose parents are near, in box widths
@@ -34,6 +36,8 @@ pub(crate) const LARGEST_OFFSET: i32 = 3;
 pub(crate) const OFFSETS: usize = 2 * LARGEST_OFFSET as usize + 1;
 /// How much more accurately than to the tolerance sources are selected
 const SOURCE_MARGIN: f64 = 0.1;
+/// How many distances sources have in 1-D
+const DISTANCES: usize = 48;
 /// Levels are kept while one of this many of the last layouts has used them, and others while all
 /// take no more than this many bytes. Fits that run at the same time may each need their own. But in
 /// 3-D, those of one layout take up to hundreds of megabytes, and a fit that learns the degrees of
@@ -306,7 +310,7 @@ impl<T: Real, const D: usize> Fit<T, D> {
         let kernels = if with_dof { 2 } else { 1 };
 
         let tests: [Vec<f64>; D] = {
-            let n = [9usize, if tolerance < 1e-4 { 7 } else { 5 }][D - 2];
+            let n = [33usize, 9, if tolerance < 1e-4 { 7 } else { 5 }][D - 1];
             array::from_fn(|d| {
                 let place = |i: usize| 2.0 * (i / n.pow(d as u32) % n) as f64 / (n - 1) as f64 - 1.0;
                 (0..n.pow(D as u32)).map(place).collect()
@@ -315,7 +319,7 @@ impl<T: Real, const D: usize> Fit<T, D> {
         let mut scales = Vec::new();
         let expected =
             sample(&tests.each_ref().map(|x| x.iter().map(|v| v * half).collect()), &first, &mut scales);
-        let limit = POLYNOMIALS * tolerance * largest(&expected);
+        let limit = POLYNOMIALS[D - 1] * tolerance * largest(&expected);
         if limit == 0.0 || !limit.is_finite() {
             return None;
         }
@@ -335,7 +339,7 @@ impl<T: Real, const D: usize> Fit<T, D> {
 
             let mut values = sample(&nodes, &sources, &mut Vec::new());
             let columns = kernels * sources[0].len();
-            let selected = decompose(&mut values, columns, SKELETONS * tolerance);
+            let selected = decompose(&mut values, columns, SKELETONS[D - 1] * tolerance);
             let rank = selected.skeleton.len();
             let basis = coefficients(&grid, &degrees, &selected.basis, rank);
             let skeleton: [Vec<f64>; D] =
@@ -474,7 +478,7 @@ pub(crate) fn selected_sources<const D: usize>(
     ]);
     let points: [Vec<f64>; D] = points.map(|x| x.iter().map(|v| v * 0.5 * width).collect());
     // The kernel with points all over the box, one row for each source
-    let n = [13usize, 7][D - 2];
+    let n = [49usize, 13, 7][D - 1];
     let place = |i: usize, d: usize| ((i / n.pow(d as u32) % n) as f64 / (n - 1) as f64 - 0.5) * width;
     let inner: [Vec<f64>; D] = array::from_fn(|d| (0..n.pow(D as u32)).map(|i| place(i, d)).collect());
     let mut columns = inner[0].len();
@@ -499,9 +503,16 @@ pub(crate) fn selected_sources<const D: usize>(
 }
 
 /// The surfaces of boxes around the origin with these half widths, each with a number of
-/// points along an edge, in 2-D and in 3-D.
+/// points along an edge, in 2-D and in 3-D. In 1-D, where a surface is two points, these are
+/// `DISTANCES` others, the closer together the nearer they are.
 fn shells<const D: usize, const S: usize>(shells: [(f64, [usize; 2]); S]) -> [Vec<f64>; D] {
     let mut points: [Vec<f64>; D] = array::from_fn(|_| Vec::new());
+    if D == 1 {
+        let nearest = shells[0].0;
+        let distances = (0..DISTANCES).map(|i| nearest * DISTANCES as f64 / (DISTANCES - i) as f64);
+        points[0].extend(distances.flat_map(|x| [-x, x]));
+        return points;
+    }
     for (radius, n) in shells {
         let n = n[D - 2];
         for i in 0..n.pow(D as u32) {

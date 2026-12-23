@@ -70,10 +70,12 @@ fn check<const D: usize>(points: &[[f64; D]], dof: f64, tolerance: f64, limit: f
 fn repulsions_are_those_of_all_pairs() {
     for dof in [1.0, 0.6, 3.0] {
         for (n, limit) in [(999, 1e-11), (4000, 5e-3)] {
+            check(&points::<1>(1, n, 100.0), dof, 1e-3, limit);
             check(&points::<2>(1, n, 20.0), dof, 1e-3, limit);
             check(&points::<3>(2, n, 8.0), dof, 1e-3, limit);
         }
     }
+    check(&points::<1>(1, 4000, 100.0), 1.0, 1e-6, 5e-6);
     check(&points::<2>(1, 4000, 20.0), 1.0, 1e-6, 5e-6);
     for dof in [1.0, 0.5] {
         // A normal layout, whose forces are small next to their terms
@@ -94,6 +96,7 @@ fn boxes_that_lie_apart_are_compressed_where_it_is_faster() {
     assert!(!is_compressed(&points::<3>(2, 4000, 8.0), true));
     assert!(!is_compressed(&[[2.5, -1.0]; 2500], true));
     // Bases
+    assert!(is_compressed(&points::<1>(1, 4000, 100.0), true));
     assert!(is_compressed(&points::<2>(1, 4000, 20.0), true));
     assert!(is_compressed(&points::<3>(2, 4000, 8.0), false));
     assert!(is_compressed(&points::<3>(2, 16_000, 12.0), true));
@@ -126,6 +129,7 @@ fn tight_groups_far_apart() {
                     _ if dof > 1.0 => 5e-2,
                     _ => 1e-2,
                 };
+                check(&groups::<1>(n, distance, spread), dof, 1e-3, limit);
                 check(&groups::<2>(n, distance, spread), dof, 1e-3, limit);
                 check(&groups::<3>(n, distance, spread), dof, 1e-3, limit);
             }
@@ -141,6 +145,7 @@ fn kernels_that_are_almost_normal() {
     for dof in [1e4, 1e6, 1e8, 1e12] {
         for n in [999, 1200] {
             let limit = if n < 1000 { 1e-10 } else { 1e-3 };
+            check(&points::<1>(16, n, 2.0), dof, 1e-3, limit);
             check(&points::<2>(16, n, 2.0), dof, 1e-3, limit);
             check(&points::<3>(16, n, 2.0), dof, 1e-3, limit);
         }
@@ -152,6 +157,7 @@ fn kernels_that_are_almost_normal() {
 fn kernels_with_the_bases_of_others() {
     for steps in [-24.5f64, -0.5, 0.49, 20.5] {
         let dof = (steps / 16.0).exp2();
+        check(&points::<1>(1, 4000, 100.0), dof, 1e-3, 1e-3);
         check(&points::<2>(1, 4000, 20.0), dof, 1e-3, 1e-3);
         check(&points::<3>(2, 4000, 8.0), dof, 1e-3, 1e-3);
         check(&points::<3>(3, 4000, 2.0), dof, 1e-5, 1e-5);
@@ -161,10 +167,12 @@ fn kernels_with_the_bases_of_others() {
 #[test]
 fn layouts_of_any_extent() {
     for extent in [1e-9, 1e-3, 1e3, 1e6, 1e12] {
+        check(&points::<1>(4, 2500, extent), 1.0, 1e-3, 5e-3);
         check(&points::<2>(4, 2500, extent), 1.0, 1e-3, 5e-3);
     }
     // With few degrees of freedom, the kernel falls slowly: what fills up vectors must be far away
     for extent in [1e14, 1e19, 1e30] {
+        check(&points::<1>(4, 2500, extent), 0.1, 1e-3, 1e-3);
         check(&points::<2>(4, 2500, extent), 0.1, 1e-3, 1e-3);
         check(&points::<3>(4, 2500, extent), 0.1, 1e-3, 1e-3);
         check(&points::<2>(4, 2500, extent), 0.1, 1e-10, 1e-9);
@@ -194,6 +202,9 @@ fn points_in_one_place() {
             check(&layout, dof, 1e-3, 5e-3);
         }
     }
+    let mut layout = points::<1>(5, 4300, 100.0);
+    layout[..3000].fill([1.0]);
+    check(&layout, 1.0, 1e-3, 5e-3);
     let mut layout = points::<3>(5, 4300, 8.0);
     layout[..3000].fill([1.0, 2.0, -1.0]);
     check(&layout, 1.0, 1e-3, 5e-3);
@@ -241,6 +252,7 @@ fn close_points_in_large_boxes() {
         for close in [1, 40] {
             for (distance, dof) in [(1e-3, 1.0), (1e-2, 0.6), (0.3, 1.0), (0.1, 5.0)] {
                 for tolerance in [1e-3, 1e-5] {
+                    check(&sparse::<1>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
                     check(&sparse::<2>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
                     check(&sparse::<3>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
                 }
@@ -262,6 +274,7 @@ fn dof_terms_are_accurate_relative_to_themselves() {
     }
     for extent in [0.01, 1.0, 20.0] {
         for dof in [0.5, 1.0, 5.0] {
+            check::<1>(extent, dof, 1e-3);
             check::<2>(extent, dof, 1e-3);
             check::<3>(extent, dof, 1e-3);
         }
@@ -274,6 +287,7 @@ fn dof_terms_are_accurate_relative_to_themselves() {
 fn kernels_that_fall_fast() {
     // The last is 0 a box width away from the larger boxes
     for dof in [10.0, 50.0, 200.0, 1e3] {
+        check(&points::<1>(12, 4000, 1e3), dof, 1e-3, 5e-3);
         check(&points::<2>(12, 4000, 60.0), dof, 1e-3, 5e-3);
         check(&points::<3>(12, 4000, 20.0), dof, 1e-3, 5e-3);
     }
@@ -288,12 +302,15 @@ fn forces_across_a_distance_count() {
         (0..side.pow(D as u32)).map(|i| std::array::from_fn(|k| place(i, k))).collect()
     }
     // Next to K of a point and itself, that of neighbors is below single precision
+    check(&lattice::<1>(3000, 1e3), 1.0, 1e-3, 1e-3);
     check(&lattice::<2>(55, 1e3), 1.0, 1e-3, 1e-3);
     check(&lattice::<3>(15, 10.0), 5.0, 1e-3, 1e-3);
     for dof in [12.0, 50.0, 200.0] {
+        check(&points::<1>(14, 3000, 1e5), dof, 1e-3, 1e-4);
         check(&points::<2>(14, 3000, 3e3), dof, 1e-3, 1e-4);
         check(&points::<3>(14, 3000, 200.0), dof, 1e-3, 1e-4);
         for distance in [1.0, 4.5, 10.0] {
+            check(&lattice::<1>(3000, distance), dof, 1e-3, 1e-3);
             check(&lattice::<2>(55, distance), dof, 1e-3, 1e-3);
             check(&lattice::<3>(15, distance), dof, 1e-3, 1e-3);
         }
@@ -379,17 +396,20 @@ fn check_reference<const D: usize>(n: usize, dof: f64, tolerance: f64, limit: f6
     assert!(!reference.matches(&layout, Kernel::new(dof + 0.1), tolerance));
     assert!(!reference.matches(&layout, kernel, 0.5 * tolerance));
     assert!(!reference.matches(&layout[1..], kernel, tolerance));
-    layout[7][1] += 1e-9;
+    layout[7][D - 1] += 1e-9;
     assert!(!reference.matches(&layout, kernel, tolerance));
 }
 
 #[test]
 fn a_reference_repels_other_points() {
     for dof in [1.0, 0.6, 1.5] {
+        check_reference::<1>(120, dof, 1e-3, 1e-11);
+        check_reference::<1>(6000, dof, 1e-3, 1e-2);
         check_reference::<2>(120, dof, 1e-3, 1e-11);
         check_reference::<2>(6000, dof, 1e-3, 1e-2);
         check_reference::<3>(6000, dof, 1e-3, 1e-2);
     }
+    check_reference::<1>(6000, 1.0, 1e-5, 1e-4);
     check_reference::<2>(6000, 1.0, 1e-5, 1e-4);
 }
 
@@ -418,6 +438,7 @@ fn a_reference_repels_points_far_from_everything() {
         }
     }
     for dof in [1.0, 3.0, 10.0, 100.0] {
+        check::<1>(dof);
         check::<2>(dof);
         check::<3>(dof);
     }

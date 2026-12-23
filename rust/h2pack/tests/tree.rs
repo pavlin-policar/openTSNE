@@ -86,6 +86,9 @@ fn trees_count_every_pair_once() {
     let mut random = Random(42);
     for n in [101, 2_047, 5_000, 50_000] {
         let (levels, far, near) =
+            check::<1>("clusters 1-D", &random.clusters(n, 1, 20, 80.0, 6.0), 100, 1e-6);
+        assert!(n < 5_000 || (levels > 2 && far > n / 200 && near > n / 200));
+        let (levels, far, near) =
             check::<2>("clusters 2-D", &random.clusters(n, 2, 20, 80.0, 6.0), 100, 1e-6);
         // Trees without far pairs would say little
         assert!(n < 5_000 || (levels > 2 && far > n / 200 && near > n / 200));

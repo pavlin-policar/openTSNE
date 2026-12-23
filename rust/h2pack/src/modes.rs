@@ -214,6 +214,11 @@ fn entries<const D: usize>(degrees: &Degrees<D>, differences: &Differences, seri
             }
         }
     };
+    if D == 1 {
+        line.copy_from_slice(series);
+        last(&line, [0; D], [0; D], &mut out);
+        return out;
+    }
     for k0 in 0..order {
         for l0 in 0..order {
             differences.combine(k0, l0, series, &mut plane);

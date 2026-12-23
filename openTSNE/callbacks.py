@@ -62,8 +62,7 @@ class ErrorApproximations(Callback):
     """Check how good the error approximations are. Of course, we use an
     approximation for P so this itself is an approximation.
 
-    The errors of methods that do not support the dimension of the embedding stay
-    empty: interpolation has no 3-D embeddings, and H2 no 1-D ones."""
+    The errors of interpolation, which has no 3-D embeddings, stay empty for these."""
 
     def __init__(self, P: csr_matrix):
         self.P = P.copy()
@@ -86,11 +85,10 @@ class ErrorApproximations(Callback):
             )
             self.fft_errors.append(fft_error)
 
-        if embedding.shape[1] in (2, 3):
-            h2_error = kl_divergence_h2(
-                embedding, self.P, state.dof, {"tolerance": 1e-3}, should_eval_error=True
-            ).error
-            self.h2_errors.append(h2_error)
+        h2_error = kl_divergence_h2(
+            embedding, self.P, state.dof, {"tolerance": 1e-3}, should_eval_error=True
+        ).error
+        self.h2_errors.append(h2_error)
 
         self.exact_errors.append(exact_error)
         self.bh_errors.append(bh_error)
@@ -112,6 +110,5 @@ class ErrorApproximations(Callback):
                 % (np.mean(fft_diff), np.std(fft_diff))
             )
 
-        if self.h2_errors:
-            h2_diff = np.array(self.h2_errors) - exact_errors
-            print("H2: mean difference %.4f (±%.4f)" % (np.mean(h2_diff), np.std(h2_diff)))
+        h2_diff = np.array(self.h2_errors) - exact_errors
+        print("H2: mean difference %.4f (±%.4f)" % (np.mean(h2_diff), np.std(h2_diff)))

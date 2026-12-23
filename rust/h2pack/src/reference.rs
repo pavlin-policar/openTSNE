@@ -23,9 +23,9 @@ type Buffer = [f64; CHUNK];
 /// points up to 15 of their widths away. This covers the range that openTSNE limits new points
 /// to.
 const MARGIN: f64 = 0.25;
-/// The number of points in a leaf at most, in 2-D and in 3-D. Fewer make for faster sums, but
+/// The number of points in a leaf at most, in 1-D, 2-D and 3-D. Fewer make for faster sums, but
 /// the fields take longer to expand. Optimizing new points takes hundreds of sums.
-const LEAF_POINTS: [usize; 2] = [80, 120];
+const LEAF_POINTS: [usize; 3] = [80, 80, 120];
 /// By how much what boxes add to a point one width away may exceed what they add to this one. They
 /// are accurate relative to the former. With few degrees of freedom, a point is never that far
 /// from everything.
@@ -117,7 +117,7 @@ impl<const D: usize> Reference<D> {
         if points.len() >= MIN_COMPRESSED_POINTS {
             let centered = center(points)?;
             let center = centered.center;
-            let divided = divide(centered, kernel, tolerance, LEAF_POINTS[D - 2])?;
+            let divided = divide(centered, kernel, tolerance, LEAF_POINTS[D - 1])?;
             coords = array::from_fn(|k| divided.order().iter().map(|&i| points[i as usize][k]).collect());
             // Boxes that K does not change across have one from any distance
             let flat_width = kernel.flat_width(tolerance);
@@ -136,6 +136,7 @@ impl<const D: usize> Reference<D> {
         }
         let mut reference = Self { kernel, tolerance, coords, tree };
         let fields = reference.tree.as_ref().zip(bases.as_ref()).and_then(|(tree, bases)| match D {
+            1 => reference.expand::<3>(tree, bases),
             2 => reference.expand::<4>(tree, bases),
             _ => reference.expand::<5>(tree, bases),
         });

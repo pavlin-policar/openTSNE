@@ -464,7 +464,7 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         appropriate and can be set using one of the following aliases: ``fft``,
         ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
         ``h2`` or ``H2`` uses a hierarchy built on the reference embedding
-        in 2-D or 3-D.
+        in 1-D, 2-D or 3-D.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
@@ -644,7 +644,7 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             interpolation method is more appropriate and can be set using one of
             the following aliases: ``fft``, ``FFT`` or ``interpolation``.
             ``auto`` chooses between these methods. ``h2`` or ``H2`` uses
-            a hierarchy built on the reference embedding in 2-D or 3-D.
+            a hierarchy built on the reference embedding in 1-D, 2-D or 3-D.
 
         theta: float
             This is the trade-off parameter between speed and accuracy of the
@@ -860,7 +860,7 @@ class TSNEEmbedding(_EmbeddingArray):
         appropriate and can be set using one of the following aliases: ``fft``,
         ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
         ``h2`` or ``H2`` selects the hierarchical matrix approximation
-        for 2-D or 3-D embeddings, including ``transform``.
+        for 1-D, 2-D or 3-D embeddings, including ``transform``.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
@@ -1120,7 +1120,7 @@ class TSNEEmbedding(_EmbeddingArray):
 
         negative_gradient_method: str
             ``h2`` or ``H2`` selects the hierarchical matrix approximation
-            for 2-D or 3-D embeddings. ``auto`` never selects H2. It
+            for 1-D, 2-D or 3-D embeddings. ``auto`` never selects H2. It
             chooses between Barnes-Hut (``bh``, ``BH``,
             ``barnes-hut``) for smaller data sets and interpolation (``fft``,
             ``FFT``, ``interpolation``) for larger ones.
@@ -1889,8 +1889,8 @@ class TSNE(BaseEstimator):
         ``FFT`` or ``interpolation``. Alternatively, you can use ``auto`` to
         approximately select the faster method.
 
-        ``h2`` or ``H2`` selects the hierarchical matrix approximation for 2-D
-        or 3-D embeddings. ``auto`` never selects H2. During ``transform``, the
+        ``h2`` or ``H2`` selects the hierarchical matrix approximation for 1-D,
+        2-D or 3-D embeddings. ``auto`` never selects H2. During ``transform``, the
         hierarchy is built only on the fitted points.
 
     callbacks: Union[Callable, List[Callable]]

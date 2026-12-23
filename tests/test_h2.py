@@ -99,7 +99,7 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(seen[0], {"tolerance": 1e-4})
 
     def test_error_where_an_optimization_continues(self):
-        for d in (2, 3):
+        for d in (1, 2, 3):
             with self.subTest(d=d):
                 y = embedding(n=1200, d=d).optimize(3, dof="auto")
                 states = []
@@ -143,7 +143,7 @@ class TestH2(unittest.TestCase):
     def test_direct_and_compressed_forces(self):
         # On these normal layouts, relative force and Z errors were below 0.0006.
         # Leave room for the different rounding of other platforms.
-        for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
+        for d, dof in [(1, 1), (2, 1), (3, 1), (1, 0.8), (2, 0.8), (3, 2)]:
             for n in (999, 4000):
                 with self.subTest(d=d, dof=dof, n=n):
                     # Wide enough for boxes that lie apart
@@ -242,7 +242,7 @@ class TestH2(unittest.TestCase):
 
     def test_dof_term_of_compact_layouts(self):
         # Its kernel is tiny next to that of the force where points are close
-        for d in (2, 3):
+        for d in (1, 2, 3):
             for scale in (1e-2, 1, 10):
                 for dof in (0.5, 1, 5):
                     with self.subTest(d=d, scale=scale, dof=dof):
@@ -269,9 +269,8 @@ class TestH2(unittest.TestCase):
             self.assertAlmostEqual(results[0].error, kl, places=11)
 
     def test_invalid_inputs(self):
-        for d in (1, 4):
-            with self.assertRaisesRegex(ValueError, "2-D or 3-D"):
-                embedding(d=d).optimize(1)
+        with self.assertRaisesRegex(ValueError, "1-D, 2-D or 3-D"):
+            embedding(d=4).optimize(1)
         for dof in (0, -1, np.nan, np.inf, 1e-315, 1e-11, 1e16, 1e308):
             for n in (8, 1000):
                 with self.assertRaisesRegex(ValueError, "degrees of freedom"):
@@ -309,7 +308,7 @@ class TestH2(unittest.TestCase):
     def test_partial_gradient_and_normalization(self):
         rng = np.random.default_rng(42)
         for n in (120, 3100):
-            for d, dof in [(2, 1), (2, 0.6), (3, 1.5)]:
+            for d, dof in [(1, 1), (2, 1), (2, 0.6), (3, 1.5)]:
                 with self.subTest(n=n, d=d, dof=dof):
                     ref = rng.normal(size=(n, d)) * 3
                     query = rng.normal(size=(17, d)) * 3
@@ -438,6 +437,7 @@ class TestH2(unittest.TestCase):
         rng = np.random.default_rng(42)
         normal = rng.normal(size=(6000, 2)) * 20
         solid = rng.normal(size=(6000, 3)) * 15
+        line = rng.normal(size=(6000, 1)) * 100
         # No reference points where the queries are, so that no leaf holds them
         corner = rng.uniform(-60, 60, size=(9000, 2))
         corner = corner[(corner < 0).any(axis=1)]
@@ -445,6 +445,8 @@ class TestH2(unittest.TestCase):
             ("normal", normal, normal[:150] + 0.3, 1, 1e-3, True),
             ("low dof", normal, normal[:150] + 0.3, 0.3, 1e-3, True),
             ("strict", normal, normal[:150] + 0.3, 1, 1e-5, True),
+            ("1-D", line, line[:150] + 0.3, 0.8, 1e-3, True),
+            ("1-D, strict", line, line[:150] + 0.3, 1, 1e-6, True),
             ("3-D", solid, solid[:150] + 0.3, 0.8, 1e-3, True),
             ("empty corner", corner, rng.uniform(1, 59, size=(150, 2)), 1, 1e-3, True),
             # On the ball that new points are limited to, partly outside of the root box
@@ -543,8 +545,8 @@ class TestH2(unittest.TestCase):
                                 restored.transform(x[-4:], **params, **kwargs), result)
 
     def test_dof_gradient_term(self):
-        # Direct below 1,000 points. From there on from a tree, in 2-D with an H2 matrix
-        for d, dof in [(2, 1), (3, 1), (2, 0.8), (3, 2)]:
+        # Direct below 1,000 points. From there on from a tree, in 1-D and 2-D with an H2 matrix
+        for d, dof in [(1, 1), (1, 0.8), (2, 1), (3, 1), (2, 0.8), (3, 2)]:
             for n in (999, 2100):
                 with self.subTest(d=d, dof=dof, n=n):
                     y = np.random.default_rng(42).normal(size=(n, d)) * 5
@@ -554,7 +556,7 @@ class TestH2(unittest.TestCase):
 
     def test_dof_term_leaves_the_repulsion_within_the_tolerance(self):
         # With the dof term, matrices have bases that hold for its kernel as well
-        for d, dof in [(2, 1), (2, 0.8), (3, 2)]:
+        for d, dof in [(1, 0.8), (2, 1), (2, 0.8), (3, 2)]:
             with self.subTest(d=d, dof=dof):
                 y = np.random.default_rng(42).normal(size=(2100, d)) * 5
                 self.assertTrue(_h2.repulsion(y, dof)[3])
@@ -568,10 +570,10 @@ class TestH2(unittest.TestCase):
 
     def test_dof_gradient_matches_barnes_hut(self):
         # Barnes-Hut at theta 0 sums over all pairs
-        y = embedding()
-        a, p = np.asarray(y), y.affinities.P
         params = {"tolerance": 1e-3}
-        for dof in (1, 0.8, 2.5):
+        for d, dof in [(1, 0.8), (2, 1), (2, 0.8), (2, 2.5)]:
+            y = embedding(d=d)
+            a, p = np.asarray(y), y.affinities.P
             expected = kl_divergence_bh(a, p, dof, {"theta": 0}, compute_dof_grad=True,
                                         should_eval_error=True)
             actual = kl_divergence_h2(a, p, dof, params, compute_dof_grad=True,
@@ -604,7 +606,7 @@ class TestH2(unittest.TestCase):
         # raises if the corrected KL divergence differs from the one recomputed
         rng = np.random.RandomState(0)
         x = np.vstack((rng.normal(+1, 1, (1500, 4)), rng.normal(-1, 1, (1500, 4))))
-        cases = [(1, 2, 5), (1, 2, linear_schedule(12, 1, 10)), (0.6, 3, 5), ("auto", 2, 5)]
+        cases = [(1, 2, 5), (1, 2, linear_schedule(12, 1, 10)), (0.6, 3, 5), ("auto", 2, 5), ("auto", 1, 5)]
         for dof, n_components, exaggeration in cases:
             with self.subTest(dof=dof, exaggeration=exaggeration):
                 y = TSNE(neighbors="exact", negative_gradient_method="h2", dof=dof,

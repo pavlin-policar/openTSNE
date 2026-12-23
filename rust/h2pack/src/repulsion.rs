@@ -297,9 +297,10 @@ fn add_forces<T: Real, const D: usize>(
     };
     // A const expression cannot add 1 to D
     let (mut y, totals, of_leaves) = match D {
+        1 => product::<T, D, 2, _>(tree, bases, kernel, &local, width, with_dof, of_leaf),
         2 => product::<T, D, 3, _>(tree, bases, kernel, &local, width, with_dof, of_leaf),
         3 => product::<T, D, 4, _>(tree, bases, kernel, &local, width, with_dof, of_leaf),
-        _ => unreachable!("trees have 2 or 3 dimensions"),
+        _ => unreachable!("trees have 1 to 3 dimensions"),
     };
     let start = Sums { k: totals.k, m: totals.m, ..Sums::default() };
     let mut sums = of_leaves.into_iter().fold(start, Sums::plus);
@@ -492,7 +493,7 @@ pub(crate) fn divide<const D: usize>(
 /// stricter the tolerance is and the faster the kernel falls. This has to follow from the arguments
 /// alone, and not from what has been kept, so that the same ones give the same result.
 fn points_without_bases<const D: usize>(kernel: Kernel, tolerance: f64) -> usize {
-    if D == 2 {
+    if D <= 2 {
         return 0;
     }
     // Measured. For fast kernels, most of the pairs are left out
@@ -506,6 +507,8 @@ fn points_without_bases<const D: usize>(kernel: Kernel, tolerance: f64) -> usize
 /// The number of points in a leaf at most, where a product is fastest.
 fn leaf_points<const D: usize>(kernel: Kernel, with_dof: bool) -> usize {
     match (D, kernel.dof() == 1.0 && !with_dof) {
+        (1, true) => 96,
+        (1, false) => 48,
         (2, true) => 130,
         (2, false) => 70,
         (_, true) => 300,

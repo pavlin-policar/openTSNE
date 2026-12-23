@@ -6,8 +6,11 @@ use std::f64::consts::PI;
 
 use crate::simd::{Simd, dispatch, mul_add};
 
-/// The largest order that is tried.
-pub(crate) const LARGEST_ORDER: usize = 10;
+/// The largest order that is tried in 1-D, in 2-D and in 3-D, where it takes a power of it in values
+const LARGEST_ORDERS: [usize; 3] = [16, 10, 10];
+const LARGEST_ORDER: usize = LARGEST_ORDERS[0];
+/// The errors at most, relative to the tolerance. In 1-D, those of different boxes cancel less
+const ERRORS: [f64; 3] = [0.1, 1.0, 1.0];
 /// Fields that share one polynomial: Σ q and the up to 3 components of a force.
 pub(crate) const FIELDS: usize = 4;
 type Values = [f64; FIELDS];
@@ -47,10 +50,12 @@ impl<const D: usize> Expansion<D> {
                 if k == 0 { 3.0 } else { [0.0, 0.5, 1.0, 2.0, 3.0][i / 5usize.pow(k as u32 - 1) % 5] }
             })
         });
-        let tests: Vec<[f64; D]> = (0..9usize.pow(D as u32))
-            .map(|i| array::from_fn(|k| (i / 9usize.pow(k as u32) % 9) as f64 * 0.25 - 1.0))
-            .collect();
-        (3..=LARGEST_ORDER).map(Self::new).find(|expansion| {
+        let n = [33usize, 9, 9][D - 1];
+        let place = |i: usize| 2.0 * (i % n) as f64 / (n - 1) as f64 - 1.0;
+        let tests: Vec<[f64; D]> =
+            (0..n.pow(D as u32)).map(|i| array::from_fn(|k| place(i / n.pow(k as u32)))).collect();
+        let tolerance = ERRORS[D - 1] * tolerance;
+        (3..=LARGEST_ORDERS[D - 1]).map(Self::new).find(|expansion| {
             sources.clone().all(|source| {
                 // The logarithm of q and the difference to the source
                 let at = |x: [f64; D]| {
@@ -145,7 +150,7 @@ fn evaluate_body<S: Simd<Real = f64>, const D: usize>(
         }
         sums
     };
-    let mut reduced = [[0.0; FIELDS]; LARGEST_ORDER * LARGEST_ORDER];
+    let mut reduced = [[0.0; FIELDS]; LARGEST_ORDERS[1] * LARGEST_ORDERS[2]];
     let mut n = coefficients.len() / order;
     for (to, row) in reduced.iter_mut().zip(coefficients.chunks_exact(order)) {
         *to = combine(row, &basis[D - 1]);
