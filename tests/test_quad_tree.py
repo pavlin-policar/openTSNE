@@ -197,35 +197,36 @@ class TestQuadTreeCoincidentPoints(unittest.TestCase):
     separate anything, so the tree terminates only if each new copy is judged
     close to the center of mass the earlier copies left behind.
 
-    A runaway split overflows the stack and kills the process, so each tree is
-    built in a subprocess.
+    A runaway split overflows the stack and kills the process, so the trees are
+    built in a subprocess, which prints each case before building it.
 
     """
-
-    def build_in_subprocess(self, value, n_points, n_dims):
-        package_root = os.path.dirname(os.path.dirname(openTSNE.__file__))
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(
-            p for p in (package_root, env.get("PYTHONPATH")) if p
-        )
-        code = (
-            "import numpy as np\n"
-            "from openTSNE.quad_tree import QuadTree\n"
-            f"QuadTree(np.full(({n_points}, {n_dims}), {value!r}))\n"
-        )
-        return subprocess.run(
-            [sys.executable, "-c", code], env=env, capture_output=True, timeout=120
-        )
 
     def test_many_identical_points(self):
         # Enough copies that a running mean of the form (c * n + p) / (n + 1)
         # drifts by thousands of ulps away from p. 1e9 + 0.3 has an ulp above
         # 1e-7, so any absolute threshold of 1e-6 is only a few ulps there.
-        for value in (3.7, 12345.678, 1e9 + 0.3):
-            for n_dims in (1, 2, 3):
-                with self.subTest(value=value, n_dims=n_dims):
-                    result = self.build_in_subprocess(value, 200_000, n_dims)
-                    self.assertEqual(result.returncode, 0, result.stderr.decode()[-2000:])
+        code = (
+            "import numpy as np\n"
+            "from openTSNE.quad_tree import QuadTree\n"
+            "for value in (3.7, 12345.678, 1e9 + 0.3):\n"
+            "    for n_dims in (1, 2, 3):\n"
+            "        print(f'value={value!r}, n_dims={n_dims}', flush=True)\n"
+            "        QuadTree(np.full((200_000, n_dims), value))\n"
+            "print('done')\n"
+        )
+        package_root = os.path.dirname(os.path.dirname(openTSNE.__file__))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (package_root, env.get("PYTHONPATH")) if p
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        output = result.stdout + result.stderr[-2000:]
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(result.stdout.split()[-1], "done", output)
 
 
 if __name__ == "__main__":
