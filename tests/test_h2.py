@@ -183,6 +183,24 @@ class TestH2(unittest.TestCase):
                     self.assertLess(np.linalg.norm(force - expected) / np.linalg.norm(expected),
                                     0.5 * tolerance)
 
+    def test_new_points_on_dense_lines(self):
+        # As for the points of the layout, little is left of the forces. At a high dof, new points take
+        # them from skeletons
+        rng = np.random.default_rng(0)
+        centers = np.random.default_rng(1).normal(size=(30, 1))
+        ref, query = (40 * (centers[rng.integers(30, size=n)] + 0.2 * rng.normal(size=(n, 1)))
+                      for n in (100_000, 300))
+        for dof in (1, 3, 5, 30):
+            shift = query - ref.T
+            q = (1 + shift ** 2 / dof) ** -dof
+            expected = (q / (1 + shift ** 2 / dof) * shift).sum(1, keepdims=True) / q.sum(1, keepdims=True)
+            for tolerance in (1e-3, 1e-5):
+                with self.subTest(dof=dof, tolerance=tolerance):
+                    gradient = np.zeros_like(query)
+                    _h2.H2Reference(ref, dof, tolerance).subtract(query, gradient)
+                    self.assertLess(np.linalg.norm(gradient + expected) / np.linalg.norm(expected),
+                                    0.5 * tolerance)
+
     def test_spread_out_and_shifted_layouts(self):
         # Neither the self term of a point, which dwarfs the rest of its row once the
         # points are far apart, nor the distance from the origin may cost accuracy

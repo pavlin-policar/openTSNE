@@ -28,7 +28,7 @@ use crate::real::Real;
 const POLYNOMIALS: [f64; 3] = [0.02, 2.0, 2.0];
 /// The tolerance that skeletons are selected with, relative to the tolerance, in 1-D stricter for the
 /// same reasons
-pub(crate) const SKELETONS: [f64; 3] = [0.05, 0.5, 0.5];
+pub(crate) const SKELETONS: [f64; 3] = [0.005, 0.5, 0.5];
 /// Beyond these orders, bases of the points of each box are better.
 const LARGEST_ORDER: usize = MAX_ORDER;
 /// The largest offset between two boxes of a level whose parents are near, in box widths
