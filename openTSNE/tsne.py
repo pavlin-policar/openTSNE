@@ -2290,6 +2290,14 @@ def _add_attraction(
     if reference_embedding is None:
         reference_embedding = embedding
 
+    # The compiled code below trusts the indices of `P`
+    if P.shape != (len(embedding), len(reference_embedding)):
+        raise ValueError(
+            "Expected affinities of shape %s, one for each pair of a point and a "
+            "reference point, but got %s."
+            % ((len(embedding), len(reference_embedding)), P.shape)
+        )
+
     sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
         P.indices,
         P.indptr,
@@ -2379,6 +2387,22 @@ def kl_divergence_bh(
     )
 
 
+def _check_interpolation_grid(reference_embedding, dof, fft_params):
+    """Raise unless the grid of a reference is one for this dof and these parameters.
+    Read with another number of interpolation points, it gives wrong forces, or is read
+    beyond its end."""
+    grid_params = reference_embedding.interp_params
+    if (
+        grid_params is None
+        or reference_embedding.interp_dof != dof
+        or any(fft_params.get(name, value) != value for name, value in grid_params.items())
+    ):
+        raise ValueError(
+            "The interpolation grid of the reference embedding was built for another "
+            "`dof` or other parameters, or is missing."
+        )
+
+
 def kl_divergence_fft(
     embedding,
     P,
@@ -2391,6 +2415,8 @@ def kl_divergence_fft(
     **_,
 ):
     _check_dof_grad(reference_embedding, compute_dof_grad)
+    if reference_embedding is not None:
+        _check_interpolation_grid(reference_embedding, dof, fft_params)
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
     alpha_grad_neg = 0.0
 
@@ -2457,17 +2483,12 @@ def kl_divergence_fft(
 
 
 def _kl_divergence_fft_of_run(embedding, P, dof, reference_embedding, **kwargs):
-    """``kl_divergence_fft`` for the callbacks of a run that adds new points. The
-    grid of the reference is that of the run, so it has the repulsion for no other
-    dof, and only until the reference points move."""
-    if (
-        reference_embedding.interp_dof != dof
-        or reference_embedding.interp_positions_hash
-        != reference_embedding._positions_hash()
-    ):
+    """``kl_divergence_fft`` for the callbacks of a run that adds new points. They may
+    keep it until the grid of the reference is no longer that of its coordinates."""
+    if reference_embedding.interp_positions_hash != reference_embedding._positions_hash():
         raise ValueError(
             "The interpolation grid of the reference embedding was built for other "
-            "coordinates or another `dof`."
+            "coordinates."
         )
     return kl_divergence_fft(
         embedding, P, dof, reference_embedding=reference_embedding, **kwargs
@@ -2525,8 +2546,6 @@ def kl_divergence_h2(
             compute_dof_grad=compute_dof_grad,
         )
     else:
-        if P.shape != (len(embedding), len(reference_embedding)):
-            raise ValueError("Expected one affinity per query and reference point pair.")
         # An optimization brings its own, which it has checked once. Otherwise, the
         # coordinates and the dof have to be those of the attraction below
         reference = h2_params.get("reference")
@@ -2787,8 +2806,14 @@ class gradient_descent:
                     "into an existing embedding: against a fixed reference "
                     "embedding the objective has no interior optimum in dof."
                 )
+            # An explicit `initial_dof` restarts learning from that value with
+            # fresh optimizer state; otherwise learning resumes from the
+            # embedding's current `dof_`
             if initial_dof is not None:
                 _check_initial_dof(initial_dof)
+                dof_ = float(initial_dof)
+            else:
+                dof_ = embedding.dof_ if embedding.dof_ is not None else 1.0
             if np.any(np.asarray(exaggeration) != 1):
                 warnings.warn(
                     "Learning the degrees of freedom (`dof='auto'`) with "
@@ -2806,38 +2831,15 @@ class gradient_descent:
                 % (initial_dof, dof),
                 stacklevel=2,
             )
+        if dof != "auto":
+            dof_ = dof
 
-        if reference_embedding is not None:
-            reference_embedding._drop_outdated_interpolation_grid()
-
-        # The interpolation grid encodes the kernel the new points are optimized
-        # with, and is read with their grid parameters, so it is rebuilt whenever
-        # they use a different dof or different parameters
-        if reference_embedding is not None and objective_function is kl_divergence_fft:
-            grid_params = {
-                "n_interpolation_points": n_interpolation_points,
-                "min_num_intervals": min_num_intervals,
-                "ints_in_interval": ints_in_interval,
-            }
-            if (
-                reference_embedding.interp_coeffs is None
-                or reference_embedding.interp_dof != dof
-                or reference_embedding.interp_params != grid_params
-            ):
-                reference_embedding.prepare_interpolation_grid(dof=dof, **grid_params)
-
-        # If we're running transform and using the interpolation scheme, then we
-        # should limit the range where new points can go to. H2 has the same limit:
-        # its tree sums the forces on distant points one reference point at a time
-        should_limit_range = False
-        if reference_embedding is not None:
-            if objective_function is kl_divergence_h2:
-                clip_center, clip_radius = reference_embedding._padded_ball()
-                # A reference without extent gives no scale to limit the range by
-                should_limit_range = clip_radius > 0
-            elif reference_embedding.box_x_lower_bounds is not None:
-                clip_center, clip_radius = reference_embedding._interpolation_grid_ball()
-                should_limit_range = True
+        is_fft = objective_function is kl_divergence_fft
+        is_h2 = objective_function is kl_divergence_h2
+        if is_h2:
+            # Not every dof to start from is one that H2 supports. Raise before the
+            # callbacks or the state of the optimizers know of this run
+            _h2.check_settings(embedding.shape[1], h2_tol, dof_)
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2846,15 +2848,53 @@ class gradient_descent:
             "ints_in_interval": ints_in_interval,
             "max_num_intervals": max_num_intervals,
         }
+        h2_params = {"tolerance": h2_tol}
+
+        def prepare_reference():
+            """Build what the objective needs of the reference embedding, unless it is
+            there and still up to date. Returns the center and the radius of the range
+            to limit the new points to, or None."""
+            reference_embedding._drop_outdated_interpolation_grid()
+
+            # The interpolation grid encodes the kernel the new points are optimized
+            # with, and is read with their grid parameters, so it is rebuilt whenever
+            # they use a different dof or different parameters
+            if is_fft:
+                grid_params = {
+                    name: fft_params[name] for name in reference_embedding._INTERP_PARAMS
+                }
+                if (
+                    reference_embedding.interp_coeffs is None
+                    or reference_embedding.interp_dof != dof
+                    or reference_embedding.interp_params != grid_params
+                ):
+                    reference_embedding.prepare_interpolation_grid(
+                        dof=dof, **grid_params
+                    )
+
+            # If we're running transform and using the interpolation scheme, then we
+            # should limit the range where new points can go to. H2 has the same limit:
+            # its tree sums the forces on distant points one reference point at a time
+            if is_h2:
+                h2_params["reference"] = _get_h2_reference(
+                    reference_embedding, dof, h2_tol, n_jobs
+                )
+                center, radius = reference_embedding._padded_ball()
+                # A reference without extent gives no scale to limit the range by
+                return (center, radius) if radius > 0 else None
+            if reference_embedding.box_x_lower_bounds is not None:
+                return reference_embedding._interpolation_grid_ball()
+            return None
+
+        limits = prepare_reference() if reference_embedding is not None else None
+
         # The callbacks may keep theirs, and call it after the reference has changed
         # or with another dof
         callback_objective = objective_function
-        if objective_function is kl_divergence_h2:
-            h2_params = {"tolerance": h2_tol}
-            callback_objective = partial(objective_function, h2_params=h2_params)
-            if reference_embedding is not None:
-                reference = _get_h2_reference(reference_embedding, dof, h2_tol, n_jobs)
-                h2_params = {**h2_params, "reference": reference}
+        if is_h2:
+            callback_objective = partial(
+                objective_function, h2_params={"tolerance": h2_tol}
+            )
             objective_function = partial(objective_function, h2_params=h2_params)
         elif _accepts_h2_params(objective_function):
             # Around the H2 objective, perhaps. Other custom objectives may not accept
@@ -2863,7 +2903,7 @@ class gradient_descent:
                 objective_function, h2_params={"tolerance": h2_tol}
             )
             callback_objective = objective_function
-        elif objective_function is kl_divergence_fft and reference_embedding is not None:
+        elif is_fft and reference_embedding is not None:
             callback_objective = _kl_divergence_fft_of_run
 
         # Lie about the P values for bigger attraction forces: during the loop,
@@ -2893,23 +2933,14 @@ class gradient_descent:
             start_time = time()
 
         if dof == "auto":
-            # An explicit `initial_dof` restarts learning from that value with
-            # fresh optimizer state; otherwise learning resumes from the
-            # embedding's current `dof_`
             if initial_dof is not None:
-                dof_ = float(initial_dof)
                 self.optimizers.pop("dof", None)
-            elif embedding.dof_ is not None:
-                dof_ = embedding.dof_
-            else:
-                dof_ = 1.0
             if "dof" not in self.optimizers:
                 # Cap the gain at 1 to prevent runaway, unrecoverable dof during
                 # exaggerated phases of the optimization
                 self.optimizers["dof"] = DeltaBarDeltaOptimizer(max_gain=1)
             compute_dof_grad = True
         else:
-            dof_ = dof
             compute_dof_grad = False
 
         objective = partial(
@@ -2926,7 +2957,8 @@ class gradient_descent:
 
         # New points may start anywhere, but the interpolation is only valid on the
         # grid, so limit them before the first gradient as well
-        if should_limit_range:
+        if limits is not None:
+            clip_center, clip_radius = limits
             _, clipped = utils.clip_to_ball(
                 embedding, clip_radius, inplace=True, center=clip_center
             )
@@ -3003,6 +3035,10 @@ class gradient_descent:
                         raise OptimizationInterrupt(
                             error=error, final_embedding=embedding
                         )
+                    # They may have moved the reference, or used it with another dof or
+                    # other parameters
+                    if reference_embedding is not None:
+                        limits = prepare_reference()
 
                 if dof == "auto":
                     # Take one gradient-descent step on log_dof = log(dof), then map
@@ -3038,7 +3074,8 @@ class gradient_descent:
 
                 # Limit any new points to the range around the reference, and zero
                 # out the momentum terms for the points that hit the boundary
-                if should_limit_range:
+                if limits is not None:
+                    clip_center, clip_radius = limits
                     _, clipped = utils.clip_to_ball(
                         embedding, clip_radius, inplace=True, center=clip_center
                     )

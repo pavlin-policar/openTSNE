@@ -503,6 +503,78 @@ class TestH2(unittest.TestCase):
                     reference += 3
                     compare(1)
 
+    def test_changes_of_the_reference_in_callbacks(self):
+        # Both forces of the next iteration have to be those of the reference as it is then
+        def move(reference):
+            reference += 1
+
+        def use_otherwise(reference):
+            reference.prepare_interpolation_grid(dof=2, n_interpolation_points=5)
+            PartialTSNEEmbedding(np.zeros((20, 2)), reference, P, negative_gradient_method="h2",
+                                 dof=2).optimize(1, inplace=True)
+
+        P = csr_matrix(np.random.default_rng(2).random((20, 1200)))
+        P /= P.sum()
+        for method in ("h2", "bh", "fft"):
+            for change in (move, use_otherwise):
+                with self.subTest(method=method, change=change.__name__):
+                    reference = embedding(n=1200)
+                    states = []
+
+                    def callback(state):
+                        states.append(state)
+                        if len(states) == 1:
+                            change(reference)
+
+                    PartialTSNEEmbedding(
+                        np.random.default_rng(1).normal(size=(20, 2)), reference, P,
+                        negative_gradient_method=method, theta=0,
+                    ).optimize(2, learning_rate=0.1, callbacks=[callback], callbacks_every_iters=1)
+                    state = states[-1]
+                    expected = kl_divergence_bh(
+                        np.asarray(state.embedding), P, 1, {"theta": 0}, should_eval_error=True,
+                        reference_embedding=np.asarray(reference))
+                    self.assertAlmostEqual(state.error, expected.error, places=3)
+                    np.testing.assert_allclose(state.gradient, expected.gradient, atol=1e-3)
+
+    def test_objectives_do_not_read_grids_of_other_parameters(self):
+        P = csr_matrix(np.full((20, 80), 1 / 1600))
+        for d in (1, 2):
+            for own, other in ((3, 5), (5, 3)):
+                with self.subTest(d=d, own=own, other=other):
+                    reference = embedding(d=d)
+                    states = []
+                    PartialTSNEEmbedding(
+                        np.random.default_rng(1).normal(size=(20, d)), reference, P,
+                        negative_gradient_method="fft", n_interpolation_points=own,
+                    ).optimize(1, callbacks=[states.append], callbacks_every_iters=1)
+                    state = states[-1]
+                    before = state.objective(state.embedding, P, dof=1)
+                    reference.prepare_interpolation_grid(dof=1, n_interpolation_points=other)
+                    with self.assertRaisesRegex(ValueError, "grid"):
+                        state.objective(state.embedding, P, dof=1)
+                    reference.prepare_interpolation_grid(dof=1, n_interpolation_points=own)
+                    after = state.objective(state.embedding, P, dof=1)
+                    np.testing.assert_array_equal(before.gradient, after.gradient)
+
+    def test_affinities_of_another_shape(self):
+        # The indices of these would be read beyond the end of the coordinates
+        for method in ("h2", "bh", "fft"):
+            for shape in ((10, 10), (80, 81), (81, 80)):
+                with self.subTest(method=method, shape=shape):
+                    states = []
+                    y = embedding()
+                    y.optimize(1, negative_gradient_method=method, callbacks=[states.append],
+                               callbacks_every_iters=1, inplace=True)
+                    P = csr_matrix(np.full(shape, 1 / np.prod(shape)))
+                    with self.assertRaisesRegex(ValueError, "shape"):
+                        states[0].objective(states[0].embedding, P, dof=1)
+            # The number of rows is checked when this is made
+            partial = PartialTSNEEmbedding(np.zeros((80, 2)), y, csr_matrix(np.ones((80, 81))),
+                                           negative_gradient_method=method)
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "shape"):
+                partial.optimize(1)
+
     def test_transform_with_many_coincident_reference_points(self):
         rng = np.random.default_rng(42)
         ref = rng.normal(size=(6000, 2)) * 3
@@ -822,6 +894,27 @@ while len(os.listdir("/proc/self/task")) > before + 2:
         ]:
             with self.subTest(name), self.assertRaisesRegex(ValueError, "contiguous"):
                 call()
+
+    def test_rejected_initial_dof_leaves_the_optimizer_as_it_was(self):
+        started = []
+
+        class Callback:
+            def optimization_about_to_start(self):
+                started.append(self)
+
+            def __call__(self, state):
+                pass
+
+        y = embedding().optimize(3, dof="auto")
+        control = y.copy()
+        for dof in (1e-11, 1e16):
+            with self.assertRaisesRegex(ValueError, "degrees of freedom"):
+                y.optimize(1, dof="auto", initial_dof=dof, inplace=True, callbacks=[Callback()])
+        self.assertFalse(started)
+        y.optimize(2, dof="auto", inplace=True)
+        control.optimize(2, dof="auto", inplace=True)
+        self.assertEqual(y.dof_, control.dof_)
+        np.testing.assert_array_equal(y, control)
 
     def test_fit_learns_dof_as_barnes_hut_does(self):
         # 2,097 points, so that the dof gradient comes from an H2 matrix. Measured:
