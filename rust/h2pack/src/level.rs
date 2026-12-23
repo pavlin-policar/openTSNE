@@ -154,9 +154,15 @@ impl<'a, const D: usize> Transfers<'a, D> {
 type Key = (TypeId, usize, u64, u64, [bool; 2], i32);
 /// A `Level` or a `Fit`, or sources
 type Kept = Result<Arc<dyn Any + Send + Sync>, Arc<Vec<Vec<f64>>>>;
-/// How many layouts have asked for levels, and the levels, each with the last to use it and about its
-/// size in bytes
-type Levels = (u64, HashMap<Key, (u64, usize, Kept)>);
+#[derive(Default)]
+struct Levels {
+    /// How many layouts have asked for levels
+    now: u64,
+    /// The levels, each with the last to use it and about its size in bytes
+    kept: HashMap<Key, (u64, usize, Kept)>,
+    /// The size of all
+    bytes: usize,
+}
 static LEVELS: Mutex<Option<Levels>> = Mutex::new(None);
 
 fn levels() -> MutexGuard<'static, Option<Levels>> {
@@ -167,31 +173,33 @@ fn levels() -> MutexGuard<'static, Option<Levels>> {
 pub(crate) fn begin() {
     let dropped = {
         let mut levels = levels();
-        let (now, levels) = levels.get_or_insert_default();
-        *now += 1;
-        take_old(*now, levels, KEPT_BYTES)
+        let levels = levels.get_or_insert_default();
+        levels.now += 1;
+        // Looking for old ones takes a while where there are thousands, so rarely and many at once
+        if levels.bytes > KEPT_BYTES { levels.take_old(KEPT_BYTES / 2) } else { Vec::new() }
     };
     // Without the lock, as this takes a while
     drop(dropped);
 }
 
-/// Take out levels that have not been in use lately, the oldest first, until all others have no more
-/// than `limit` bytes.
-fn take_old(now: u64, levels: &mut HashMap<Key, (u64, usize, Kept)>, limit: usize) -> Vec<Kept> {
-    let mut old: Vec<(u64, Key)> = levels.iter().map(|(key, (used, ..))| (*used, *key)).collect();
-    old.retain(|(used, _)| used + KEPT <= now);
-    old.sort_unstable_by_key(|(used, _)| *used);
-    let mut size: usize = levels.values().map(|(_, bytes, _)| bytes).sum();
-    let mut taken = Vec::new();
-    for (_, key) in old {
-        if size <= limit {
-            break;
+impl Levels {
+    /// Take out levels that have not been in use lately, the oldest first, until all others have no
+    /// more than `limit` bytes.
+    fn take_old(&mut self, limit: usize) -> Vec<Kept> {
+        let mut old: Vec<(u64, Key)> = self.kept.iter().map(|(key, (used, ..))| (*used, *key)).collect();
+        old.retain(|(used, _)| used + KEPT <= self.now);
+        old.sort_unstable_by_key(|(used, _)| *used);
+        let mut taken = Vec::new();
+        for (_, key) in old {
+            if self.bytes <= limit {
+                break;
+            }
+            let (_, bytes, level) = self.kept.remove(&key).expect("the keys are those of the map");
+            self.bytes -= bytes;
+            taken.push(level);
         }
-        let (_, bytes, level) = levels.remove(&key).expect("the keys are those of the map");
-        size -= bytes;
-        taken.push(level);
+        taken
     }
-    taken
 }
 
 impl<T: Real, const D: usize> Level<T, D> {
@@ -235,7 +243,8 @@ impl<T: Real, const D: usize> Level<T, D> {
 
     /// The size of the blocks, without the bases.
     fn bytes(&self) -> usize {
-        size_of::<T>() * self.blocks.iter().flatten().map(Staircase::size).sum::<usize>()
+        size_of_val(&*self.blocks)
+            + size_of::<T>() * self.blocks.iter().flatten().map(Staircase::size).sum::<usize>()
     }
 
     /// Whether there are blocks for two boxes that are this far apart.
@@ -258,9 +267,9 @@ fn kept<V: Send + Sync + 'static>(
 ) -> Result<Arc<V>, Arc<Vec<Vec<f64>>>> {
     let find = || {
         let mut levels = levels();
-        let (now, levels) = levels.get_or_insert_default();
-        let (used, _, level) = levels.get_mut(&key)?;
-        *used = *now;
+        let levels = levels.get_or_insert_default();
+        let (used, _, level) = levels.kept.get_mut(&key)?;
+        *used = levels.now;
         Some(level.clone())
     };
     // Not built under the lock: a thread waiting for it could be one that this needs. Two threads
@@ -270,8 +279,12 @@ fn kept<V: Send + Sync + 'static>(
         let bytes = new.as_ref().map_or(0, bytes);
         let level = new.map(|level| Arc::new(level) as Arc<dyn Any + Send + Sync>);
         let mut levels = levels();
-        let (now, levels) = levels.get_or_insert_default();
-        levels.entry(key).or_insert((*now, bytes, level)).2.clone()
+        let levels = levels.get_or_insert_default();
+        let entry = levels.kept.entry(key).or_insert_with(|| {
+            levels.bytes += bytes;
+            (levels.now, bytes, level)
+        });
+        entry.2.clone()
     });
     level.map(|level| level.downcast().expect("the key has the type"))
 }
@@ -612,10 +625,11 @@ mod tests {
         let key = |i: u64| (TypeId::of::<f64>(), 2, 0, 0, [false; 2], i as i32);
         // One in use by each of ten layouts, of 100 bytes
         for (limit, taken) in [(1000, 0), (999, 1), (450, 6), (0, 7)] {
-            let mut levels: HashMap<Key, (u64, usize, Kept)> =
-                (1..=10).map(|i| (key(i), (i, 100, Err(Arc::default())))).collect();
-            assert_eq!(take_old(10, &mut levels, limit).len(), taken);
-            assert!((1..=10).all(|i| levels.contains_key(&key(i)) == (i as usize > taken)), "{limit}");
+            let kept = (1..=10).map(|i| (key(i), (i, 100, Err(Arc::default())))).collect();
+            let mut levels = Levels { now: 10, kept, bytes: 1000 };
+            assert_eq!(levels.take_old(limit).len(), taken);
+            assert!((1..=10).all(|i| levels.kept.contains_key(&key(i)) == (i as usize > taken)), "{limit}");
+            assert_eq!(levels.bytes, 100 * levels.kept.len());
         }
     }
 }
