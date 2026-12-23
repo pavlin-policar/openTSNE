@@ -36,5 +36,3 @@ cdef class QuadTree:
     cdef MemoryBlock *memory
     # The indices of the points the tree was built from, along a Morton curve
     cdef Py_ssize_t[::1] order
-    cpdef void add_points(self, double[:, ::1] points)
-    cpdef void add_point(self, double[::1] point)

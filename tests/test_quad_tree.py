@@ -10,121 +10,6 @@ from openTSNE import _tsne
 from openTSNE.quad_tree import QuadTree
 
 
-class TestQuadTreeBounds(unittest.TestCase):
-    """Points outside the root bounding box must be rejected.
-
-    The descent in ``add_point_to`` selects the child on the side of the node
-    center the point falls on. That child contains the point only when the point
-    is inside the parent's box; otherwise the box never shrinks around it and
-    the descent runs until the process dies.
-
-    """
-
-    def test_add_point_below_lower_bound(self):
-        rs = np.random.RandomState(0)
-        x = np.ascontiguousarray(rs.randn(2000, 1))
-        tree = QuadTree(x)
-
-        below = np.ascontiguousarray(np.array([x.min() - 1e-3]))
-        with self.assertRaises(ValueError):
-            tree.add_point(below)
-
-    def test_add_point_above_upper_bound(self):
-        rs = np.random.RandomState(0)
-        x = np.ascontiguousarray(rs.randn(2000, 1))
-        tree = QuadTree(x)
-
-        above = np.ascontiguousarray(np.array([x.max() + 1e-3]))
-        with self.assertRaises(ValueError):
-            tree.add_point(above)
-
-    def test_add_point_outside_in_a_single_dimension(self):
-        rs = np.random.RandomState(0)
-        x = np.ascontiguousarray(rs.randn(500, 2))
-        tree = QuadTree(x)
-
-        # The root box is a cube sized by the widest dimension, so it is wider
-        # than the data in every other dimension
-        center = (x.max(axis=0) + x.min(axis=0)) / 2
-        half_length = (x.max(axis=0) - x.min(axis=0)).max() / 2
-
-        outside = np.ascontiguousarray(
-            np.array([center[0] - half_length - 1e-3, center[1]])
-        )
-        with self.assertRaises(ValueError):
-            tree.add_point(outside)
-
-    def test_add_point_outside_data_range_but_inside_bounding_box(self):
-        rs = np.random.RandomState(0)
-        x = np.ascontiguousarray(np.column_stack([rs.randn(500), rs.randn(500) * 10]))
-        tree = QuadTree(x)
-
-        # The box is sized by the second dimension, leaving room around the
-        # first, so a point beyond the data in that dimension is still in bounds
-        narrow_min = x[:, 0].min()
-        center = (x.max(axis=0) + x.min(axis=0)) / 2
-        half_length = (x.max(axis=0) - x.min(axis=0)).max() / 2
-        assert narrow_min - 1e-3 > center[0] - half_length
-
-        tree.add_point(np.ascontiguousarray(np.array([narrow_min - 1e-3, center[1]])))
-
-    def test_add_points_rejects_batch_containing_an_outside_point(self):
-        rs = np.random.RandomState(0)
-        x = np.ascontiguousarray(rs.randn(2000, 1))
-        tree = QuadTree(x)
-
-        # One of these 500 points falls below the minimum of `x`
-        new_points = np.ascontiguousarray(rs.randn(500, 1))
-        assert np.any(new_points < x.min()), "reproducer no longer has an outside point"
-
-        with self.assertRaises(ValueError):
-            tree.add_points(new_points)
-
-    def test_add_points_inside_bounding_box(self):
-        rs = np.random.RandomState(0)
-        x = np.ascontiguousarray(rs.randn(500, 2))
-        tree = QuadTree(x)
-
-        inside = np.ascontiguousarray(rs.uniform(-0.5, 0.5, size=(100, 2)))
-        tree.add_points(inside)
-
-    def test_add_points_with_too_few_dimensions(self):
-        rs = np.random.RandomState(0)
-        tree = QuadTree(np.ascontiguousarray(rs.randn(50, 3)))
-
-        # Indexing a 2 column array up to the tree's 3 dimensions reads past the
-        # end of each row
-        with self.assertRaises(ValueError):
-            tree.add_points(np.ascontiguousarray(np.zeros((4, 2))))
-
-    def test_add_points_with_too_many_dimensions(self):
-        rs = np.random.RandomState(0)
-        tree = QuadTree(np.ascontiguousarray(rs.randn(50, 2)))
-
-        with self.assertRaises(ValueError):
-            tree.add_points(np.ascontiguousarray(np.zeros((4, 3))))
-
-    def test_add_point_with_mismatched_dimensions(self):
-        rs = np.random.RandomState(0)
-        tree = QuadTree(np.ascontiguousarray(rs.randn(50, 3)))
-
-        with self.assertRaises(ValueError):
-            tree.add_point(np.ascontiguousarray(np.zeros(2)))
-
-    def test_construction_admits_points_on_the_bounding_box_edge(self):
-        """The extremes of the data define the box and must always be accepted.
-
-        The center and side length are computed in floating point, so an extreme
-        point can land a fraction of an ulp outside the box it defines.
-
-        """
-        rs = np.random.RandomState(0)
-        for n_dim in (1, 2, 3):
-            for scale in (1e-8, 1, 1e8):
-                x = np.ascontiguousarray(rs.randn(500, n_dim) * scale)
-                QuadTree(x)
-
-
 class TestBarnesHutAgainstAllPairs(unittest.TestCase):
     """At theta 0 Barnes-Hut opens every internal node, so the repulsive force
     it returns is the sum over the leaves. Every point inserted into the tree
@@ -191,9 +76,46 @@ class TestBarnesHutAgainstAllPairs(unittest.TestCase):
                 self.assertLess(error, 1e-10)
 
 
-class TestMortonBuild(unittest.TestCase):
-    """The tree is built by sorting all the points at once, and the gradient
-    visits them in that order. Neither may show in the results.
+def reference_barnes_hut(y, theta, dof):
+    """Barnes-Hut written from its definition, over sets of points instead of a
+    stored tree. Returns the normalized negative gradient and Z."""
+    center = (y.max(axis=0) + y.min(axis=0)) / 2
+    side = np.ptp(y, axis=0).max()
+    tolerance = max(1e-9 * side, 64 * np.finfo(float).eps * np.abs(y).max())
+    force, z = np.zeros_like(y), np.zeros(len(y))
+
+    def visit(members, queries, center, side):
+        """Add the forces of a box, with its member points, on the queries."""
+        center_of_mass = y[members].mean(axis=0)
+        is_leaf = np.all(np.abs(y[members] - center_of_mass) < tolerance)
+        diff = y[queries] - center_of_mass
+        # The implementation adds the machine epsilon to all squared distances
+        sq_distance = np.finfo(float).eps + (diff ** 2).sum(axis=1)
+
+        summarized = is_leaf | (side < theta * np.sqrt(sq_distance))
+        i, diff = queries[summarized], diff[summarized]
+        b = 1 + sq_distance[summarized] / dof
+        force[i] -= len(members) * (b ** (-dof - 1))[:, None] * diff
+        # A leaf the point is in counts all of its points but the point itself
+        is_own = is_leaf & np.all(np.abs(diff) < tolerance, axis=1)
+        z[i] += (len(members) - is_own) * b ** -dof
+
+        opened = queries[~summarized]
+        if len(opened) == 0:
+            return
+        upper = y[members] > center
+        for corner in np.unique(upper, axis=0):
+            child = members[np.all(upper == corner, axis=1)]
+            visit(child, opened, center + np.where(corner, side, -side) / 4, side / 2)
+
+    everything = np.arange(len(y))
+    visit(everything, everything, center, side)
+    return force / z.sum(), z.sum()
+
+
+class TestBarnesHut(unittest.TestCase):
+    """The tree is built by sorting the points, and the gradient visits them in
+    that order. Neither may show in the results.
 
     """
 
@@ -201,62 +123,58 @@ class TestMortonBuild(unittest.TestCase):
         for n_dims in (1, 2, 3, 4):
             rs = np.random.RandomState(0)
             y = rs.normal(0, 3, (300, n_dims))
-            # The first two points span the bounding box of every layout
-            y[0], y[1] = -10, 10
-            yield f"distinct {n_dims}d", y
+            for scale in (1e-8, 1, 1e8):
+                yield f"scale {scale} {n_dims}d", y * scale
             yield f"duplicates {n_dims}d", np.vstack([y, y[rs.permutation(300)]])
-            near = y[2:] + rs.uniform(-1e-9, 1e-9, y[2:].shape)
+            near = y + rs.uniform(-1e-10, 1e-10, y.shape)
             yield f"near duplicates {n_dims}d", np.vstack([y, near])
-            flat = y.copy()
-            flat[:, 0] = 0.7
-            yield f"flat {n_dims}d", flat
+            narrow = y.copy()
+            narrow[:, 0] *= 1e-3
+            yield f"narrow {n_dims}d", narrow
             yield f"identical {n_dims}d", np.full((300, n_dims), 0.7)
+            yield f"single {n_dims}d", y[:1]
 
     @staticmethod
     def bh(tree, y, num_threads=1, **kwargs):
         gradient = np.zeros_like(y)
-        sum_q, dof_grad = _tsne.estimate_negative_gradient_bh(
+        sum_q, _ = _tsne.estimate_negative_gradient_bh(
             tree, y, gradient, dof=0.7, num_threads=num_threads, **kwargs
         )
-        return gradient, sum_q, dof_grad
+        return gradient, sum_q
 
-    def test_matches_inserting_points_one_at_a_time(self):
+    def test_matches_reference_implementation(self):
         for name, y in self.layouts():
+            if len(y) == 1:
+                continue  # Z is zero
             y = np.ascontiguousarray(y)
-            built = QuadTree(y)
-
-            all_at_once = QuadTree(y[:2])
-            all_at_once.add_points(y[2:])
-
-            one_by_one = QuadTree(y[:200])
-            for point in y[200:]:
-                one_by_one.add_point(point)
-
-            expected = self.bh(built, y, compute_dof_grad=True)
-            for how, tree in [("points", all_at_once), ("point", one_by_one)]:
-                with self.subTest(layout=name, added=how):
-                    actual = self.bh(tree, y, compute_dof_grad=True)
-                    for a, e in zip(actual, expected):
-                        np.testing.assert_allclose(a, e, rtol=1e-10, atol=1e-13)
+            for theta in (0.2, 0.5, 1):
+                with self.subTest(layout=name, theta=theta):
+                    expected, expected_z = reference_barnes_hut(y, theta, dof=0.7)
+                    gradient, z = self.bh(QuadTree(y), y, theta=theta)
+                    self.assertLess(abs(z / expected_z - 1), 1e-10)
+                    # The force between identical points is zero up to rounding
+                    scale = np.linalg.norm(expected) + 1e-6
+                    error = np.linalg.norm(gradient - expected)
+                    self.assertLess(error / scale, 1e-9)
 
     def test_each_point_gets_its_own_result(self):
         """Evaluating one point at a time leaves nothing to reorder."""
         for name, y in self.layouts():
-            tree = QuadTree(np.ascontiguousarray(y))
+            y = np.ascontiguousarray(y)
+            tree = QuadTree(y)
             # As many points as in the tree, so they are visited in its order
             # even where they are not the tree's points
             for where, points in [("in tree", y), ("outside", 50 - 2 * y)]:
-                points = np.ascontiguousarray(points)
                 singles = [
                     self.bh(tree, points[i:i + 1], pairwise_normalization=False)
                     for i in range(len(points))
                 ]
-                expected = np.vstack([gradient for gradient, _, _ in singles])
+                expected = np.vstack([gradient for gradient, _ in singles])
                 for num_threads in (1, 3):
                     with self.subTest(
                         layout=name, points=where, num_threads=num_threads
                     ):
-                        gradient, _, _ = self.bh(
+                        gradient, _ = self.bh(
                             tree, points, num_threads, pairwise_normalization=False
                         )
                         np.testing.assert_array_equal(gradient, expected)

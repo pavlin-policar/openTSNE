@@ -14,8 +14,7 @@ I list here several implementation details. Many of these improve efficiency.
     which visits the children of a node one after the other, at every level.
     The points of every node are then one contiguous run of the sorted points.
     Sorting and building are the same recursion: a node groups its run by child,
-    and each child does the same with its part. Points added later are inserted
-    one at a time.
+    and each child does the same with its part.
 
   - Allocating memory is slow, especially if it has to be done millions of
     times, therefore the nodes are carved out of large blocks. The blocks are
@@ -140,8 +139,9 @@ cdef void build_subtree(
         double * point
         Node * child
 
-    # The node stays a leaf under the same rule as in `add_point_to`: every
-    # point lies within the tolerance of the center of mass of those before it
+    # Points that lie within the tolerance of the center of mass of those before
+    # them share a leaf. A node narrower than the tolerance therefore never
+    # splits, which bounds the depth of the tree when points coincide
     for i in range(num_points):
         point = &points[order[i] * n_dims]
         if node.num_points > 0 and not is_close(node, point, tolerance):
@@ -185,46 +185,6 @@ cdef void build_subtree(
         start = end
 
 
-cdef void add_point_to(
-    Node * node, double * point, double tolerance, MemoryBlock ** memory
-):
-    # The point must lie inside the node's bounding box. The descent terminates
-    # because each child box is half the size of its parent and still contains
-    # the point, so the box eventually shrinks around it. For a point outside
-    # the box, every child is equally far from it and the descent never ends.
-
-    # If the node is a leaf node and empty, we're done. A point within the
-    # tree's tolerance of a leaf's center of mass joins that leaf instead of
-    # splitting it. A leaf narrower than the tolerance therefore never splits,
-    # which bounds the depth of the tree when points coincide. Only leaves take
-    # points in: an internal node that kept one would count it in its own total
-    # but in none of its children, and the point would be lost whenever the
-    # node is opened.
-    if node.is_leaf and (node.num_points == 0 or is_close(node, point, tolerance)):
-        update_center_of_mass(node, point, 1)
-        return
-
-    # Otherwise, we have to split the node and sink the existing points, which
-    # all share the leaf's center of mass, into the appropriate child node
-    cdef Py_ssize_t child_index, d
-    cdef Node * child
-
-    if node.is_leaf:
-        split_node(node, memory)
-        child_index = get_child_idx_for(node, node.center_of_mass)
-        child = &node.children[child_index]
-        for d in range(node.n_dims):
-            child.center_of_mass[d] = node.center_of_mass[d]
-        child.num_points = node.num_points
-
-    update_center_of_mass(node, point, 1)
-
-    # Finally, once the node is properly split, insert the new point into the
-    # corresponding child
-    child_index = get_child_idx_for(node, point)
-    add_point_to(&node.children[child_index], point, tolerance, memory)
-
-
 cdef void split_node(Node * node, MemoryBlock ** memory):
     cdef double new_length = node.length / 2
     cdef Py_ssize_t num_children = 1 << node.n_dims
@@ -254,30 +214,6 @@ cdef inline bint is_close(Node * node, double * point, double eps) noexcept nogi
         if fabs(node.center_of_mass[d] - point[d]) >= eps:
             return False
     return True
-
-
-cdef inline bint is_in_bounds(Node * node, double * point) noexcept nogil:
-    cdef Py_ssize_t d
-    cdef double half_length = node.length / 2
-    for d in range(node.n_dims):
-        if not node.center[d] - half_length <= point[d] <= node.center[d] + half_length:
-            return False
-    return True
-
-
-cdef raise_out_of_bounds(Node * node, double * point):
-    cdef Py_ssize_t d
-    cdef double half_length = node.length / 2
-    raise ValueError(
-        "Point %s lies outside the bounding box of the tree, which spans %s to "
-        "%s. The bounding box is fixed at construction time by the data the tree "
-        "was built from, and cannot grow to accommodate new points."
-        % (
-            [point[d] for d in range(node.n_dims)],
-            [node.center[d] - half_length for d in range(node.n_dims)],
-            [node.center[d] + half_length for d in range(node.n_dims)],
-        )
-    )
 
 
 cdef class QuadTree:
@@ -311,10 +247,6 @@ cdef class QuadTree:
         self.root = Node()
         init_node(&self.root, n_dim, &center[0], length, &self.memory)
 
-        # These points define the bounding box, so they bypass the bounds check
-        # the public insertion methods apply. Rounding in the center and side
-        # length above can leave an extreme point a fraction of an ulp outside
-        # the very box it defines.
         self.order = np.arange(data.shape[0], dtype=np.intp)
         buffer = np.empty(data.shape[0], dtype=np.intp)
         build_subtree(
@@ -326,53 +258,6 @@ cdef class QuadTree:
             self.tolerance,
             &self.memory,
         )
-
-    cpdef void add_points(self, double[:, ::1] points):
-        """Insert points into the tree.
-
-        Raises
-        ------
-        ValueError
-            If the points do not match the dimension of the tree, or if any
-            point lies outside the tree's bounding box. No points are inserted
-            in that case.
-
-        """
-        # The tree indexes each point up to its own dimension, so a narrower
-        # array would be read past the end of its rows
-        if points.shape[1] != self.root.n_dims:
-            raise ValueError(
-                "Points have %d dimension(s), but the tree was built for %d."
-                % (points.shape[1], self.root.n_dims)
-            )
-
-        cdef Py_ssize_t i
-        for i in range(points.shape[0]):
-            if not is_in_bounds(&self.root, &points[i, 0]):
-                raise_out_of_bounds(&self.root, &points[i, 0])
-
-        for i in range(points.shape[0]):
-            add_point_to(&self.root, &points[i, 0], self.tolerance, &self.memory)
-
-    cpdef void add_point(self, double[::1] point):
-        """Insert a single point into the tree.
-
-        Raises
-        ------
-        ValueError
-            If the point does not match the dimension of the tree, or if it
-            lies outside the tree's bounding box.
-
-        """
-        if point.shape[0] != self.root.n_dims:
-            raise ValueError(
-                "Point has %d dimension(s), but the tree was built for %d."
-                % (point.shape[0], self.root.n_dims)
-            )
-
-        if not is_in_bounds(&self.root, &point[0]):
-            raise_out_of_bounds(&self.root, &point[0])
-        add_point_to(&self.root, &point[0], self.tolerance, &self.memory)
 
     def __dealloc__(self):
         cdef MemoryBlock * block
