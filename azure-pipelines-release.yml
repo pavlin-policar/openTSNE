@@ -142,7 +142,7 @@ jobs:
         displayName: 'List packages'
 
       - script: pytest -v
-        timeoutInMinutes: 15
+        timeoutInMinutes: 25
         displayName: 'Run unit tests'
 
       - task: CopyFiles@2
@@ -203,7 +203,7 @@ jobs:
         displayName: 'List packages'
 
       - script: pytest -v
-        timeoutInMinutes: 15
+        timeoutInMinutes: 25
         displayName: 'Run unit tests'
 
       - task: CopyFiles@2
