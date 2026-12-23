@@ -156,8 +156,18 @@ dispatch! {
 }
 #[inline(always)]
 fn powers_body<S: Simd>(scale: S::Real, power: S::Real, values: &mut [S::Real]) {
-    for v in values {
-        *v = (scale * *v).power_of_successor::<S>(power);
+    // The coefficients of both functions in double precision are more than there are registers
+    if size_of::<S::Real>() == 8 {
+        for v in &mut *values {
+            *v = power * (scale * *v).log2_of_successor::<S>();
+        }
+        for v in values {
+            *v = v.exp2::<S>();
+        }
+    } else {
+        for v in values {
+            *v = (power * (scale * *v).log2_of_successor::<S>()).exp2::<S>();
+        }
     }
 }
 dispatch! {

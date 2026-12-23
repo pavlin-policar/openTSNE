@@ -47,10 +47,9 @@ pub(crate) trait Real:
     /// log(1 + x) and log(1 + x) - x for x >= 0, as in FreeBSD's `log1p`. The error is a few units
     /// in the last place, for the difference and a small x of its second-order term x² / 2.
     fn log1p_and_rest<S: Simd<Real = Self>>(self) -> (Self, Self);
-    /// (1 + x)^power for x >= 0 and a power below 0, and 0 where the result is below the normal
-    /// numbers. The error is a few units in the last place, times the logarithm of the result where that
-    /// is more than 1.
-    fn power_of_successor<S: Simd<Real = Self>>(self, power: Self) -> Self;
+    /// The logarithm of 1 + x to the base 2 for x >= 0. The error is a few units in the last place
+    /// of the result or of 1, whichever is larger.
+    fn log2_of_successor<S: Simd<Real = Self>>(self) -> Self;
     /// 2^x for x <= 0, and 0 where the result is below the normal numbers. The error is a
     /// few units in the last place.
     fn exp2<S: Simd<Real = Self>>(self) -> Self;
@@ -128,9 +127,9 @@ macro_rules! real {
             }
 
             #[inline(always)]
-            fn power_of_successor<S: Simd<Real = Self>>(self, power: Self) -> Self {
+            fn log2_of_successor<S: Simd<Real = Self>>(self) -> Self {
                 // As in `reduced` and `log1p_and_rest`, but to the base 2. What rounding takes from a small x
-                // in 1 + x does not matter to the power
+                // in 1 + x does not matter to a power of that
                 const ONE: $bits = (1.0 as $real).to_bits();
                 const HALF_SQRT: $bits = $half_sqrt;
                 const MANTISSA: $bits = (1 << $digits) - 1;
@@ -142,7 +141,7 @@ macro_rules! real {
                 let s = (m - 1.0) / (m + 1.0);
                 let z = s * s;
                 let p = polynomial!(S, z, $($log * LOG2_E),*, 2.0 * LOG2_E);
-                Real::exp2::<S>(power * mul_add::<S>(s, p, k))
+                mul_add::<S>(s, p, k)
             }
 
             #[inline(always)]
@@ -230,7 +229,7 @@ mod tests {
                 "power",
                 worst(
                     spread(-18.0, 2.0),
-                    |x: T| x.power_of_successor::<T::Baseline>(-T::of(1.5)),
+                    |x: T| (T::of(-1.5) * x.log2_of_successor::<T::Baseline>()).exp2::<T::Baseline>(),
                     |x| (1.0 + x).powf(-1.5),
                 ) / 5.0,
             ),
