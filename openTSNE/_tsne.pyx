@@ -719,6 +719,28 @@ cpdef tuple estimate_negative_gradient_bh(
     return sum_Q, alpha_grad_neg
 
 
+# Cython compiles the traversal of the tree once per type below. For one, two and
+# three dimensions the number of dimensions is then a compile-time constant, and
+# the compiler unrolls the loops over them.
+cdef struct _OneDim:
+    char unused
+
+cdef struct _TwoDims:
+    char unused
+
+cdef struct _ThreeDims:
+    char unused
+
+cdef struct _AnyDims:
+    char unused
+
+ctypedef fused _tree_dims:
+    _OneDim
+    _TwoDims
+    _ThreeDims
+    _AnyDims
+
+
 cdef void _estimate_negative_gradient_single(
     QuadTree tree,
     double *point,
@@ -730,13 +752,61 @@ cdef void _estimate_negative_gradient_single(
     bint compute_dof_grad,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t n_dims = tree.n_dims
+        _OneDim one = _OneDim(unused=0)
+        _TwoDims two = _TwoDims(unused=0)
+        _ThreeDims three = _ThreeDims(unused=0)
+        _AnyDims any_dims = _AnyDims(unused=0)
+
+    if tree.n_dims == 1:
+        _traverse_tree(
+            one, tree, point, gradient, sum_Q, theta, dof, alpha_grad_neg,
+            compute_dof_grad,
+        )
+    elif tree.n_dims == 2:
+        _traverse_tree(
+            two, tree, point, gradient, sum_Q, theta, dof, alpha_grad_neg,
+            compute_dof_grad,
+        )
+    elif tree.n_dims == 3:
+        _traverse_tree(
+            three, tree, point, gradient, sum_Q, theta, dof, alpha_grad_neg,
+            compute_dof_grad,
+        )
+    else:
+        _traverse_tree(
+            any_dims, tree, point, gradient, sum_Q, theta, dof, alpha_grad_neg,
+            compute_dof_grad,
+        )
+
+
+cdef void _traverse_tree(
+    _tree_dims dims,
+    QuadTree tree,
+    double *point,
+    double *gradient,
+    double *sum_Q,
+    double theta,
+    double dof,
+    double *alpha_grad_neg,
+    bint compute_dof_grad,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t n_dims
         Py_ssize_t i = 0, d
         double sq_theta = theta * theta
         double distance, q_ij, qij_term, z_term, tmp, b, grad_coeff
         double *center_of_mass
         Node *node
         bint is_leaf
+
+    if _tree_dims is _OneDim:
+        n_dims = 1
+    elif _tree_dims is _TwoDims:
+        n_dims = 2
+    elif _tree_dims is _ThreeDims:
+        n_dims = 3
+    else:
+        n_dims = tree.n_dims
 
     # Degrees of freedom cannot be negative
     if dof <= 0:
