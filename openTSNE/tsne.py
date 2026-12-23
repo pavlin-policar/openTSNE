@@ -25,7 +25,6 @@ from openTSNE.quad_tree import QuadTree
 
 
 EPSILON = np.finfo(np.float64).eps
-_H2_METHODS = ("h2", "H2")
 
 log = logging.getLogger(__name__)
 
@@ -260,7 +259,7 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
         negative_gradient_method = kl_divergence_bh
     elif negative_gradient_method in {"fft", "FFT", "interpolation"}:
         negative_gradient_method = kl_divergence_fft
-    elif negative_gradient_method in _H2_METHODS:
+    elif negative_gradient_method in {"h2", "H2"}:
         # Check the dimension and tolerance before the optimization starts and
         # exaggerates P
         _h2.check_settings(embedding.shape[1], optim_params.get("h2_tol", 1e-3))
