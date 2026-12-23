@@ -1,5 +1,7 @@
 use std::array;
+use std::mem;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
@@ -108,6 +110,94 @@ impl<const D: usize> Tree<D> {
     pub fn root(&self) -> usize {
         self.nodes.len() - 1
     }
+
+    /// The width of the boxes of a level.
+    pub(crate) fn width(&self, level: usize) -> f64 {
+        self.nodes[self.levels[level][0]].bounds.width[0]
+    }
+
+    /// Pairs instead of the far ones of nodes that both lie above a level: of nodes below these
+    /// that do not both, or of leaves, which count as near. Those that `is_nothing` says so of are
+    /// left out. `None` if there would be more than twice as many pairs as now.
+    pub(crate) fn lowered(
+        &self,
+        level: usize,
+        is_nothing: impl Fn(usize, usize) -> bool + Sync,
+    ) -> Option<Lowered> {
+        let most = 2 * (self.far.len() + self.near.len());
+        // Threads that stop because of the others change nothing: there are too many then
+        let number = AtomicUsize::new(self.near.len());
+        let lower = |pairs: &[[usize; 2]]| {
+            let mut lowered = Lowered::default();
+            for &[a, b] in pairs {
+                self.lower([a, b], level, &is_nothing, &mut lowered);
+                let new = mem::replace(&mut lowered.new, 0);
+                if number.fetch_add(new, Ordering::Relaxed) + new > most {
+                    return None;
+                }
+            }
+            Some(lowered)
+        };
+        let parts: Option<Vec<Lowered>> = self.far.par_chunks(256).map(lower).collect();
+        let parts = parts?;
+        let all = |of: fn(&Lowered) -> &[[usize; 2]]| parts.iter().map(of).collect::<Vec<_>>().concat();
+        Some(Lowered {
+            far: all(|part| &part.far),
+            near: [&self.near[..], &all(|part| &part.near)].concat(),
+            left_out: all(|part| &part.left_out),
+            min_far_level: level,
+            new: 0,
+        })
+    }
+
+    fn lower(
+        &self,
+        [a, b]: [usize; 2],
+        level: usize,
+        is_nothing: &impl Fn(usize, usize) -> bool,
+        out: &mut Lowered,
+    ) {
+        let [node_a, node_b] = [&self.nodes[a], &self.nodes[b]];
+        if node_a.level.max(node_b.level) >= level {
+            out.new += 1;
+            return out.far.push([a, b]);
+        }
+        if is_nothing(a, b) {
+            return out.left_out.push([a, b]);
+        }
+        if node_a.children.is_empty() && node_b.children.is_empty() {
+            out.new += 1;
+            return out.near.push([a, b]);
+        }
+        // A leaf stays whole next to the children of the other node
+        let (whole_a, whole_b) = ([a], [b]);
+        let parts_a = if node_a.children.is_empty() { &whole_a } else { &node_a.children[..] };
+        let parts_b = if node_b.children.is_empty() { &whole_b } else { &node_b.children[..] };
+        for &a in parts_a {
+            for &b in parts_b {
+                self.lower([a, b], level, is_nothing, out);
+            }
+        }
+    }
+
+    /// Take these pairs, and return those so far in their place.
+    pub(crate) fn exchange(&mut self, mut pairs: Lowered) -> Lowered {
+        mem::swap(&mut self.far, &mut pairs.far);
+        mem::swap(&mut self.near, &mut pairs.near);
+        mem::swap(&mut self.min_far_level, &mut pairs.min_far_level);
+        pairs
+    }
+}
+
+/// The pairs of nodes that [`Tree::lowered`] makes, as those of a tree.
+#[derive(Default)]
+pub(crate) struct Lowered {
+    far: Vec<[usize; 2]>,
+    near: Vec<[usize; 2]>,
+    min_far_level: usize,
+    pub(crate) left_out: Vec<[usize; 2]>,
+    /// Pairs that have not been counted yet
+    new: usize,
 }
 
 /// The points of one box, in one of the two buffers.

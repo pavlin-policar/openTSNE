@@ -177,6 +177,27 @@ fn kernels_that_fall_fast() {
     }
 }
 
+/// At high dof, forces between the larger boxes are left out where they are nothing next to the
+/// rest. In layouts this sparse, or where forces between neighbors cancel, there is less of a rest.
+#[test]
+fn forces_across_a_distance_count() {
+    fn lattice<const D: usize>(side: usize, distance: f64) -> Vec<[f64; D]> {
+        let place = |i: usize, k: usize| distance * (i / side.pow(k as u32) % side) as f64;
+        (0..side.pow(D as u32)).map(|i| std::array::from_fn(|k| place(i, k))).collect()
+    }
+    // Next to K of a point and itself, that of neighbors is below single precision
+    check(&lattice::<2>(55, 1e3), 1.0, 1e-3, true, 1e-3);
+    check(&lattice::<3>(15, 10.0), 5.0, 1e-3, true, 1e-3);
+    for dof in [12.0, 50.0, 200.0] {
+        check(&points::<2>(14, 3000, 3e3), dof, 1e-3, true, 1e-4);
+        check(&points::<3>(14, 3000, 200.0), dof, 1e-3, true, 1e-4);
+        for distance in [1.0, 4.5, 10.0] {
+            check(&lattice::<2>(55, distance), dof, 1e-3, true, 1e-3);
+            check(&lattice::<3>(15, distance), dof, 1e-3, true, 1e-3);
+        }
+    }
+}
+
 /// Threads that wait for the bases of a new kernel must not hold up those that make them.
 #[test]
 fn new_kernels_on_many_threads() {

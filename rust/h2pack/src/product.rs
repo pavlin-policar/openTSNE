@@ -130,7 +130,10 @@ enum Way {
     /// The points of the first one, a leaf, and the skeleton of the second
     First,
     Second,
-    Nodes,
+    /// The skeletons of both
+    Skeletons,
+    /// The modes of both, which the level has blocks for
+    Modes,
 }
 
 /// A call and its loops cost about as much as this many pairs of points.
@@ -368,7 +371,8 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
             match way {
                 Way::First => needed[b] = true,
                 Way::Second => needed[a] = true,
-                Way::Points | Way::Nodes => {}
+                Way::Skeletons => (needed[a], needed[b]) = (true, true),
+                Way::Points | Way::Modes => {}
             }
         }
         let mut places = vec![(0, 0); nodes.len()];
@@ -586,16 +590,14 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
                 consider(Way::Second, mixed * n_b * rank_a);
             }
             if level_a == level_b {
-                consider(
-                    Way::Nodes,
-                    match self.bases.level(self.tree, a) {
-                        Some(level) => {
-                            let [k, m] = level.block(self.offset(a, b)).each_ref().map(|a| a.size() as f32);
-                            0.3 * (N as f32 * k + 0.5 * m) + 80.0
-                        }
-                        None => (self.weight + N as f32) * rank_a * rank_b,
-                    },
-                );
+                let offset = self.offset(a, b);
+                match self.bases.level(self.tree, a).filter(|level| level.reaches(offset)) {
+                    Some(level) => {
+                        let [k, m] = level.block(offset).each_ref().map(|a| a.size() as f32);
+                        consider(Way::Modes, 0.3 * (N as f32 * k + 0.5 * m) + 80.0);
+                    }
+                    None => consider(Way::Skeletons, (self.weight + N as f32) * rank_a * rank_b),
+                }
             }
             (best.0, best.1.min(1e9) as u32 + CALL)
         };
@@ -644,10 +646,11 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
                         Way::Points => self.near([a, b], &mut part, scratch),
                         Way::First => self.leaf_far(&up.skeletons, a, b, &mut part, scratch),
                         Way::Second => self.leaf_far(&up.skeletons, b, a, &mut part, scratch),
-                        Way::Nodes => match self.bases.level(self.tree, a) {
-                            Some(level) => self.modes_far(level, &up.modes, a, b, &mut part, scratch),
-                            None => self.nodes_far(&up.skeletons, a, b, &mut part, scratch),
-                        },
+                        Way::Skeletons => self.skeletons_far(&up.skeletons, a, b, &mut part, scratch),
+                        Way::Modes => {
+                            let level = self.bases.level(self.tree, a).expect("modes are those of a level");
+                            self.modes_far(level, &up.modes, a, b, &mut part, scratch);
+                        }
                     }
                 }
             }
@@ -767,8 +770,8 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         level.block(back)[0].add_product::<N>(from_a, shift(offset), z);
     }
 
-    /// Two nodes with bases of their own.
-    fn nodes_far(&self, up: &[Vec<T>], a: usize, b: usize, part: &mut Part<T>, scratch: &mut Scratch<T>) {
+    /// Two nodes with bases of their own, or farther apart than the blocks of their level.
+    fn skeletons_far(&self, up: &[Vec<T>], a: usize, b: usize, part: &mut Part<T>, scratch: &mut Scratch<T>) {
         let (rows, columns) = (self.rank[a], self.rank[b]);
         if rows == 0 || columns == 0 {
             return;

@@ -198,6 +198,11 @@ impl<T: Real, const D: usize> Level<T, D> {
         })
     }
 
+    /// Whether there are blocks for two boxes that are this far apart.
+    pub(crate) fn reaches(&self, offset: [f64; D]) -> bool {
+        offset.iter().all(|v| v.abs() < (f64::from(LARGEST_OFFSET) + 0.5) * self.width)
+    }
+
     /// K and M between the modes of two boxes, one row for each mode of the first. M is empty unless
     /// the level has it. `offset` is the center of the first box less that of the second.
     pub(crate) fn block(&self, offset: [f64; D]) -> &[Staircase<T>; 2] {

@@ -8,7 +8,7 @@
 //! All boxes of a level share a [`Level`], as long as the kernel is smooth across a box. With
 //! many degrees of freedom or a strict tolerance, it falls too fast across the largest boxes.
 //! From the first level up where it does, each box has a basis of its own, on some of the
-//! places that stand for its children, or of its points.
+//! places that stand for its children, or of its points. These take much longer to make.
 
 use std::array;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ use crate::tree::Tree;
 pub(crate) struct Bases<T, const D: usize> {
     /// By level. `None` where nodes have their own, or none
     levels: Vec<Option<Arc<Level<T, D>>>>,
+    /// Where the levels start that nodes share bases of
+    pub(crate) shared: usize,
     /// Those of nodes that have their own, by node. Nothing if no level has any
     own: Vec<Basis<T, D>>,
 }
@@ -50,6 +52,9 @@ impl<T, const D: usize> Default for Basis<T, D> {
     }
 }
 
+/// What a level has: a basis that its nodes share, or places that those of its nodes are for.
+type Found<T, const D: usize> = Result<Arc<Level<T, D>>, Arc<Vec<Vec<f64>>>>;
+
 impl<T: Real, const D: usize> Bases<T, D> {
     /// Those from the level `first` on.
     ///
@@ -62,27 +67,17 @@ impl<T: Real, const D: usize> Bases<T, D> {
         with_dof: bool,
         with_blocks: bool,
     ) -> Self {
-        let width = |level: usize| tree.nodes[tree.levels[level][0]].bounds.width[0];
-        let get = |level: usize| {
-            if level < first {
-                return Err(Arc::default());
-            }
-            let exponent = width(level).log2().round() as i32;
-            Level::get(kernel, tolerance, with_dof, with_blocks, exponent)
-        };
-        let found: Vec<_> = (0..tree.levels.len()).into_par_iter().map(get).collect();
-        let shared = found.iter().rposition(Result::is_err).map_or(0, |last| last + 1);
-        let levels =
-            found.iter().enumerate().map(|(i, level)| level.clone().ok().filter(|_| i >= shared)).collect();
-        if shared <= first {
-            return Self { levels, own: Vec::new() };
+        let (mut bases, found) = Self::find(tree, first, kernel, tolerance, with_dof, with_blocks);
+        if bases.shared <= first {
+            return bases;
         }
-
-        let mut bases = Self { levels, own: vec![Basis::default(); tree.nodes.len()] };
-        for level in (first..shared).rev() {
+        bases.own = vec![Basis::default(); tree.nodes.len()];
+        for level in (first..bases.shared).rev() {
             let sources = match &found[level] {
                 Err(sources) => sources.clone(),
-                Ok(_) => Arc::new(selected_sources::<D>(kernel, tolerance, with_dof, width(level)).to_vec()),
+                Ok(_) => {
+                    Arc::new(selected_sources::<D>(kernel, tolerance, with_dof, tree.width(level)).to_vec())
+                }
             };
             let sources = array::from_fn(|d| sources[d].as_slice());
             let build = |&node: &usize| bases.compress(tree, node, kernel, tolerance, with_dof, sources);
@@ -92,6 +87,39 @@ impl<T: Real, const D: usize> Bases<T, D> {
             }
         }
         bases
+    }
+
+    /// Those that nodes share, without any of their own.
+    pub(crate) fn shared(
+        tree: &Tree<D>,
+        first: usize,
+        kernel: Kernel,
+        tolerance: f64,
+        with_dof: bool,
+    ) -> Self {
+        Self::find(tree, first, kernel, tolerance, with_dof, true).0
+    }
+
+    fn find(
+        tree: &Tree<D>,
+        first: usize,
+        kernel: Kernel,
+        tolerance: f64,
+        with_dof: bool,
+        with_blocks: bool,
+    ) -> (Self, Vec<Found<T, D>>) {
+        let get = |level: usize| {
+            if level < first {
+                return Err(Arc::default());
+            }
+            let exponent = tree.width(level).log2().round() as i32;
+            Level::get(kernel, tolerance, with_dof, with_blocks, exponent)
+        };
+        let found: Vec<_> = (0..tree.levels.len()).into_par_iter().map(get).collect();
+        let shared = found.iter().rposition(Result::is_err).map_or(0, |last| last + 1);
+        let levels =
+            found.iter().enumerate().map(|(i, level)| level.clone().ok().filter(|_| i >= shared)).collect();
+        (Self { levels, shared, own: Vec::new() }, found)
     }
 
     /// The basis of a node of its own, from those of its children.

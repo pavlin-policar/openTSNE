@@ -51,6 +51,15 @@ impl<const D: usize> Aabb<D> {
         (0..D).map(gap).fold(0.0, f64::max)
     }
 
+    /// The distance between the two boxes.
+    pub(crate) fn distance(&self, other: &Self) -> f64 {
+        let gap = |j: usize| {
+            let (a, b) = (self.corner[j], other.corner[j]);
+            (b - a - self.width[j]).max(a - b - other.width[j]).max(0.0)
+        };
+        (0..D).map(|j| gap(j) * gap(j)).sum::<f64>().sqrt()
+    }
+
     /// Whether `x` is in the box, widened on every side by `margin` of its width.
     pub(crate) fn contains(&self, x: &[f64; D], margin: f64) -> bool {
         (0..D).all(|j| {

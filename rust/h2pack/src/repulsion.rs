@@ -9,6 +9,7 @@
 
 use std::array;
 use std::fmt;
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
@@ -29,6 +30,17 @@ pub const MIN_COMPRESSED_POINTS: usize = 1000;
 const ROUNDING: f64 = 4.0;
 /// Tolerances from which on sums are taken in single precision
 const SINGLE: f64 = 1e-5;
+/// What it does not need to hold
+const TINY: f64 = 1e-30;
+/// Degrees of freedom from which on the kernel may fall so fast that boxes share no bases. All its
+/// terms fall from this distance on
+const FAST: f64 = 3.0;
+const FALLING: f64 = 4.0;
+/// What may be left out of a sum over all pairs, relative to it and to the tolerance
+const LEFT_OUT: f64 = 0.1;
+/// What all pairs that are left out may add to a point, relative to the tolerance. Next to a point
+/// at a distance of about 1, this is little
+const LEFT_OUT_OF_POINT: f64 = 0.01;
 /// Points whose terms are added up at a time, so that sums do not depend on the threads
 const CHUNK: usize = 4096;
 
@@ -116,53 +128,144 @@ fn add_repulsion<const D: usize>(
         }
         return Ok(Repulsion { force: Vec::new(), z, dof_term: sums.m / z, compressed: false });
     }
-    let tree = divide(center(points)?, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
+    let mut tree = divide(center(points)?, kernel, tolerance, leaf_points::<D>(kernel, with_dof))?;
     level::begin();
+    let is_single = tolerance >= SINGLE;
     // Single precision holds the kernel over the whole layout, and has digits to spare
-    let diameter = tree.nodes[tree.root()].bounds.width[0] * (D as f64).sqrt();
-    let sums = if tolerance >= SINGLE && kernel.at(diameter * diameter) > 1e-30 {
-        add_forces::<f32, D>(&tree, kernel, tolerance, with_dof, factor, out).ok()
-    } else {
-        None
-    };
+    let is_held = kernel.at(diameter(&tree).powi(2)) > TINY;
+    let mut sums = None;
+    if kernel.dof() >= FAST {
+        sums = if is_single {
+            add_nearer_forces::<f32, D>(&mut tree, kernel, tolerance, with_dof, is_held, factor, out)
+        } else {
+            add_nearer_forces::<f64, D>(&mut tree, kernel, tolerance, with_dof, true, factor, out)
+        };
+    }
+    if sums.is_none() && is_single && is_held {
+        let bases = Bases::<f32, D>::new(&tree, tree.min_far_level, kernel, tolerance, with_dof, true);
+        sums = add_forces(&tree, &bases, kernel, tolerance, with_dof, None, factor, out).ok();
+    }
     let (z, m) = match sums {
         Some(sums) => sums,
-        None => add_forces::<f64, D>(&tree, kernel, tolerance, with_dof, factor, out)?,
+        None => {
+            let bases = Bases::<f64, D>::new(&tree, tree.min_far_level, kernel, tolerance, with_dof, true);
+            add_forces(&tree, &bases, kernel, tolerance, with_dof, None, factor, out)?
+        }
     };
     Ok(Repulsion { force: Vec::new(), z, dof_term: m / z, compressed: true })
 }
 
-/// Add the forces times `factor` to `out`, unless rounding takes too much from Z. Returns Z and
-/// Σ_ij M_ij.
-fn add_forces<T: Real, const D: usize>(
-    tree: &Tree<D>,
+/// [`add_forces`] without bases of boxes of their own. With many degrees of freedom, the kernel
+/// falls too fast for others across the largest boxes, and making them takes longer than everything
+/// else. But then, what these boxes add to each other is most often nothing next to the rest,
+/// except for parts of them that are next to each other. `None`, with `out` as it was, if it is more,
+/// or if there are no such boxes and the kernel `is_held` over the whole layout.
+fn add_nearer_forces<T: Real, const D: usize>(
+    tree: &mut Tree<D>,
     kernel: Kernel,
     tolerance: f64,
     with_dof: bool,
+    is_held: bool,
+    factor: f64,
+    out: &mut [[f64; D]],
+) -> Option<(f64, f64)> {
+    let bases = Bases::<T, D>::shared(tree, tree.min_far_level, kernel, tolerance, with_dof);
+    let mut left_out = LeftOut::default();
+    if !is_held {
+        let n = tree.order().len() as f64;
+        left_out.q = n * n * TINY;
+        left_out.m = left_out.q;
+        left_out.force = n * n.sqrt() * TINY * diameter(tree);
+    }
+    if bases.shared <= tree.min_far_level {
+        if is_held {
+            return None;
+        }
+        return add_forces(tree, &bases, kernel, tolerance, with_dof, Some(left_out), factor, out).ok();
+    }
+
+    let limit = LEFT_OUT_OF_POINT * tolerance;
+    let limit_of_pair = limit / tree.order().len() as f64;
+    // K r, q and M at the distance between two nodes
+    let terms = |a: usize, b: usize| {
+        let distance = tree.nodes[a].bounds.distance(&tree.nodes[b].bounds);
+        let (r2, k) = (distance * distance, kernel.at(distance * distance));
+        (distance, [k * distance, k * (1.0 + r2 / kernel.dof()), kernel.term_at(r2)])
+    };
+    let is_nothing = |a: usize, b: usize| {
+        let (distance, terms) = terms(a, b);
+        distance >= FALLING && terms.iter().all(|&v| v <= limit_of_pair)
+    };
+    let mut lowered = tree.lowered(bases.shared, is_nothing)?;
+    let mut forces = 0.0;
+    for [a, b] in mem::take(&mut lowered.left_out) {
+        let pairs = 2.0 * (tree.nodes[a].points.len() * tree.nodes[b].points.len()) as f64;
+        let [kr, q, m] = terms(a, b).1.map(|v| pairs * v);
+        forces += kr;
+        left_out.q += q;
+        left_out.m += m;
+    }
+    // Σ v² is at most Σ v times the largest v
+    left_out.force += (limit * forces).sqrt();
+    let before = tree.exchange(lowered);
+    let sums = add_forces(tree, &bases, kernel, tolerance, with_dof, Some(left_out), factor, out).ok();
+    if sums.is_none() {
+        tree.exchange(before);
+    }
+    sums
+}
+
+/// What pairs that a product leaves out add to its sums at most.
+#[derive(Clone, Copy, Debug, Default)]
+struct LeftOut {
+    q: f64,
+    m: f64,
+    /// The norm of the forces of all points
+    force: f64,
+}
+
+/// At least the distance between any two points
+fn diameter<const D: usize>(tree: &Tree<D>) -> f64 {
+    tree.width(0) * (D as f64).sqrt()
+}
+
+/// Add the forces times `factor` to `out`, unless rounding, or what is `left_out`, takes too much
+/// from the sums. Returns Z and Σ_ij M_ij.
+#[allow(clippy::too_many_arguments)]
+fn add_forces<T: Real, const D: usize>(
+    tree: &Tree<D>,
+    bases: &Bases<T, D>,
+    kernel: Kernel,
+    tolerance: f64,
+    with_dof: bool,
+    left_out: Option<LeftOut>,
     factor: f64,
     out: &mut [[f64; D]],
 ) -> Result<(f64, f64), Error> {
-    let bases = Bases::<T, D>::new(tree, tree.min_far_level, kernel, tolerance, with_dof, true);
     let width = kernel.flat_width(tolerance);
     let local = Local::new(tree);
     let of_leaf = |leaf: usize, y: &[T]| {
         let mut sums = Sums::default();
         let points = tree.nodes[leaf].points.clone();
         for (x, y) in tree.coords.iter().zip(y.chunks_exact(padded(points.len()))) {
-            x[points.clone()].iter().zip(y).for_each(|(x, y)| sums.add_product(x * y.wide()));
+            for (x, y) in x[points.clone()].iter().zip(y) {
+                sums.add_product(x * y.wide());
+                sums.g2 += y.wide() * y.wide();
+            }
         }
         sums
     };
     // A const expression cannot add 1 to D
     let (mut y, totals, of_leaves) = match D {
-        2 => product::<T, D, 3, _>(tree, &bases, kernel, &local, width, with_dof, of_leaf),
-        3 => product::<T, D, 4, _>(tree, &bases, kernel, &local, width, with_dof, of_leaf),
+        2 => product::<T, D, 3, _>(tree, bases, kernel, &local, width, with_dof, of_leaf),
+        3 => product::<T, D, 4, _>(tree, bases, kernel, &local, width, with_dof, of_leaf),
         _ => unreachable!("trees have 2 or 3 dimensions"),
     };
     let start = Sums { k: totals.k, m: totals.m, ..Sums::default() };
     let sums = of_leaves.into_iter().fold(start, Sums::plus);
     let z = sums.checked_z(kernel, tolerance)?;
-    if !sums.is_accurate::<T>(kernel, tolerance) {
+    let is_nothing = |left_out: LeftOut| sums.outweigh(left_out, kernel, with_dof, LEFT_OUT * tolerance);
+    if !sums.is_accurate::<T>(kernel, tolerance) || !left_out.is_none_or(is_nothing) {
         return Err(Error::Rounding(tolerance));
     }
 
@@ -272,6 +375,8 @@ struct Sums {
     kr2: f64,
     /// The size of what `kr2` is a sum of
     z_terms: f64,
+    /// Σ_i |g_i|². Only of products
+    g2: f64,
 }
 
 impl Sums {
@@ -288,6 +393,7 @@ impl Sums {
             m: self.m + other.m,
             kr2: self.kr2 + other.kr2,
             z_terms: self.z_terms + other.z_terms,
+            g2: self.g2 + other.g2,
         }
     }
 
@@ -305,6 +411,13 @@ impl Sums {
             return Err(Error::Rounding(tolerance));
         }
         Ok(z)
+    }
+
+    /// Whether something is less than `limit` times these sums.
+    fn outweigh(&self, other: LeftOut, kernel: Kernel, with_dof: bool, limit: f64) -> bool {
+        other.q <= limit * self.z(kernel)
+            && other.force <= limit * self.g2.sqrt()
+            && (!with_dof || other.m <= limit * self.m)
     }
 
     /// Whether what rounding took from Z is within the tolerance. A Z that is not positive has
