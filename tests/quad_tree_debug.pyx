@@ -1,72 +1,59 @@
-from openTSNE.quad_tree cimport QuadTree, Node
+from openTSNE.quad_tree cimport QuadTree
 import numpy as np
 
 
 def print_tree(QuadTree tree):
-    _print_tree(&tree.root)
-
-
-cdef _print_tree(Node * node, name=None, indent=0):
     """Print the quad tree in a readable textual format."""
-    if not node.num_points:
-        return
-
-    directions = {0: 'SW', 1: 'NW', 2: 'SE', 3: 'NE'}
-
-    # Print the correct indentation
-    print('\t' * indent + '%s: %s (%d) %s' % (
-        'Root' if name is None else name,
-        ['', '[+]'][not node.is_leaf],
-        node.num_points,
-        _str_point(<double [:node.n_dims]>node.center_of_mass),
-    ))
-
-    if not node.is_leaf:
-        for sector in range(1 << node.n_dims):
-            _print_tree(&node.children[sector], directions[sector], indent + 1)
+    cdef Py_ssize_t node
+    ends = []  # Where the subtrees of the current node's ancestors end
+    for node in range(tree.num_nodes):
+        while ends and ends[-1] <= node:
+            ends.pop()
+        print('\t' * len(ends) + '%s%s (%d) %s' % (
+            'Root' if node == 0 else 'Node',
+            ' [+]' if tree.nodes[node].next > node + 1 else '',
+            tree.nodes[node].num_points,
+            _str_point(_center_of_mass(tree, node)),
+        ))
+        ends.append(tree.nodes[node].next)
 
 
-def _str_point(double[:] point):
-    return '(%s)' % ', '.join('%.4f' % point[i] for i in range(point.shape[0]))
+def _str_point(point):
+    return '(%s)' % ', '.join('%.4f' % x for x in point)
+
+
+cdef _center_of_mass(QuadTree tree, Py_ssize_t node):
+    cdef Py_ssize_t d
+    return [tree.centers_of_mass[node * tree.n_dims + d] for d in range(tree.n_dims)]
 
 
 def plot_tree(QuadTree tree, data):
-    assert isinstance(data, np.ndarray), '`data` must be np.ndarray'
-    if not data.dtype == np.float64:
-        data = data.astype(np.float64)
-    _plot_tree(&tree.root, data)
-
-
-cdef _plot_tree(Node * root, double[:, :] data):
+    import matplotlib.patches as patches
     import matplotlib.pyplot as plt
+
+    assert isinstance(data, np.ndarray), '`data` must be np.ndarray'
 
     fig = plt.figure(figsize=(8, 8))
     ax = fig.add_subplot(111)
     ax.set_xticks([]), ax.set_yticks([]), ax.axis('off')
 
-    centers = []
+    # The tree does not store the boxes, so derive them on the way down
+    cdef Py_ssize_t node
+    ancestors = [(tree.num_nodes, (data.min(axis=0) + data.max(axis=0)) / 2)]
+    for node in range(tree.num_nodes):
+        length = np.sqrt(tree.nodes[node].sq_length)
+        while ancestors[-1][0] <= node:
+            ancestors.pop()
+        center = ancestors[-1][1]
+        if node > 0:
+            above = np.array(_center_of_mass(tree, node)) > center
+            center = center + np.where(above, length, -length) / 2
+        ancestors.append((tree.nodes[node].next, center))
+        ax.add_patch(patches.Rectangle(
+            center - length / 2, length, length, fill=False
+        ))
 
-    _add_patch(ax, root, centers)
-    centers = list(zip(*centers))
-    xs = [p[0] for p in data]
-    ys = [p[1] for p in data]
+    plt.scatter(data[:, 0], data[:, 1], s=20)
 
-    plt.scatter(xs, ys, s=20)
-    # plt.scatter(centers[0], centers[1], edgecolors="r", facecolors="none", s=10, linewidths=1)
-
-    plt.savefig("quadtree.png", dpi=80, rasterize=True, transparent=True, bbox_inches="tight")
+    plt.savefig("quadtree.png", dpi=80, transparent=True, bbox_inches="tight")
     plt.show()
-
-
-cdef _add_patch(ax, Node * node, centers):
-    import matplotlib.patches as patches
-    min_bounds = np.asarray(<double [:node.n_dims]>node.center) - node.length / 2
-    ax.add_patch(patches.Rectangle(
-        min_bounds, node.length, node.length, fill=False
-    ))
-    if not node.is_leaf:
-        for i in range(1 << node.n_dims):
-            _add_patch(ax, &node.children[i], centers)
-
-    if node.num_points > 0:
-        centers.append([node.center_of_mass[0], node.center_of_mass[1]])

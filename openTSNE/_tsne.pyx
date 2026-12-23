@@ -683,7 +683,7 @@ cpdef tuple estimate_negative_gradient_bh(
     for j in prange(num_points, nogil=True, num_threads=num_threads, schedule="guided"):
         i = order[j]
         _estimate_negative_gradient_single(
-            &tree.root,
+            tree,
             &embedding[i, 0],
             &gradient[i, 0],
             &sum_Qi[i],
@@ -691,7 +691,6 @@ cpdef tuple estimate_negative_gradient_bh(
             dof,
             &alpha_grad_neg_i[i],
             compute_dof_grad,
-            tree.tolerance,
         )
 
     # Aggregate sum_Q from all points
@@ -721,7 +720,7 @@ cpdef tuple estimate_negative_gradient_bh(
 
 
 cdef void _estimate_negative_gradient_single(
-    Node *node,
+    QuadTree tree,
     double *point,
     double *gradient,
     double *sum_Q,
@@ -729,30 +728,39 @@ cdef void _estimate_negative_gradient_single(
     double dof,
     double *alpha_grad_neg,
     bint compute_dof_grad,
-    double tolerance,
 ) noexcept nogil:
-    # Make sure that we spend no time on empty nodes
-    if node.num_points == 0:
-        return
-
     cdef:
-        double distance = EPSILON
-        double q_ij, qij_term, z_term, tmp, b
-        double grad_coeff
-        Py_ssize_t d
-
-    # Compute the squared euclidean distance in the embedding space from the
-    # new point to the center of mass
-    for d in range(node.n_dims):
-        tmp = node.center_of_mass[d] - point[d]
-        distance += tmp * tmp
+        Py_ssize_t n_dims = tree.n_dims
+        Py_ssize_t i = 0, d
+        double sq_theta = theta * theta
+        double distance, q_ij, qij_term, z_term, tmp, b, grad_coeff
+        double *center_of_mass
+        Node *node
+        bint is_leaf
 
     # Degrees of freedom cannot be negative
     if dof <= 0:
         dof = 1e-8
 
-    # Check if the node can be used as a summary (Barnes-Hut criterion)
-    if node.is_leaf or node.length / sqrt(distance) < theta:
+    while i < tree.num_nodes:
+        node = &tree.nodes[i]
+        center_of_mass = &tree.centers_of_mass[i * n_dims]
+        is_leaf = node.next == i + 1
+
+        # Compute the squared euclidean distance in the embedding space from the
+        # point to the center of mass
+        distance = EPSILON
+        for d in range(n_dims):
+            tmp = center_of_mass[d] - point[d]
+            distance += tmp * tmp
+
+        # Check if the node can be used as a summary (Barnes-Hut criterion,
+        # length / distance < theta, squared to avoid the square root).
+        # Otherwise, go on to its first child, which is the node after it
+        if not is_leaf and node.sq_length >= sq_theta * distance:
+            i += 1
+            continue
+
         if dof != 1:
             b = 1.0 + distance / dof
             q_ij = pow(b, -dof)
@@ -770,7 +778,7 @@ cdef void _estimate_negative_gradient_single(
         # over the others. Points embedded against a reference tree are not in
         # it, and one within the tolerance of a reference leaf is taken for one
         # of its points.
-        if node.is_leaf and is_close(node, point, tolerance):
+        if is_leaf and is_close(center_of_mass, point, n_dims, tree.tolerance):
             z_term = q_ij * (node.num_points - 1)
         else:
             z_term = qij_term
@@ -784,29 +792,16 @@ cdef void _estimate_negative_gradient_single(
         else:
             grad_coeff = qij_term * q_ij
 
-        for d in range(node.n_dims):
-            gradient[d] -= grad_coeff * (point[d] - node.center_of_mass[d])
+        for d in range(n_dims):
+            gradient[d] -= grad_coeff * (point[d] - center_of_mass[d])
 
         # Compute the negative alpha gradient contribution (only when needed
         # for dof learning — this adds a log + two divides per visited node).
         if compute_dof_grad:
             alpha_grad_neg[0] += z_term * dof_grad_g(distance, dof)
 
-        return
-
-    # Recurse into child nodes
-    for d in range(1 << node.n_dims):
-        _estimate_negative_gradient_single(
-            &node.children[d],
-            point,
-            gradient,
-            sum_Q,
-            theta,
-            dof,
-            alpha_grad_neg,
-            compute_dof_grad,
-            tolerance,
-        )
+        # The node stood in for its whole subtree
+        i = node.next
 
 
 # The kernel matrix is rebuilt every iteration because the grid follows the
