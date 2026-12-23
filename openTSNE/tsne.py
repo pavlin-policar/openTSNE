@@ -24,8 +24,6 @@ from openTSNE.optimizer import (
 from openTSNE.quad_tree import QuadTree
 
 
-EPSILON = np.finfo(np.float64).eps
-
 log = logging.getLogger(__name__)
 
 
@@ -975,12 +973,16 @@ class TSNEEmbedding(_EmbeddingArray):
 
         return obj
 
+    # The gradient descent parameters that determine the interpolation grid
+    _INTERP_PARAMS = ("n_interpolation_points", "min_num_intervals", "ints_in_interval")
+
     def _drop_interpolation_grid(self):
         """Forget the grid, so that the next FFT optimization of new points
         builds one from the current positions."""
         self.interp_coeffs = None
         self.interp_dof = None
         self.interp_positions_hash = None
+        self.interp_params = None
         self.box_x_lower_bounds = None
         self.box_y_lower_bounds = None
 
@@ -1444,7 +1446,7 @@ class TSNEEmbedding(_EmbeddingArray):
         partial_embedding.sigmas_, partial_embedding.bandwidth_converged_ = bandwidths
         return partial_embedding
 
-    def prepare_interpolation_grid(self, padding=0.25, dof=None):
+    def prepare_interpolation_grid(self, padding=0.25, dof=None, **grid_params):
         """Evaluate and save the interpolation grid coefficients.
 
         Parameters
@@ -1460,9 +1462,22 @@ class TSNEEmbedding(_EmbeddingArray):
             the new points are optimized with. Defaults to the embedding's
             ``dof_``.
 
+        grid_params
+            Any of ``n_interpolation_points``, ``min_num_intervals`` and
+            ``ints_in_interval``. The new points must be optimized with the same
+            values. Default to the embedding's own parameters.
+
         """
         if dof is None:
             dof = self.dof_
+
+        unknown = set(grid_params) - set(self._INTERP_PARAMS)
+        if unknown:
+            raise TypeError(f"Unknown interpolation grid parameters: {sorted(unknown)}")
+        grid_params = {
+            name: grid_params.get(name, self.gradient_descent_params[name])
+            for name in self._INTERP_PARAMS
+        }
 
         if self.shape[1] == 1:
             f = _tsne.prepare_negative_gradient_fft_interpolation_grid_1d
@@ -1473,14 +1488,13 @@ class TSNEEmbedding(_EmbeddingArray):
 
         result = f(
             self.ravel() if self.shape[1] == 1 else self,
-            self.gradient_descent_params["n_interpolation_points"],
-            self.gradient_descent_params["min_num_intervals"],
-            self.gradient_descent_params["ints_in_interval"],
-            dof,
+            **grid_params,
+            dof=dof,
             padding=padding,
         )
         self.interp_dof = dof
         self.interp_positions_hash = self._positions_hash()
+        self.interp_params = grid_params
 
         if len(result) == 2:  # 1d case
             self.interp_coeffs, self.box_x_lower_bounds = result
@@ -1523,6 +1537,7 @@ class TSNEEmbedding(_EmbeddingArray):
             "interp_coeffs": self.interp_coeffs,
             "interp_dof": self.interp_dof,
             "interp_positions_hash": self.interp_positions_hash,
+            "interp_params": self.interp_params,
             "box_x_lower_bounds": self.box_x_lower_bounds,
             "box_y_lower_bounds": self.box_y_lower_bounds,
             "dof_": self.dof_,
@@ -1559,8 +1574,10 @@ class TSNEEmbedding(_EmbeddingArray):
         self.kl_divergence_ = payload["kl_divergence_"]
         self.interp_coeffs = payload["interp_coeffs"]
         self.interp_dof = payload["interp_dof"]
-        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        # Without a hash, a stored grid may be outdated, and without its parameters,
+        # it may be misread. It is rebuilt when used if either is missing
         self.interp_positions_hash = payload.get("interp_positions_hash")
+        self.interp_params = payload.get("interp_params")
         self.box_x_lower_bounds = payload["box_x_lower_bounds"]
         self.box_y_lower_bounds = payload["box_y_lower_bounds"]
         self.dof_ = payload["dof_"]
@@ -1587,8 +1604,10 @@ class TSNEEmbedding(_EmbeddingArray):
         self.dof_ = dof if isinstance(dof, (int, float)) else None
         # A stored grid was built with the embedding's own, fixed dof
         self.interp_dof = self.dof_
-        # Without a hash, a stored grid may be outdated, and is rebuilt when used
+        # Without a hash, a stored grid may be outdated, and without its parameters,
+        # it may be misread. It is rebuilt when used if either is missing
         self.interp_positions_hash = None
+        self.interp_params = None
 
         if len(state) == 12:
             self.optimizer = gradient_descent()
@@ -2152,8 +2171,10 @@ def _log_normalization_term(P, sum_P, sum_Q, sum_Qi):
     """The part of the KL divergence that comes from normalizing q_ij, either
     by one sum over all pairs or, given ``sum_Qi``, by one sum per row."""
     if sum_Qi is None:
-        return sum_P * np.log(sum_Q + EPSILON)
-    return np.asarray(P.sum(axis=1)).ravel() @ np.log(sum_Qi + EPSILON)
+        return sum_P * _tsne.log_normalization(sum_Q)
+    return np.asarray(P.sum(axis=1)).ravel() @ np.log(
+        np.maximum(sum_Qi, np.finfo(np.float64).tiny)
+    )
 
 
 def kl_divergence_bh(
@@ -2317,6 +2338,10 @@ def kl_divergence_fft(
             "Interpolation based t-SNE for >2 dimensions is currently "
             "unsupported (and generally a bad idea)"
         )
+
+    # The interpolated sum of a single point can be negative at high dof
+    if sum_Qi is not None:
+        np.maximum(sum_Qi, np.finfo(np.float64).eps, out=sum_Qi)
 
     # The positive gradient function needs a reference embedding always
     if reference_embedding is None:
@@ -2597,16 +2622,20 @@ class gradient_descent:
             reference_embedding._drop_outdated_interpolation_grid()
 
         # The interpolation grid encodes the kernel the new points are optimized
-        # with, so it is rebuilt whenever they use a different dof
-        if (
-            reference_embedding is not None
-            and objective_function is kl_divergence_fft
-            and (
+        # with, and is read with their grid parameters, so it is rebuilt whenever
+        # they use a different dof or different parameters
+        if reference_embedding is not None and objective_function is kl_divergence_fft:
+            grid_params = {
+                "n_interpolation_points": n_interpolation_points,
+                "min_num_intervals": min_num_intervals,
+                "ints_in_interval": ints_in_interval,
+            }
+            if (
                 reference_embedding.interp_coeffs is None
                 or reference_embedding.interp_dof != dof
-            )
-        ):
-            reference_embedding.prepare_interpolation_grid(dof=dof)
+                or reference_embedding.interp_params != grid_params
+            ):
+                reference_embedding.prepare_interpolation_grid(dof=dof, **grid_params)
 
         # If we're running transform and using the interpolation scheme, then we
         # should limit the range where new points can go to
@@ -2683,133 +2712,134 @@ class gradient_descent:
             )
             self.optimizers["embedding"].reset_momentum(clipped)
 
-        for iteration in range(n_iter):
-            should_call_callback = (
-                use_callbacks and (iteration + 1) % callbacks_every_iters == 0
-            )
-
-            should_eval_error = should_call_callback or (
-                verbose and (iteration + 1) % eval_error_every_iter == 0
-            )
-
-            if exaggeration_schedule[iteration] != current_exaggeration:
-                P *= exaggeration_schedule[iteration] / current_exaggeration
-                current_exaggeration = float(exaggeration_schedule[iteration])
-
-            result = objective_function(
-                embedding,
-                P,
-                dof=dof_,
-                bh_params=bh_params,
-                fft_params=fft_params,
-                reference_embedding=reference_embedding,
-                n_jobs=n_jobs,
-                should_eval_error=should_eval_error,
-                compute_dof_grad=compute_dof_grad,
-            )
-            error = result.error
-            gradient = result.gradient
-            dof_grad = result.dof_grad
-
-            # Snapshot the raw gradient before any in-place modification so the
-            # callback sees what the objective actually returned.
-            gradient_snapshot = np.array(gradient) if should_call_callback else None
-
-            # Clip gradients to avoid points shooting off. This can be an issue
-            # when applying transform and points are initialized so that the new
-            # points overlap with the reference points, leading to large
-            # gradients
-            if max_grad_norm is not None:
-                clip_gradient_norm(gradient, max_grad_norm, inplace=True)
-
-            # Correct the KL divergence w.r.t. the exaggeration if needed
-            if should_eval_error and current_exaggeration != 1:
-                error = error / current_exaggeration - P_sum * np.log(
-                    current_exaggeration
+        try:
+            for iteration in range(n_iter):
+                should_call_callback = (
+                    use_callbacks and (iteration + 1) % callbacks_every_iters == 0
                 )
 
-            if should_call_callback:
-                state = IterationState(
-                    iteration=iteration + 1,
-                    exaggeration=current_exaggeration,
-                    embedding=_snapshot_embedding(
-                        embedding, dof_, initial_iter + iteration + 1
-                    ),
-                    gradient=gradient_snapshot,
-                    error=error,
+                should_eval_error = should_call_callback or (
+                    verbose and (iteration + 1) % eval_error_every_iter == 0
+                )
+
+                if exaggeration_schedule[iteration] != current_exaggeration:
+                    P *= exaggeration_schedule[iteration] / current_exaggeration
+                    current_exaggeration = float(exaggeration_schedule[iteration])
+
+                result = objective_function(
+                    embedding,
+                    P,
                     dof=dof_,
-                    dof_grad=dof_grad,
-                    learning_rate=float(learning_rate_schedule[iteration]),
-                    momentum=momentum,
+                    bh_params=bh_params,
+                    fft_params=fft_params,
+                    reference_embedding=reference_embedding,
+                    n_jobs=n_jobs,
+                    should_eval_error=should_eval_error,
+                    compute_dof_grad=compute_dof_grad,
                 )
-                # Continue only if all the callbacks say so
-                should_stop = any(bool(c(state)) for c in callbacks)
-                if should_stop:
-                    # Make sure to un-exaggerate P so it's not corrupted in future runs
-                    if current_exaggeration != 1:
-                        P /= current_exaggeration
-                    embedding.dof_ = dof_
-                    # Callbacks run before this iteration's update, which is
-                    # skipped, so it is not counted
-                    embedding.optimization_iters_ = initial_iter + iteration
-                    raise OptimizationInterrupt(error=error, final_embedding=embedding)
+                error = result.error
+                gradient = result.gradient
+                dof_grad = result.dof_grad
 
-            if dof == "auto":
-                # Take one gradient-descent step on log_dof = log(dof), then map
-                # back. Log space keeps dof > 0 with no clamps and makes the update
-                # multiplicative/scale-free. The rate carries the same
-                # 1/exaggeration factor as the embedding's N/exaggeration, which
-                # cancels the exaggeration-induced inflation of the gradient's
-                # attractive term.
-                dof_learning_rate = dof_lr / current_exaggeration
-                log_dof = np.log(dof_)
-                # Chain rule: dC/d(log_dof) = dC/d(dof) * dof = dof_grad * dof.
-                log_dof_grad = np.atleast_1d(dof_grad * dof_)
-                log_dof_step = self.optimizers["dof"].step(
-                    log_dof_grad, dof_learning_rate, momentum, min_gain=min_gain,
-                )[0]
-                log_dof += float(log_dof_step)
-                dof_ = float(np.exp(log_dof))
+                # Snapshot the raw gradient before any in-place modification so the
+                # callback sees what the objective actually returned.
+                gradient_snapshot = np.array(gradient) if should_call_callback else None
 
-            step = self.optimizers["embedding"].step(
-                gradient.view(np.ndarray),
-                learning_rate_schedule[iteration],
-                momentum,
-                min_gain=min_gain,
-            )
-            if max_step_norm is not None:
-                clip_step_norm(step, max_step_norm, inplace=True)
-            embedding += step
+                # Clip gradients to avoid points shooting off. This can be an issue
+                # when applying transform and points are initialized so that the new
+                # points overlap with the reference points, leading to large
+                # gradients
+                if max_grad_norm is not None:
+                    clip_gradient_norm(gradient, max_grad_norm, inplace=True)
 
-            # Zero-mean the embedding only if we're not adding new data points,
-            # otherwise this will reset point positions
-            if reference_embedding is None:
-                embedding -= np.mean(embedding, axis=0)
+                # Correct the KL divergence w.r.t. the exaggeration if needed
+                if should_eval_error and current_exaggeration != 1:
+                    error = error / current_exaggeration - P_sum * np.log(
+                        current_exaggeration
+                    )
 
-            # Limit any new points to the range of the interpolation grid, and zero
-            # out the momentum terms for the points that hit the boundary
-            if should_limit_range:
-                _, clipped = utils.clip_to_ball(
-                    embedding, clip_radius, inplace=True, center=clip_center
+                if should_call_callback:
+                    state = IterationState(
+                        iteration=iteration + 1,
+                        exaggeration=current_exaggeration,
+                        embedding=_snapshot_embedding(
+                            embedding, dof_, initial_iter + iteration + 1
+                        ),
+                        gradient=gradient_snapshot,
+                        error=error,
+                        dof=dof_,
+                        dof_grad=dof_grad,
+                        learning_rate=float(learning_rate_schedule[iteration]),
+                        momentum=momentum,
+                    )
+                    # Continue only if all the callbacks say so
+                    should_stop = any(bool(c(state)) for c in callbacks)
+                    if should_stop:
+                        embedding.dof_ = dof_
+                        # Callbacks run before this iteration's update, which is
+                        # skipped, so it is not counted
+                        embedding.optimization_iters_ = initial_iter + iteration
+                        raise OptimizationInterrupt(
+                            error=error, final_embedding=embedding
+                        )
+
+                if dof == "auto":
+                    # Take one gradient-descent step on log_dof = log(dof), then map
+                    # back. Log space keeps dof > 0 with no clamps and makes the update
+                    # multiplicative/scale-free. The rate carries the same
+                    # 1/exaggeration factor as the embedding's N/exaggeration, which
+                    # cancels the exaggeration-induced inflation of the gradient's
+                    # attractive term.
+                    dof_learning_rate = dof_lr / current_exaggeration
+                    log_dof = np.log(dof_)
+                    # Chain rule: dC/d(log_dof) = dC/d(dof) * dof = dof_grad * dof.
+                    log_dof_grad = np.atleast_1d(dof_grad * dof_)
+                    log_dof_step = self.optimizers["dof"].step(
+                        log_dof_grad, dof_learning_rate, momentum, min_gain=min_gain,
+                    )[0]
+                    log_dof += float(log_dof_step)
+                    dof_ = float(np.exp(log_dof))
+
+                step = self.optimizers["embedding"].step(
+                    gradient.view(np.ndarray),
+                    learning_rate_schedule[iteration],
+                    momentum,
+                    min_gain=min_gain,
                 )
-                self.optimizers["embedding"].reset_momentum(clipped)
+                if max_step_norm is not None:
+                    clip_step_norm(step, max_step_norm, inplace=True)
+                embedding += step
 
-            if verbose and (iteration + 1) % 50 == 0:
-                stop_time = time()
-                print(
-                    "Iteration %4d, KL divergence %6.4f, 50 iterations in %.4f sec"
-                    % (iteration + 1, error, stop_time - start_time)
-                )
-                start_time = time()
+                # Zero-mean the embedding only if we're not adding new data points,
+                # otherwise this will reset point positions
+                if reference_embedding is None:
+                    embedding -= np.mean(embedding, axis=0)
+
+                # Limit any new points to the range of the interpolation grid, and zero
+                # out the momentum terms for the points that hit the boundary
+                if should_limit_range:
+                    _, clipped = utils.clip_to_ball(
+                        embedding, clip_radius, inplace=True, center=clip_center
+                    )
+                    self.optimizers["embedding"].reset_momentum(clipped)
+
+                if verbose and (iteration + 1) % 50 == 0:
+                    stop_time = time()
+                    print(
+                        "Iteration %4d, KL divergence %6.4f, 50 iterations in %.4f sec"
+                        % (iteration + 1, error, stop_time - start_time)
+                    )
+                    start_time = time()
+        finally:
+            # Make sure to un-exaggerate P so it's not corrupted in future runs,
+            # also if the loop is interrupted, e.g. by Ctrl-C or a failing callback
+            if current_exaggeration != 1:
+                P /= current_exaggeration
 
         timer.__exit__()
 
         embedding.dof_ = dof_
         embedding.optimization_iters_ = initial_iter + n_iter
-
-        # Make sure to un-exaggerate P so it's not corrupted in future runs
-        if current_exaggeration != 1:
-            P /= current_exaggeration
 
         # The error from the loop is the one for the previous, non-updated
         # embedding. We need to return the error for the actual final embedding, so

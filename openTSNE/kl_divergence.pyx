@@ -12,16 +12,15 @@ from ._tsne cimport (
     estimate_negative_gradient_bh,
     estimate_negative_gradient_fft_1d,
     estimate_negative_gradient_fft_2d,
+    kl_pair_term,
+    log_normalization,
 )
 # This returns a tuple, and can't be called from C
 from ._tsne import estimate_positive_gradient_nn
 
 
-cdef double EPSILON = np.finfo(np.float64).eps
-
-
 cdef extern from "math.h":
-    double log(double x) nogil
+    double pow(double x, double y) nogil
 
 
 cdef sqeuclidean(double[:] x, double[:] y):
@@ -46,20 +45,18 @@ cpdef double kl_divergence_exact(
         Py_ssize_t n_samples = embedding.shape[0]
         Py_ssize_t i, j
 
-        double sum_P = 0, sum_Q = 0, p_ij, q_ij
+        double sum_P = 0, sum_Q = 0, sq_dist
         double kl_divergence = 0
 
     for i in range(n_samples):
         for j in range(n_samples):
             if i != j:
-                p_ij = P[i, j]
-                q_ij = 1 / (1 + sqeuclidean(embedding[i], embedding[j]) / dof) ** dof
-                sum_Q += q_ij
-                sum_P += p_ij
-                if p_ij > 0:
-                    kl_divergence += p_ij * log(p_ij / (q_ij + EPSILON))
+                sq_dist = sqeuclidean(embedding[i], embedding[j])
+                sum_Q += pow(1 + sq_dist / dof, -dof)
+                sum_P += P[i, j]
+                kl_divergence += kl_pair_term(P[i, j], sq_dist, dof)
 
-    kl_divergence += sum_P * log(sum_Q + EPSILON)
+    kl_divergence += sum_P * log_normalization(sum_Q)
 
     return kl_divergence
 
@@ -97,7 +94,7 @@ cpdef double kl_divergence_approx_bh(
         should_eval_error=True,
     )
 
-    kl_divergence += sum_P * log(sum_Q + EPSILON)
+    kl_divergence += sum_P * log_normalization(sum_Q)
 
     return kl_divergence
 
@@ -133,8 +130,8 @@ cpdef double kl_divergence_approx_fft(
     # these functions are only cimported, so it fails with a NameError
     if n_dims == 1:
         sum_Q, _ = estimate_negative_gradient_fft_1d(
-            embedding.ravel(),
-            gradient.ravel(),
+            np.asarray(embedding).ravel(),
+            np.asarray(gradient).ravel(),
             n_interpolation_points,
             min_num_intervals,
             ints_in_interval,
@@ -169,6 +166,6 @@ cpdef double kl_divergence_approx_fft(
         should_eval_error=True,
     )
 
-    kl_divergence += sum_P * log(sum_Q + EPSILON)
+    kl_divergence += sum_P * log_normalization(sum_Q)
 
     return kl_divergence
