@@ -34,10 +34,12 @@ pub(crate) const LARGEST_OFFSET: i32 = 3;
 pub(crate) const OFFSETS: usize = 2 * LARGEST_OFFSET as usize + 1;
 /// How much more accurately than to the tolerance sources are selected
 const SOURCE_MARGIN: f64 = 0.1;
-/// Levels are kept while one of this many of the last layouts has used them. In 3-D, one takes
-/// up to hundreds of megabytes, and a fit that learns the degrees of freedom needs new ones for
-/// each layout.
+/// Levels are kept while one of this many of the last layouts has used them, and others while all
+/// take no more than this many bytes. Fits that run at the same time may each need their own. But in
+/// 3-D, those of one layout take up to hundreds of megabytes, and a fit that learns the degrees of
+/// freedom needs new ones for each.
 const KEPT: u64 = 3;
+const KEPT_BYTES: usize = 256 << 20;
 /// Kernels share bases with that of the nearest of these many degrees of freedom to a factor of
 /// two. They only have to be bases, and those of neighbors are as good.
 const STEPS_OF_DOF: f64 = 16.0;
@@ -148,24 +150,44 @@ impl<'a, const D: usize> Transfers<'a, D> {
 type Key = (TypeId, usize, u64, u64, [bool; 2], i32);
 /// A `Level` or a `Fit`, or sources
 type Kept = Result<Arc<dyn Any + Send + Sync>, Arc<Vec<Vec<f64>>>>;
-/// How many layouts have asked for levels, and the levels, each with the last to use it
-type Levels = (u64, HashMap<Key, (u64, Kept)>);
+/// How many layouts have asked for levels, and the levels, each with the last to use it and about its
+/// size in bytes
+type Levels = (u64, HashMap<Key, (u64, usize, Kept)>);
 static LEVELS: Mutex<Option<Levels>> = Mutex::new(None);
 
 fn levels() -> MutexGuard<'static, Option<Levels>> {
     LEVELS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Announce the use of levels by another layout. Drops those that have not been in use lately.
+/// Announce the use of levels by another layout, and drop some that have not been in use lately.
 pub(crate) fn begin() {
-    let dropped: Vec<Kept> = {
+    let dropped = {
         let mut levels = levels();
         let (now, levels) = levels.get_or_insert_default();
         *now += 1;
-        levels.extract_if(|_, (used, _)| *used + KEPT <= *now).map(|(_, (_, level))| level).collect()
+        take_old(*now, levels, KEPT_BYTES)
     };
     // Without the lock, as this takes a while
     drop(dropped);
+}
+
+/// Take out levels that have not been in use lately, the oldest first, until all others have no more
+/// than `limit` bytes.
+fn take_old(now: u64, levels: &mut HashMap<Key, (u64, usize, Kept)>, limit: usize) -> Vec<Kept> {
+    let mut old: Vec<(u64, Key)> = levels.iter().map(|(key, (used, ..))| (*used, *key)).collect();
+    old.retain(|(used, _)| used + KEPT <= now);
+    old.sort_unstable_by_key(|(used, _)| *used);
+    let mut size: usize = levels.values().map(|(_, bytes, _)| bytes).sum();
+    let mut taken = Vec::new();
+    for (_, key) in old {
+        if size <= limit {
+            break;
+        }
+        let (_, bytes, level) = levels.remove(&key).expect("the keys are those of the map");
+        size -= bytes;
+        taken.push(level);
+    }
+    taken
 }
 
 impl<T: Real, const D: usize> Level<T, D> {
@@ -185,17 +207,31 @@ impl<T: Real, const D: usize> Level<T, D> {
             (of, D, kernel.dof().to_bits(), tolerance.to_bits(), flags, exponent)
         };
         let width = 2f64.powi(exponent);
-        kept(key(TypeId::of::<Self>(), kernel), || {
-            let steps = (kernel.dof().log2() * STEPS_OF_DOF).round();
-            let shared = Kernel::of_bases((steps / STEPS_OF_DOF).exp2());
-            let fit = kept(key(TypeId::of::<Fit<T, D>>(), shared), || {
-                Fit::<T, D>::new(shared, tolerance, with_dof, with_blocks, width).ok_or_else(|| {
-                    Arc::new(selected_sources::<D>(shared, tolerance, with_dof, width).to_vec())
-                })
-            })?;
-            let blocks = fit.in_modes.as_ref().map(|modes| modes.blocks(kernel, tolerance, with_dof, width));
-            Ok(Self { fit, kernel, blocks: blocks.unwrap_or_default() })
-        })
+        kept(
+            key(TypeId::of::<Self>(), kernel),
+            || {
+                let steps = (kernel.dof().log2() * STEPS_OF_DOF).round();
+                let shared = Kernel::of_bases((steps / STEPS_OF_DOF).exp2());
+                let fit = kept(
+                    key(TypeId::of::<Fit<T, D>>(), shared),
+                    || {
+                        Fit::<T, D>::new(shared, tolerance, with_dof, with_blocks, width).ok_or_else(|| {
+                            Arc::new(selected_sources::<D>(shared, tolerance, with_dof, width).to_vec())
+                        })
+                    },
+                    Fit::bytes,
+                )?;
+                let blocks =
+                    fit.in_modes.as_ref().map(|modes| modes.blocks(kernel, tolerance, with_dof, width));
+                Ok(Self { fit, kernel, blocks: blocks.unwrap_or_default() })
+            },
+            Self::bytes,
+        )
+    }
+
+    /// The size of the blocks, without the bases.
+    fn bytes(&self) -> usize {
+        size_of::<T>() * self.blocks.iter().flatten().map(Staircase::size).sum::<usize>()
     }
 
     /// Whether there are blocks for two boxes that are this far apart.
@@ -214,26 +250,34 @@ impl<T: Real, const D: usize> Level<T, D> {
 fn kept<V: Send + Sync + 'static>(
     key: Key,
     new: impl FnOnce() -> Result<V, Arc<Vec<Vec<f64>>>>,
+    bytes: impl Fn(&V) -> usize,
 ) -> Result<Arc<V>, Arc<Vec<Vec<f64>>>> {
     let find = || {
         let mut levels = levels();
         let (now, levels) = levels.get_or_insert_default();
-        let (used, level) = levels.get_mut(&key)?;
+        let (used, _, level) = levels.get_mut(&key)?;
         *used = *now;
         Some(level.clone())
     };
     // Not built under the lock: a thread waiting for it could be one that this needs. Two threads
     // that both get here build the same
     let level = find().unwrap_or_else(|| {
-        let level = new().map(|level| Arc::new(level) as Arc<dyn Any + Send + Sync>);
+        let new = new();
+        let bytes = new.as_ref().map_or(0, bytes);
+        let level = new.map(|level| Arc::new(level) as Arc<dyn Any + Send + Sync>);
         let mut levels = levels();
         let (now, levels) = levels.get_or_insert_default();
-        levels.entry(key).or_insert((*now, level)).1.clone()
+        levels.entry(key).or_insert((*now, bytes, level)).2.clone()
     });
     level.map(|level| level.downcast().expect("the key has the type"))
 }
 
 impl<T: Real, const D: usize> Fit<T, D> {
+    /// About its size, with the steps to the children.
+    fn bytes(&self) -> usize {
+        self.basis.len() * (size_of::<f64>() + 2 * (1 + (1 << D)) * size_of::<T>())
+    }
+
     fn new(kernel: Kernel, tolerance: f64, with_dof: bool, with_modes: bool, width: f64) -> Option<Self> {
         let half = 0.5 * width;
         let sources = sources::<D>(tolerance).map(|x| x.iter().map(|v| v * half).collect::<Vec<_>>());
@@ -532,4 +576,21 @@ fn multiply(a: &[f64], b: &[f64], inner: usize, columns: usize) -> Vec<f64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_levels_are_dropped_only_if_there_are_too_many() {
+        let key = |i: u64| (TypeId::of::<f64>(), 2, 0, 0, [false; 2], i as i32);
+        // One in use by each of ten layouts, of 100 bytes
+        for (limit, taken) in [(1000, 0), (999, 1), (450, 6), (0, 7)] {
+            let mut levels: HashMap<Key, (u64, usize, Kept)> =
+                (1..=10).map(|i| (key(i), (i, 100, Err(Arc::default())))).collect();
+            assert_eq!(take_old(10, &mut levels, limit).len(), taken);
+            assert!((1..=10).all(|i| levels.contains_key(&key(i)) == (i as usize > taken)), "{limit}");
+        }
+    }
 }
