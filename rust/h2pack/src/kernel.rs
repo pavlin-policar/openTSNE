@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use crate::real::Real;
 use crate::simd::{Simd, dispatch, mul_add};
 
@@ -22,11 +24,22 @@ pub struct Kernel {
 }
 
 impl Kernel {
+    /// The degrees of freedom that sums have been tested for, next to which there is nothing to gain:
+    /// q is 1 for all pairs to rounding on the one end, and on the other a normal distribution.
+    /// Beyond these, numbers like 1 / dof may overflow.
+    pub const DOF: RangeInclusive<f64> = 1e-10..=1e15;
+
     /// # Panics
     ///
-    /// If `dof` is not positive and finite.
+    /// If `dof` is not in [`Kernel::DOF`].
     pub fn new(dof: f64) -> Self {
-        assert!(dof > 0.0 && dof.is_finite(), "degrees of freedom have to be positive and finite: {dof}");
+        assert!(Self::DOF.contains(&dof), "unsupported degrees of freedom: {dof}");
+        Self { dof }
+    }
+
+    /// A kernel whose bases serve others with nearly the same degrees of freedom, which may lie just
+    /// outside of [`Kernel::DOF`].
+    pub(crate) fn of_bases(dof: f64) -> Self {
         Self { dof }
     }
 
@@ -37,6 +50,11 @@ impl Kernel {
     /// K at the squared distance `r2`.
     pub(crate) fn at(&self, r2: f64) -> f64 {
         (-(self.dof + 1.0) * (r2 / self.dof).ln_1p()).exp()
+    }
+
+    /// q at the squared distance `r2`.
+    pub(crate) fn q_at(&self, r2: f64) -> f64 {
+        (-self.dof * (r2 / self.dof).ln_1p()).exp()
     }
 
     /// M at the squared distance `r2`.

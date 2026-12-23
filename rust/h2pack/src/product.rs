@@ -33,6 +33,8 @@ pub(crate) struct Local<T> {
     values: Vec<T>,
     /// Where each leaf starts, by node, in units of the columns of a leaf
     start: Vec<usize>,
+    /// The width of the layout at most. A single box may be much wider than its points
+    extent: f64,
 }
 
 impl<T: Real> Local<T> {
@@ -52,8 +54,30 @@ impl<T: Real> Local<T> {
                 Leaf::<T, D>::fill(column, points.iter().map(|x| T::of(x - center[k])));
             }
         });
-        Self { values, start }
+        let extent = match tree.leaves[..] {
+            [_] => 2.0 * tree.coords.iter().flatten().fold(0.0, |max: f64, x| max.max(x.abs())),
+            _ => tree.width(0),
+        };
+        Self { values, start, extent }
     }
+
+    pub(crate) fn leaf<const D: usize>(&self, tree: &Tree<D>, leaf: usize) -> Leaf<'_, T, D> {
+        let n = tree.nodes[leaf].points.len();
+        Leaf::new(&self.values[D * self.start[leaf]..][..D * padded(n)], n)
+    }
+}
+
+/// Whether K is 1 between all points of two leaves, which may be the same. There may be any
+/// number of points.
+pub(crate) fn are_flat<const D: usize>(tree: &Tree<D>, flat_width: f64, a: usize, b: usize) -> bool {
+    // The flat width is for points that lie at most three such boxes apart in each dimension.
+    // Two leaves next to each other do. Far pairs may not, least of all those of a lowered tree
+    let [a, b] = [a, b].map(|leaf| &tree.nodes[leaf].bounds);
+    let widths = [a.width[0], b.width[0]];
+    let between = 0.5 * (widths[0] + widths[1]);
+    let (a, b) = (a.center(), b.center());
+    widths.iter().all(|&width| width <= flat_width)
+        && (0..D).all(|k| (a[k] - b[k]).abs() + between <= 3.0 * flat_width)
 }
 
 /// The parts of `values` that belong to each leaf: `columns` columns with `size` values for a
@@ -110,7 +134,7 @@ pub(crate) fn product<T: Real, const D: usize, const N: usize, R: Send>(
     let sum = parts.iter().fold(Totals::default(), |sum, part| sum.plus(part.sum));
     let (far_sums, of_leaves): (Vec<f64>, Vec<R>) = of_leaves.into_iter().unzip();
     // So far, each pair has been counted once
-    let totals = Totals { k: 2.0 * sum.k + far_sums.iter().sum::<f64>(), m: 2.0 * sum.m };
+    let totals = Totals { k: 2.0 * sum.k + far_sums.iter().sum::<f64>(), m: 2.0 * sum.m, ..sum };
     (y, totals, of_leaves)
 }
 
@@ -490,8 +514,7 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
     }
 
     fn leaf(&self, leaf: usize) -> Leaf<'a, T, D> {
-        let n = self.tree.nodes[leaf].points.len();
-        Leaf::new(&self.local.values[D * self.local.start[leaf]..][..D * padded(n)], n)
+        self.local.leaf(self.tree, leaf)
     }
 
     /// The center of the box of `a` less that of `b`.
@@ -559,15 +582,8 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         shared.modes.to_modes::<N>(moments, section.modes.at_mut(self.in_modes(i)));
     }
 
-    /// Whether K is 1 between all points of two leaves, which may be the same. There may be any
-    /// number of points.
     fn are_flat(&self, a: usize, b: usize) -> bool {
-        // The flat width is for points that lie at most three such boxes apart in each dimension.
-        // Two leaves next to each other do. Far pairs may not, least of all those of a lowered tree
-        let widths = [a, b].map(|leaf| self.tree.nodes[leaf].bounds.width[0]);
-        let between = 0.5 * (widths[0] + widths[1]);
-        widths.iter().all(|&width| width <= self.flat_width)
-            && self.offset(a, b).iter().all(|v| v.abs() + between <= 3.0 * self.flat_width)
+        are_flat(self.tree, self.flat_width, a, b)
     }
 
     /// The fastest way to take each far pair, and what it costs, in pairs of points.
@@ -673,7 +689,7 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
                     } else {
                         within_leaf(self.kernel, points, out, self.with_dof, &mut scratch.buffer)
                     };
-                    part.sum = part.sum.plus(sum);
+                    part.sum = part.sum.plus(sum.rounded(points.n, self.rounding([leaf, leaf])));
                 }
             }
         }
@@ -707,13 +723,24 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
         let places = [self.leaf_place(a, part, scratch), self.leaf_place(b, part, scratch)];
         let out = part.values.get_disjoint_mut(places).expect("a pair has two different sides");
         let shift = self.offset(a, b).map(T::of);
+        let rounding = self.rounding([a, b]);
+        let n = [a, b].map(|leaf| self.tree.nodes[leaf].points.len());
         let sum = if self.are_flat(a, b) {
             flat_leaves(self.leaf(a), shift, self.leaf(b), out)
         } else {
             let (a, b, buffer) = (self.leaf(a), self.leaf(b), &mut scratch.buffer);
             leaf_leaf::<T, D>(self.kernel, a, shift, b, out, self.with_dof, buffer)
         };
-        part.sum = part.sum.plus(sum);
+        part.sum = part.sum.plus(sum.rounded(n[0].max(n[1]), rounding));
+    }
+
+    /// How far the difference of two points of these leaves is off, about. Their coordinates are
+    /// up to half a box from its center, and have been relative to that of the root in double
+    /// precision. A leaf with few points may be a large box.
+    fn rounding(&self, leaves: [usize; 2]) -> f64 {
+        let widths = leaves.map(|leaf| self.tree.nodes[leaf].bounds.width[0]);
+        let extent = self.local.extent;
+        T::EPSILON * widths[0].max(widths[1]).min(extent) + f64::EPSILON * extent
     }
 
     fn leaf_far(
@@ -740,7 +767,7 @@ impl<'a, T: Real, const D: usize, const N: usize> Layout<'a, T, D, N> {
             &mut scratch.buffer,
         );
         // The other half comes down to the points of the node
-        part.sum = part.sum.plus(Totals { k: 0.5 * sum.k, m: sum.m });
+        part.sum = part.sum.plus(Totals { k: 0.5 * sum.k, ..sum });
     }
 
     /// Two nodes of a level that share its modes.

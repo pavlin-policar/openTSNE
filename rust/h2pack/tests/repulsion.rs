@@ -218,6 +218,31 @@ fn forces_within_tight_groups() {
     }
 }
 
+/// Few points far from each other share a leaf that is a large box. Single precision has no digits
+/// for the distance of two that lie close together in it, and their repulsion may be most of all.
+#[test]
+fn close_points_in_large_boxes() {
+    fn sparse<const D: usize>(n: usize, extent: f64, close: usize, distance: f64) -> Vec<[f64; D]> {
+        let mut layout = points::<D>(17, n, extent);
+        for i in 0..close {
+            layout[i] = layout[n - 1 - i % 2];
+            layout[i][i % D] += distance * (1 + i / 2) as f64;
+        }
+        layout
+    }
+    for extent in [1e4, 1e6] {
+        // A pair, and two small groups
+        for close in [1, 40] {
+            for (distance, dof) in [(1e-3, 1.0), (1e-2, 0.6), (0.3, 1.0), (0.1, 5.0)] {
+                for tolerance in [1e-3, 1e-5] {
+                    check(&sparse::<2>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
+                    check(&sparse::<3>(1500, extent, close, distance), dof, tolerance, 5.0 * tolerance);
+                }
+            }
+        }
+    }
+}
+
 /// The dof term's kernel is tiny next to the diagonal on small layouts and at high dof.
 #[test]
 fn dof_terms_are_accurate_relative_to_themselves() {
@@ -358,4 +383,34 @@ fn a_reference_repels_other_points() {
         check_reference::<3>(6000, dof, 1e-3, 1e-2);
     }
     check_reference::<2>(6000, 1.0, 1e-5, 1e-4);
+}
+
+/// Between two groups, a kernel that falls fast has fallen by many orders of magnitude from both. What
+/// is left still has a direction, and the errors of boxes that are accurate next to them do not.
+#[test]
+fn a_reference_repels_points_far_from_everything() {
+    fn check<const D: usize>(dof: f64) {
+        let mut layout = points::<D>(11, 3000, 1.0);
+        layout[1500..].iter_mut().for_each(|p| *p = p.map(|v| v + 30.0));
+        let queries: Vec<[f64; D]> = (0..60).map(|i| [i as f64 * 0.5; D]).collect();
+        let sums = Reference::new(&layout, Kernel::new(dof), 1e-3).unwrap().sums(&queries);
+        for (x, (z, g)) in queries.iter().zip(sums) {
+            let (mut exact_z, mut exact_g) = (0.0, [0.0; D]);
+            for y in &layout {
+                let r2 = x.iter().zip(y).map(|(x, y)| (x - y) * (x - y)).sum::<f64>() / dof;
+                let q = (-dof * r2.ln_1p()).exp();
+                exact_z += q;
+                (0..D).for_each(|k| exact_g[k] += q / (1.0 + r2) * (x[k] - y[k]));
+            }
+            let size = exact_g.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let error = g.iter().zip(exact_g).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+            assert!((z / exact_z - 1.0).abs() < 1e-2, "{D}-D {dof} {x:?}: {z:e} {exact_z:e}");
+            // Where the forces of all points cancel, they have no size to compare with
+            assert!(error < 2e-2 * size.max(0.1 * z), "{D}-D {dof} {x:?}: {error:e} {size:e} {z:e}");
+        }
+    }
+    for dof in [1.0, 3.0, 10.0, 100.0] {
+        check::<2>(dof);
+        check::<3>(dof);
+    }
 }

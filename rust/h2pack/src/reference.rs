@@ -7,10 +7,10 @@ use rayon::prelude::*;
 
 use crate::basis::Bases;
 use crate::expansion::{Expansion, FIELDS};
-use crate::geometry::SEPARATION;
+use crate::geometry::{Aabb, SEPARATION};
 use crate::kernel::{Kernel, Points};
 use crate::level::{self, Transfers};
-use crate::repulsion::{Error, MIN_COMPRESSED_POINTS, center, divide};
+use crate::repulsion::{Error, MIN_COMPRESSED_POINTS, TOLERANCE, center, divide};
 use crate::simd::{Simd, dispatch};
 use crate::tree::{Node, Tree};
 
@@ -26,6 +26,12 @@ const MARGIN: f64 = 0.25;
 /// The number of points in a leaf at most, in 2-D and in 3-D. Fewer make for faster sums, but
 /// the fields take longer to expand. Optimizing new points takes hundreds of sums.
 const LEAF_POINTS: [usize; 2] = [80, 120];
+/// By how much what boxes add to a point one width away may exceed what they add to this one. They
+/// are accurate relative to the former. With few degrees of freedom, a point is never that far
+/// from everything.
+const TRUSTED: f64 = 10.0;
+/// What may be left out of a sum over the points, relative to it and to the tolerance
+const LEFT_OUT: f64 = 0.01;
 
 /// A layout that repels other points. It holds its own copy of the points and never changes.
 ///
@@ -48,6 +54,8 @@ struct Hierarchy<const D: usize> {
     tree: Tree<D>,
     center: [f64; D],
     flat_width: f64,
+    /// By level, q one box width away, or 0 where K does not change across a box
+    beside: Vec<f64>,
     /// The far field of each node. `None` for a node that has no basis, or has a child
     /// without one.
     far: Vec<Option<Far<D>>>,
@@ -103,7 +111,7 @@ impl<const D: usize> Far<D> {
 impl<const D: usize> Reference<D> {
     pub fn new(points: &[[f64; D]], kernel: Kernel, tolerance: f64) -> Result<Self, Error> {
         assert!(!points.is_empty(), "a layout has points");
-        assert!(tolerance > 0.0 && tolerance < 1.0, "a tolerance between 0 and 1");
+        assert!(TOLERANCE.contains(&tolerance), "unsupported tolerance: {tolerance}");
         let (mut tree, mut bases) = (None, None);
         let mut coords: [Vec<f64>; D] = array::from_fn(|k| points.iter().map(|p| p[k]).collect());
         if points.len() >= MIN_COMPRESSED_POINTS {
@@ -119,7 +127,12 @@ impl<const D: usize> Reference<D> {
             let first = divided.min_far_level.min(flat_level);
             let bases = bases.insert(Bases::new(&divided, first, kernel, tolerance, false, false));
             let far = far_fields(&divided, bases, &center, &coords);
-            tree = Some(Hierarchy { tree: divided, center, flat_width, far, fields: None });
+            let beside = |level: &Vec<usize>| match divided.nodes[level[0]].bounds.width[0] {
+                width if width <= flat_width => 0.0,
+                width => kernel.q_at(width * width),
+            };
+            let beside = divided.levels.iter().map(beside).collect();
+            tree = Some(Hierarchy { tree: divided, center, flat_width, beside, far, fields: None });
         }
         let mut reference = Self { kernel, tolerance, coords, tree };
         let fields = reference.tree.as_ref().zip(bases.as_ref()).and_then(|(tree, bases)| match D {
@@ -162,9 +175,16 @@ impl<const D: usize> Reference<D> {
     /// points y_j of the reference. Neither depends on the other points.
     pub fn sums(&self, points: &[[f64; D]]) -> Vec<(f64, [f64; D])> {
         let sum = |buffer: &mut Buffer, x: &[f64; D]| {
-            let mut sum = Sum { z: 0.0, g: [0.0; D] };
+            let mut sum = Sum::default();
             match &self.tree {
-                Some(tree) => self.query(tree, x, &mut sum, buffer),
+                Some(tree) => {
+                    self.query(tree, x, &mut sum, buffer);
+                    // A sum that is nothing but errors may also be negative
+                    if sum.beside > TRUSTED * sum.z || sum.z.is_nan() {
+                        sum = Sum::default();
+                        self.nearest_first(tree, tree.tree.root(), x, &tree.centered(x), &mut sum, buffer);
+                    }
+                }
                 None => self.near(0..self.coords[0].len(), x, &mut sum, buffer),
             }
             (sum.z, sum.g)
@@ -211,6 +231,7 @@ impl<const D: usize> Reference<D> {
         if let Some(far) = tree.compressed(i)
             && (node.bounds.width[0] <= tree.flat_width || !node.bounds.contains(centered, 1.0))
         {
+            sum.beside += node.points.len() as f64 * tree.beside[node.level];
             return self.far(far, x, sum, buffer);
         }
         if node.children.is_empty() {
@@ -218,6 +239,44 @@ impl<const D: usize> Reference<D> {
         }
         for &child in &node.children {
             self.visit(tree, child, x, centered, sum, buffer);
+        }
+    }
+
+    /// Add the sums over the points of a node, from the nearest boxes on. Those that add nothing next to
+    /// what is there are left out, and those whose errors are small next to it are taken as a whole. This
+    /// is for places where the kernel has fallen by so much from everything that the errors of other
+    /// boxes would be larger than the sums.
+    fn nearest_first(
+        &self,
+        tree: &Hierarchy<D>,
+        i: usize,
+        x: &[f64; D],
+        centered: &[f64; D],
+        sum: &mut Sum<D>,
+        buffer: &mut Buffer,
+    ) {
+        let place = Aabb { corner: *centered, width: [0.0; D] };
+        let distance = |i: usize| tree.tree.nodes[i].bounds.distance(&place);
+        let limit = LEFT_OUT * self.tolerance / self.coords[0].len() as f64;
+        if self.kernel.q_at(distance(i).powi(2)) <= limit * sum.z {
+            return;
+        }
+        let node = &tree.tree.nodes[i];
+        let beside = sum.beside + node.points.len() as f64 * tree.beside[node.level];
+        if let Some(far) = tree.compressed(i)
+            && beside <= TRUSTED * sum.z
+            && !node.bounds.contains(centered, 1.0)
+        {
+            sum.beside = beside;
+            return self.far(far, x, sum, buffer);
+        }
+        if node.children.is_empty() {
+            return self.near(node.points.clone(), x, sum, buffer);
+        }
+        let mut children = node.children.clone();
+        children.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        for child in children {
+            self.nearest_first(tree, child, x, centered, sum, buffer);
         }
     }
 
@@ -270,7 +329,7 @@ impl<const D: usize> Reference<D> {
                     let far = tree.compressed(source).filter(|_| nodes[source].level == node.level)?;
                     Some((source, far, transfers.as_ref()?))
                 };
-                let mut transferred = vec![Sum { z: 0.0, g: [0.0; D] }; expansion.size()];
+                let mut transferred = vec![Sum::default(); expansion.size()];
                 let (mut moments, mut sums) = (Vec::new(), Vec::new());
                 for (source, far, transfers) in far[i].iter().filter_map(|&source| transfer(source)) {
                     let (to, from) = (node.bounds.center(), nodes[source].bounds.center());
@@ -384,6 +443,14 @@ impl<const D: usize> Fields<D> {
 struct Sum<const D: usize> {
     z: f64,
     g: [f64; D],
+    /// What the compressed boxes in these sums add to a point that is one width away from them
+    beside: f64,
+}
+
+impl<const D: usize> Default for Sum<D> {
+    fn default() -> Self {
+        Self { z: 0.0, g: [0.0; D], beside: 0.0 }
+    }
 }
 
 impl<const D: usize> Sum<D> {

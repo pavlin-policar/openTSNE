@@ -187,7 +187,7 @@ impl<T: Real, const D: usize> Level<T, D> {
         let width = 2f64.powi(exponent);
         kept(key(TypeId::of::<Self>(), kernel), || {
             let steps = (kernel.dof().log2() * STEPS_OF_DOF).round();
-            let shared = Kernel::new((steps / STEPS_OF_DOF).exp2());
+            let shared = Kernel::of_bases((steps / STEPS_OF_DOF).exp2());
             let fit = kept(key(TypeId::of::<Fit<T, D>>(), shared), || {
                 Fit::<T, D>::new(shared, tolerance, with_dof, with_blocks, width).ok_or_else(|| {
                     Arc::new(selected_sources::<D>(shared, tolerance, with_dof, width).to_vec())

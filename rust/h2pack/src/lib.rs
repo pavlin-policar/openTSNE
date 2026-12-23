@@ -33,5 +33,5 @@ pub use decomposition::{Decomposition, decompose};
 pub use geometry::Aabb;
 pub use kernel::{Kernel, Points};
 pub use reference::Reference;
-pub use repulsion::{Error, MIN_COMPRESSED_POINTS, Repulsion, repulsion, subtract_repulsion};
+pub use repulsion::{Error, MIN_COMPRESSED_POINTS, Repulsion, TOLERANCE, repulsion, subtract_repulsion};
 pub use tree::{Node, Tree};

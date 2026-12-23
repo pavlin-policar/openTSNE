@@ -74,11 +74,24 @@ pub(crate) struct Totals {
     pub(crate) k: f64,
     /// Σ M, or 0 where it was not asked for
     pub(crate) m: f64,
+    /// About Σ_i |e_i|² at most, with e_i what rounding the coordinates takes from the sum of
+    /// point i. Only of pairs of points, see [`Totals::rounded`]
+    pub(crate) lost2: f64,
 }
 
 impl Totals {
     pub(crate) fn plus(self, other: Self) -> Self {
-        Self { k: self.k + other.k, m: self.m + other.m }
+        Self { k: self.k + other.k, m: self.m + other.m, lost2: self.lost2 + other.lost2 }
+    }
+
+    /// These totals of a block of up to `n` points on a side, whose differences are off by up to
+    /// `error`.
+    ///
+    /// A term K r then is off by about K times this, and the sum of point i by s_i = Σ_j K_ij
+    /// times this. Σ s_i² is at most Σ s_i times the largest s_i, which is neither above `n` nor
+    /// above the sum over all pairs.
+    pub(crate) fn rounded(self, n: usize, error: f64) -> Self {
+        Self { lost2: 2.0 * self.k * self.k.min(n as f64) * error * error, ..self }
     }
 }
 
@@ -163,13 +176,13 @@ pub(crate) fn flat_leaves<T: Real, const D: usize>(
     let [sums_a, sums_b] = [a.sums(), b.sums()];
     a.add_flat(b.n, sums_b, shift, y);
     b.add_flat(a.n, sums_a, shift.map(|v| -v), z);
-    Totals { k: a.n as f64 * b.n as f64, m: 0.0 }
+    Totals { k: a.n as f64 * b.n as f64, ..Totals::default() }
 }
 
 /// The pairs of different points of one such leaf.
 pub(crate) fn within_flat_leaf<T: Real, const D: usize>(leaf: Leaf<T, D>, y: &mut [T]) -> Totals {
     leaf.add_flat(leaf.n, leaf.sums(), [T::ZERO; D], y);
-    Totals { k: 0.5 * leaf.n as f64 * (leaf.n as f64 - 1.0), m: 0.0 }
+    Totals { k: 0.5 * leaf.n as f64 * (leaf.n as f64 - 1.0), ..Totals::default() }
 }
 
 /// The pairs of the points of a leaf and those of a skeleton with the coefficients [Σ 1, Σ y]
@@ -263,7 +276,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
                 }
             }
         }
-        totals.plus(Totals { k: 0.5 * twice.k, m: 0.5 * twice.m })
+        totals.plus(Totals { k: 0.5 * twice.k, m: 0.5 * twice.m, ..twice })
     }
 
     /// Add the pairs of a block. Returns their totals.
@@ -278,7 +291,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
                 let q = b.reciprocal();
                 q.times(q)
             };
-            return Totals { k: self.apply(block, kernel), m: 0.0 };
+            return Totals { k: self.apply(block, kernel), ..Totals::default() };
         }
         let (n, row) = (block.end - block.start, block.rows * S::LANES);
         let size = row * n.div_ceil(S::LANES);
@@ -296,7 +309,7 @@ impl<S: Simd, const D: usize> Rows<'_, S, D> {
         // SAFETY: these are the values of this block
         let kernel =
             |v: usize, r: usize, _: [S; D]| unsafe { S::load(k.as_ptr().add(v * row + r * S::LANES)) };
-        Totals { k: self.apply(block, kernel), m: sum::<S>(m).wide() }
+        Totals { k: self.apply(block, kernel), m: sum::<S>(m).wide(), ..Totals::default() }
     }
 
     /// Write the squared distances of a block: vector after vector of columns, for each the rows.

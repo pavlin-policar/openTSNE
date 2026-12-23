@@ -56,16 +56,16 @@ fn check_dimension(n_dim: usize) -> PyResult<()> {
 }
 
 fn check_tolerance(tolerance: f64) -> PyResult<()> {
-    match tolerance > 0.0 && tolerance < 1.0 {
+    match h2pack::TOLERANCE.contains(&tolerance) {
         true => Ok(()),
-        false => Err(invalid("H2 tolerance must be between 0 and 1.")),
+        false => Err(invalid("H2 tolerance must be between 0 and 1, and at least 1e-14.")),
     }
 }
 
 fn kernel(dof: f64) -> PyResult<Kernel> {
-    match dof > 0.0 && dof.is_finite() {
+    match Kernel::DOF.contains(&dof) {
         true => Ok(Kernel::new(dof)),
-        false => Err(invalid("H2 requires finite, positive degrees of freedom.")),
+        false => Err(invalid("H2 requires positive degrees of freedom, from 1e-10 to 1e15.")),
     }
 }
 
@@ -151,12 +151,14 @@ fn evaluate(
     })
 }
 
-/// Raise a ValueError if H2 does not support embeddings of `n_dim` dimensions or this
-/// tolerance.
+/// Raise a ValueError if H2 does not support embeddings of `n_dim` dimensions, this tolerance, or
+/// these degrees of freedom, unless they are None.
 #[pyfunction]
-fn check_settings(n_dim: usize, tolerance: f64) -> PyResult<()> {
+#[pyo3(signature = (n_dim, tolerance, dof=None))]
+fn check_settings(n_dim: usize, tolerance: f64, dof: Option<f64>) -> PyResult<()> {
     check_dimension(n_dim)?;
-    check_tolerance(tolerance)
+    check_tolerance(tolerance)?;
+    dof.map_or(Ok(()), |dof| kernel(dof).map(drop))
 }
 
 /// The repulsion on each point divided by the normalization Z, Z, the repulsive term of the
@@ -313,9 +315,11 @@ impl H2Reference {
             if !sums.iter().all(|(z, _)| z.is_finite() && *z >= 0.0) {
                 return Err(PyRuntimeError::new_err("H2 requires finite query normalizations."));
             }
-            for (gradient, (z, force)) in gradient.as_chunks_mut::<D>().0.iter_mut().zip(&sums) {
+            let gradient = gradient.as_chunks_mut::<D>().0;
+            // At high degrees of freedom, Z may be tiny and still have all of its digits
+            for (gradient, (z, force)) in gradient.iter_mut().zip(&sums).filter(|(_, (z, _))| *z > 0.0) {
                 for (gradient, force) in gradient.iter_mut().zip(force) {
-                    *gradient -= force / (z + f64::EPSILON);
+                    *gradient -= force / z;
                 }
             }
             Ok(sums.iter().map(|(z, _)| z).sum())

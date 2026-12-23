@@ -10,6 +10,7 @@
 use std::array;
 use std::fmt;
 use std::mem;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
@@ -19,15 +20,21 @@ use crate::geometry::Aabb;
 use crate::kernel::Kernel;
 use crate::level;
 use crate::pairs::padded;
-use crate::product::{Local, by_leaf, product};
+use crate::product::{Local, are_flat, by_leaf, product};
 use crate::real::Real;
 use crate::tree::Tree;
 
 /// Below this many points, the sums run over all pairs.
 pub const MIN_COMPRESSED_POINTS: usize = 1000;
+/// The tolerances that can be asked for. Rounding leaves no result that is much better
+pub const TOLERANCE: Range<f64> = 1e-14..1.0;
 /// What rounding takes from Z, relative to the size of the terms behind it and to the unit of
 /// the precision
 const ROUNDING: f64 = 4.0;
+/// How far the estimate of what rounding takes from the forces may exceed the tolerance. The estimate
+/// has all coordinates off by as much as they can be, in the same direction. In layouts where that was
+/// more than the tolerance, forces were off by an eighth of it at most
+const ROUNDING_OF_FORCES: f64 = 4.0;
 /// Tolerances from which on sums are taken in single precision
 const SINGLE: f64 = 1e-5;
 /// What it does not need to hold
@@ -66,8 +73,7 @@ impl fmt::Display for Error {
             Self::Rounding(tolerance) => write!(
                 f,
                 "H2 cannot evaluate this embedding to its tolerance of {tolerance}: rounding leaves too few \
-                 digits of the normalization, because tight groups of points lie too far from the center of the \
-                 embedding."
+                 digits, because tight groups of points lie too far from the center of the embedding."
             ),
         }
     }
@@ -121,7 +127,7 @@ fn add_repulsion<const D: usize>(
     factor: f64,
     out: &mut [[f64; D]],
 ) -> Result<Repulsion<D>, Error> {
-    assert!(tolerance > 0.0 && tolerance < 1.0, "a tolerance between 0 and 1");
+    assert!(TOLERANCE.contains(&tolerance), "unsupported tolerance: {tolerance}");
     assert_eq!(points.len(), out.len());
     if points.len() < MIN_COMPRESSED_POINTS {
         let (forces, sums) = direct(points, kernel, with_dof);
@@ -141,21 +147,23 @@ fn add_repulsion<const D: usize>(
     if by_points || kernel.dof() >= FAST {
         sums = if is_single {
             add_nearer_forces::<f32, D>(
-                &mut tree, kernel, tolerance, with_dof, by_points, is_held, factor, out,
+                points, &mut tree, kernel, tolerance, with_dof, by_points, is_held, factor, out,
             )
         } else {
-            add_nearer_forces::<f64, D>(&mut tree, kernel, tolerance, with_dof, by_points, true, factor, out)
+            add_nearer_forces::<f64, D>(
+                points, &mut tree, kernel, tolerance, with_dof, by_points, true, factor, out,
+            )
         };
     }
     if sums.is_none() && is_single && is_held {
         let bases = Bases::<f32, D>::new(&tree, tree.min_far_level, kernel, tolerance, with_dof, true);
-        sums = add_forces(&tree, &bases, kernel, tolerance, with_dof, None, factor, out).ok();
+        sums = add_forces(points, &tree, &bases, kernel, tolerance, with_dof, None, factor, out).ok();
     }
     let (z, m) = match sums {
         Some(sums) => sums,
         None => {
             let bases = Bases::<f64, D>::new(&tree, tree.min_far_level, kernel, tolerance, with_dof, true);
-            add_forces(&tree, &bases, kernel, tolerance, with_dof, None, factor, out)?
+            add_forces(points, &tree, &bases, kernel, tolerance, with_dof, None, factor, out)?
         }
     };
     // The tree is the lowered one if that gave the sums
@@ -172,6 +180,7 @@ fn add_repulsion<const D: usize>(
 /// With `by_points`, no boxes have bases, and all pairs that are left are taken point by point.
 #[allow(clippy::too_many_arguments)]
 fn add_nearer_forces<T: Real, const D: usize>(
+    points: &[[f64; D]],
     tree: &mut Tree<D>,
     kernel: Kernel,
     tolerance: f64,
@@ -198,7 +207,8 @@ fn add_nearer_forces<T: Real, const D: usize>(
         if is_held {
             return None;
         }
-        return add_forces(tree, &bases, kernel, tolerance, with_dof, Some(left_out), factor, out).ok();
+        return add_forces(points, tree, &bases, kernel, tolerance, with_dof, Some(left_out), factor, out)
+            .ok();
     }
 
     let limit = LEFT_OUT_OF_POINT * tolerance;
@@ -225,7 +235,8 @@ fn add_nearer_forces<T: Real, const D: usize>(
     // Σ v² is at most Σ v times the largest v
     left_out.force += (limit * forces).sqrt();
     let before = tree.exchange(lowered);
-    let sums = add_forces(tree, &bases, kernel, tolerance, with_dof, Some(left_out), factor, out).ok();
+    let sums =
+        add_forces(points, tree, &bases, kernel, tolerance, with_dof, Some(left_out), factor, out).ok();
     if sums.is_none() {
         tree.exchange(before);
     }
@@ -250,6 +261,7 @@ fn diameter<const D: usize>(tree: &Tree<D>) -> f64 {
 /// from the sums. Returns Z and Σ_ij M_ij.
 #[allow(clippy::too_many_arguments)]
 fn add_forces<T: Real, const D: usize>(
+    points: &[[f64; D]],
     tree: &Tree<D>,
     bases: &Bases<T, D>,
     kernel: Kernel,
@@ -279,7 +291,18 @@ fn add_forces<T: Real, const D: usize>(
         _ => unreachable!("trees have 2 or 3 dimensions"),
     };
     let start = Sums { k: totals.k, m: totals.m, ..Sums::default() };
-    let sums = of_leaves.into_iter().fold(start, Sums::plus);
+    let mut sums = of_leaves.into_iter().fold(start, Sums::plus);
+    // A Z that has its digits says nothing about the forces. Points that are close together in a large
+    // leaf may be the same after rounding, which takes all of their repulsion and little from Z
+    if totals.lost2.sqrt() > ROUNDING_OF_FORCES * tolerance * sums.g2.sqrt() {
+        // Double precision is next
+        if T::EPSILON > f64::EPSILON || !is_apart(tree, tolerance) {
+            return Err(Error::Rounding(tolerance));
+        }
+        let k = restore_near(points, tree, &local, kernel, width, &mut y);
+        let of_leaves = by_leaf(tree, D, padded, &mut y).into_iter().map(|(leaf, y)| of_leaf(leaf, y));
+        sums = of_leaves.fold(Sums { k: totals.k + k, m: totals.m, ..Sums::default() }, Sums::plus);
+    }
     let z = sums.checked_z(kernel, tolerance)?;
     let is_nothing = |left_out: LeftOut| sums.outweigh(left_out, kernel, with_dof, LEFT_OUT * tolerance);
     if !sums.is_accurate::<T>(kernel, tolerance) || !left_out.is_none_or(is_nothing) {
@@ -305,6 +328,87 @@ fn add_forces<T: Real, const D: usize>(
         }
     });
     Ok((z, sums.m))
+}
+
+/// Whether the distance between points of any two far boxes has the digits that the tolerance needs,
+/// in coordinates relative to the center of the layout.
+fn is_apart<const D: usize>(tree: &Tree<D>, tolerance: f64) -> bool {
+    let distance = |&[a, b]: &[usize; 2]| tree.nodes[a].bounds.distance(&tree.nodes[b].bounds);
+    let smallest = tree.far.par_iter().with_min_len(CHUNK).map(distance).reduce(|| f64::INFINITY, f64::min);
+    f64::EPSILON * tree.width(0) <= tolerance * smallest
+}
+
+/// Replace what near points add to the sums `y` of [`product`] by what they add with the coordinates
+/// as they are given, whose differences are exact for points close together. Returns the change of
+/// Σ K. This is for layouts so wide that distances between their closest points are lost next to it.
+fn restore_near<T: Real, const D: usize>(
+    points: &[[f64; D]],
+    tree: &Tree<D>,
+    local: &Local<T>,
+    kernel: Kernel,
+    flat_width: f64,
+    y: &mut [T],
+) -> f64 {
+    let mut near: Vec<Vec<usize>> = (0..tree.nodes.len()).map(|i| vec![i]).collect();
+    for &[a, b] in &tree.near {
+        near[a].push(b);
+        near[b].push(a);
+    }
+    let given = |leaf: usize| {
+        tree.order()[tree.nodes[leaf].points.clone()].iter().map(|&i| points[i as usize]).collect::<Vec<_>>()
+    };
+    let minus = |a: &[f64; D], b: &[f64; D]| -> [f64; D] { array::from_fn(|k| a[k] - b[k]) };
+    let restore = |(a, y): (usize, &mut [T])| {
+        // Relative to the center of `a`, as the product had them
+        let rounded = |leaf: usize| {
+            let [to, from] = [a, leaf].map(|i| tree.nodes[i].bounds.center());
+            let (places, n) = (local.leaf(tree, leaf).places, tree.nodes[leaf].points.len());
+            (0..n)
+                .map(|i| -> [f64; D] { array::from_fn(|k| places[k][i].wide() + (from[k] - to[k])) })
+                .collect::<Vec<_>>()
+        };
+        let (given_a, rounded_a) = (given(a), rounded(a));
+        let mut change = vec![[0.0; D]; given_a.len()];
+        let mut change_of_k = 0.0;
+        for &b in &near[a] {
+            let (given_b, rounded_b) = (given(b), rounded(b));
+            if are_flat(tree, flat_width, a, b) {
+                // Any number of points, with K = 1: n x_i - Σ x_j, relative to one of them
+                let n = given_b.len() as f64;
+                let sum = |all: &[[f64; D]], first: &[f64; D]| {
+                    all.iter().fold([0.0; D], |sum, x| {
+                        let x = minus(x, first);
+                        array::from_fn(|k| sum[k] + x[k])
+                    })
+                };
+                let [exact, had] = [sum(&given_b, &given_a[0]), sum(&rounded_b, &rounded_a[0])];
+                for (i, change) in change.iter_mut().enumerate() {
+                    let x = minus(&given_a[i], &given_a[0]);
+                    let x_had = minus(&rounded_a[i], &rounded_a[0]);
+                    (0..D).for_each(|k| change[k] += (n * x[k] - exact[k]) - (n * x_had[k] - had[k]));
+                }
+                continue;
+            }
+            for (i, change) in change.iter_mut().enumerate() {
+                for j in 0..given_b.len() {
+                    let exact = minus(&given_a[i], &given_b[j]);
+                    let had = minus(&rounded_a[i], &rounded_b[j]);
+                    if exact == had {
+                        continue;
+                    }
+                    let [k, k_had] = [exact, had].map(|d| kernel.at(d.iter().map(|v| v * v).sum()));
+                    change_of_k += k - k_had;
+                    (0..D).for_each(|d| change[d] += k * exact[d] - k_had * had[d]);
+                }
+            }
+        }
+        for (k, y) in y.chunks_exact_mut(padded(change.len())).enumerate() {
+            y.iter_mut().zip(&change).for_each(|(y, change)| *y += T::of(change[k]));
+        }
+        change_of_k
+    };
+    let changes: Vec<f64> = by_leaf(tree, D, padded, y).into_par_iter().map(restore).collect();
+    changes.iter().sum()
 }
 
 /// Σ_j K_ij (y_i - y_j) for each point, and the sums over all pairs.
