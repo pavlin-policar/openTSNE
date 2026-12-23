@@ -155,8 +155,8 @@ class TestTinyNormalizationsFFT(unittest.TestCase):
                 np.testing.assert_allclose(result.gradient, attraction(P, y, 100, y), rtol=1e-12)
                 self.assertTrue(np.isfinite(result.error))
                 self.assertTrue(np.isfinite(result.dof_grad))
-        approx = kl_divergence_approx_fft(csr.indices, csr.indptr, csr.data, y, 100)
-        self.assertTrue(np.isfinite(approx))
+                approx = kl_divergence_approx_fft(csr.indices, csr.indptr, csr.data, y, 100)
+                self.assertTrue(np.isfinite(approx))
 
     def test_new_points(self):
         # Constant potentials over the grid, which interpolation reproduces: a

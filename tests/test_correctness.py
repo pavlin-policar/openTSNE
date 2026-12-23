@@ -938,6 +938,32 @@ class TestFFTGradientMaxNumIntervals(unittest.TestCase):
         with self.assertRaises(ValueError):
             kl(0)
 
+    def test_kl_divergence_approx_fft_matches_exact(self):
+        import scipy.sparse as sp
+        from openTSNE.kl_divergence import kl_divergence_approx_fft, kl_divergence_exact
+        from openTSNE.tsne import kl_divergence_fft
+
+        random_state = np.random.RandomState(0)
+        P = sp.random(200, 200, density=0.05, random_state=random_state, format="csr")
+        P.setdiag(0)
+        P = (P / P.sum()).tocsr()
+        params = {"n_interpolation_points": 3, "min_num_intervals": 10, "ints_in_interval": 1}
+
+        for n_dims in (1, 2):
+            embedding = random_state.normal(0, 3, (200, n_dims))
+            for dof in (1, 2):
+                with self.subTest(n_dims=n_dims, dof=dof):
+                    approx = kl_divergence_approx_fft(
+                        P.indices, P.indptr, P.data, embedding, dof=dof
+                    )
+                    exact = kl_divergence_exact(P.toarray(), embedding, dof)
+                    # Of interpolation, which is off by up to 8e-4 here
+                    self.assertLess(abs(approx / exact - 1), 2e-3)
+                    objective = kl_divergence_fft(
+                        embedding, P, dof, params, should_eval_error=True
+                    )
+                    self.assertAlmostEqual(approx, objective.error, places=12)
+
 
 class TestFFTBoxCounts(unittest.TestCase):
     """The FFT gradient rounds its number of boxes per dimension up to the

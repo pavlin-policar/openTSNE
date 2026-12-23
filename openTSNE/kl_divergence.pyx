@@ -130,8 +130,8 @@ cpdef double kl_divergence_approx_fft(
     # these functions are only cimported, so it fails with a NameError
     if n_dims == 1:
         sum_Q, _ = estimate_negative_gradient_fft_1d(
-            embedding.ravel(),
-            gradient.ravel(),
+            np.asarray(embedding).ravel(),
+            np.asarray(gradient).ravel(),
             n_interpolation_points,
             min_num_intervals,
             ints_in_interval,
