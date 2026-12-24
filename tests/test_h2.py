@@ -374,8 +374,8 @@ class TestH2(unittest.TestCase):
                         query, csr_matrix(p), dof, {"tolerance": 1e-3},
                         reference_embedding=ref, should_eval_error=True, n_jobs=2,
                     )
-                    # Like BH and FFT, use row sums for the gradient and the total for KL.
-                    expected_kl = np.sum(p * np.log(p * q.sum() / q))
+                    # Like BH and FFT, use row sums for the gradient and for the KL.
+                    expected_kl = np.sum(p * np.log(p * q.sum(axis=1)[:, None] / q))
                     limit = 1e-11 if n < 2000 else 0.005
                     self.assertLess(abs(result.error - expected_kl) / len(query), limit)
                     self.assertLess(np.linalg.norm(positive - result.gradient - force)

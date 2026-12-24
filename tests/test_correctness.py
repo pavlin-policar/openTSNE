@@ -349,6 +349,37 @@ class TestTSNECorrectness(unittest.TestCase):
             tsne.fit(x)
 
 
+class TestPartialEmbeddingError(unittest.TestCase):
+    def test_error_is_the_sum_of_the_errors_of_the_new_points(self):
+        random_state = np.random.RandomState(0)
+        reference = TSNE(early_exaggeration_iter=50, n_iter=50).fit(
+            random_state.randn(100, 4)
+        )
+        new, init = random_state.randn(10, 4), random_state.randn(10, 2)
+
+        def errors(points, method):
+            partial = reference.prepare_partial(
+                new[points], initialization=init[points], perplexity=5
+            )
+            callback_errors = []
+            result = partial.optimize(
+                1,
+                learning_rate=0.1,
+                exaggeration=1.5,
+                negative_gradient_method=method,
+                callbacks=lambda state: callback_errors.append(state.error),
+                callbacks_every_iters=1,
+            )
+            return callback_errors + [result.kl_divergence_]
+
+        for method in ("bh", "fft", "h2"):
+            with self.subTest(method=method):
+                one_by_one = [errors([i], method) for i in range(len(new))]
+                np.testing.assert_allclose(
+                    errors(slice(None), method), np.sum(one_by_one, axis=0)
+                )
+
+
 class TestTSNECorrectnessUsingNonStandardDof(TestTSNECorrectness):
     @classmethod
     def setUpClass(cls):

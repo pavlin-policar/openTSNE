@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use h2pack::{Error, Kernel, Reference};
 use numpy::{
-    PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods, ToPyArray,
+    PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteArray2, PyUntypedArrayMethods,
+    ToPyArray,
 };
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -296,14 +297,16 @@ impl H2Reference {
     }
 
     /// Subtract the repulsion of the reference on each point of `embedding` from `gradient`,
-    /// each divided by the point's own normalization. Return the sum of these.
-    #[pyo3(signature = (embedding, gradient, num_threads=1))]
+    /// each divided by the point's own normalization. Return the sum of these. If
+    /// `normalizations` is given, it is filled with that of each point.
+    #[pyo3(signature = (embedding, gradient, num_threads=1, normalizations=None))]
     fn subtract(
         &self,
         py: Python,
         embedding: PyReadonlyArray2<f64>,
         mut gradient: PyReadwriteArray2<f64>,
         num_threads: usize,
+        mut normalizations: Option<PyReadwriteArray1<f64>>,
     ) -> PyResult<f64> {
         check_gradient(&gradient, &embedding)?;
         let n_dim = match self.0 {
@@ -316,12 +319,22 @@ impl H2Reference {
         }
         let values = coordinates(&embedding)?;
         let gradient = contiguous(&mut gradient)?;
+        let normalizations = match normalizations.as_mut() {
+            Some(array) => {
+                if array.len() != embedding.shape()[0] {
+                    return Err(invalid("Invalid H2 normalizations: not one for each query."));
+                }
+                Some(array.as_slice_mut()?)
+            }
+            None => None,
+        };
         let pool = pool(num_threads)?;
 
         fn run<const D: usize>(
             reference: &Reference<D>,
             values: &[f64],
             gradient: &mut [f64],
+            normalizations: Option<&mut [f64]>,
         ) -> PyResult<f64> {
             let sums = reference.sums(as_points(values));
             if !sums.iter().all(|(z, _)| z.is_finite() && *z >= 0.0) {
@@ -331,15 +344,18 @@ impl H2Reference {
             for (gradient, (_, force)) in gradient.iter_mut().zip(&sums) {
                 gradient.iter_mut().zip(force).for_each(|(gradient, force)| *gradient -= force);
             }
+            if let Some(normalizations) = normalizations {
+                normalizations.iter_mut().zip(&sums).for_each(|(out, (z, _))| *out = *z);
+            }
             Ok(sums.iter().map(|(z, _)| z).sum())
         }
         py.detach(|| {
             pool.install(|| {
                 check_finite(values)?;
                 match &self.0 {
-                    AnyReference::One(r) => run(r, values, gradient),
-                    AnyReference::Two(r) => run(r, values, gradient),
-                    AnyReference::Three(r) => run(r, values, gradient),
+                    AnyReference::One(r) => run(r, values, gradient, normalizations),
+                    AnyReference::Two(r) => run(r, values, gradient, normalizations),
+                    AnyReference::Three(r) => run(r, values, gradient, normalizations),
                 }
             })
         })

@@ -19,8 +19,7 @@ FFT_FLOOR = np.finfo(np.float64).eps
 def exact(P, y, dof, reference=None):
     """The gradient and KL divergence over all pairs, with q_ij in logarithms.
 
-    New points have a normalization each in the gradient, and share one in the
-    KL divergence."""
+    New points have a normalization each."""
     diff = y[:, None] - (y if reference is None else reference)
     log_w = -np.log1p((diff ** 2).sum(-1) / dof)
     log_q = dof * log_w
@@ -30,7 +29,9 @@ def exact(P, y, dof, reference=None):
     log_zi = log_z if reference is None else logsumexp(log_q, axis=1, keepdims=True)
     gradient = np.einsum("ij,ijk->ik", (P - np.exp(log_q - log_zi)) * np.exp(log_w), diff)
     i, j = np.nonzero(P)
-    kl = np.sum(P[i, j] * (np.log(P[i, j]) - log_q[i, j] + log_z))
+    kl = np.sum(P[i, j] * (
+        np.log(P[i, j]) - log_q[i, j] + np.broadcast_to(log_zi, (len(y), 1))[i, 0]
+    ))
     return gradient, kl
 
 
