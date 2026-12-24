@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import scipy.sparse as sp
+from scipy.special import softmax
 from scipy.spatial.distance import squareform, pdist
 from sklearn import datasets
 from sklearn.model_selection import train_test_split
@@ -818,6 +819,27 @@ class TestBandwidths(unittest.TestCase):
             for name in names:
                 self.assertIsNone(getattr(loaded, name))
             np.testing.assert_array_equal(loaded.P.toarray(), aff.P.toarray())
+
+
+class TestFixedSigmaNN(unittest.TestCase):
+    def test_points_far_from_their_neighbors(self):
+        # exp(-d ** 2 / (2 * sigma ** 2)) is zero for d above 39 * sigma
+        x = np.random.default_rng(0).normal(size=(50, 10))
+        x[0] += 100
+        aff = FixedSigmaNN(x, sigma=1, k=10, symmetrize=False)
+        neighbors, distances = aff.knn_index.build()
+        np.testing.assert_allclose(
+            np.take_along_axis(aff.P.toarray(), neighbors, axis=1),
+            softmax(-distances ** 2 / 2, axis=1) / 50,
+        )
+
+        P, neighbors, distances = aff.to_new(
+            np.full((1, 10), 100.0), return_distances=True
+        )
+        np.testing.assert_allclose(
+            np.take_along_axis(P.toarray(), neighbors, axis=1),
+            softmax(-distances ** 2 / 2, axis=1),
+        )
 
 
 class TestMissingNeighbors(unittest.TestCase):
