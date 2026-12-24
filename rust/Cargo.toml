@@ -14,6 +14,8 @@ rayon = "1.10"
 
 [profile.test]
 opt-level = 2
+# Debug information takes a third of the compile time, and panics show their line without it
+debug = false
 
 [profile.release]
 lto = "fat"
