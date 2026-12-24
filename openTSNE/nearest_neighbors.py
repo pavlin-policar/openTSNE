@@ -2,9 +2,10 @@ import logging
 import warnings
 
 import numpy as np
-from scipy.spatial.distance import cdist
 from sklearn import neighbors
-from sklearn.utils import check_random_state
+from sklearn.preprocessing import normalize
+from sklearn.utils import check_array, check_random_state
+from sklearn.utils.extmath import row_norms
 
 from openTSNE import utils
 
@@ -241,6 +242,16 @@ class Sklearn(KNNIndex):
         super().__init__(*args, **kwargs)
         self.__data = None
 
+    @staticmethod
+    def _normalize_rows(data):
+        """Scale the rows of an array, DataFrame or sparse matrix to unit
+        length. Their Euclidean neighbors are the cosine neighbors, and the
+        cosine distance is half the squared Euclidean distance."""
+        data = normalize(check_array(data, accept_sparse="csr", dtype=np.float64))
+        if np.any(row_norms(data) == 0):
+            raise ValueError("The cosine distance to a row of zeros is undefined.")
+        return data
+
     def build(self):
         data, k = self.data, self.k
 
@@ -255,12 +266,8 @@ class Sklearn(KNNIndex):
             # The nearest neighbor ranking for cosine distance is the same as
             # for euclidean distance on normalized data
             effective_metric = "euclidean"
-            effective_data = data.copy()
-            effective_data = (
-                effective_data / np.linalg.norm(effective_data, axis=1)[:, None]
-            )
-            # In order to properly compute cosine distances when querying the
-            # index, we need to store the original data
+            effective_data = self._normalize_rows(data)
+            # `query` uses this to tell that the index holds normalized data
             self.__data = data
         else:
             effective_metric = self.metric
@@ -281,15 +288,9 @@ class Sklearn(KNNIndex):
         # Return the nearest neighbors in the training set
         distances, indices = self.index.kneighbors(n_neighbors=k)
 
-        # If using cosine distance, the computed distances will be wrong and
-        # need to be recomputed
+        # Convert the Euclidean distances of normalized data to cosine distances
         if self.metric == "cosine":
-            distances = np.vstack(
-                [
-                    cdist(np.atleast_2d(x), data[idx], metric="cosine")
-                    for x, idx in zip(data, indices)
-                ]
-            )
+            distances = distances ** 2 / 2
 
         timer.__exit__()
 
@@ -305,17 +306,13 @@ class Sklearn(KNNIndex):
         # The nearest neighbor ranking for cosine distance is the same as for
         # euclidean distance on normalized data
         if self.metric == "cosine":
-            effective_data = query.copy()
-            effective_data = (
-                effective_data / np.linalg.norm(effective_data, axis=1)[:, None]
-            )
+            effective_data = self._normalize_rows(query)
         else:
             effective_data = query
 
         distances, indices = self.index.kneighbors(effective_data, n_neighbors=k)
 
-        # If using cosine distance, the computed distances will be wrong and
-        # need to be recomputed
+        # Convert the Euclidean distances of normalized data to cosine distances
         if self.metric == "cosine":
             if self.__data is None:
                 raise RuntimeError(
@@ -324,12 +321,7 @@ class Sklearn(KNNIndex):
                     "building the index? Please rebuild the index using cosine "
                     "similarity."
                 )
-            distances = np.vstack(
-                [
-                    cdist(np.atleast_2d(x), self.__data[idx], metric="cosine")
-                    for x, idx in zip(query, indices)
-                ]
-            )
+            distances = distances ** 2 / 2
 
         timer.__exit__()
 

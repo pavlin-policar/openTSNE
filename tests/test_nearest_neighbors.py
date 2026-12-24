@@ -387,7 +387,7 @@ class TestSklearn(KNNIndexTestMixin, unittest.TestCase):
         np.testing.assert_array_equal(
             indices, true_indices_, err_msg="Nearest neighbors do not match"
         )
-        np.testing.assert_array_equal(
+        np.testing.assert_allclose(
             distances, true_distances_, err_msg="Distances do not match"
         )
 
@@ -407,9 +407,41 @@ class TestSklearn(KNNIndexTestMixin, unittest.TestCase):
         np.testing.assert_array_equal(
             indices, true_indices_, err_msg="Nearest neighbors do not match"
         )
-        np.testing.assert_array_equal(
+        np.testing.assert_allclose(
             distances, true_distances_, err_msg="Distances do not match"
         )
+
+    def test_cosine_distance_with_sparse_and_dataframe_input(self):
+        k = 15
+        # Half of the entries are zero
+        x1, x2 = np.maximum(self.x1 - 100, 0), np.maximum(self.x2 - 100, 0)
+        containers = [sp.csr_matrix]
+        if is_package_installed("pandas"):
+            import pandas as pd
+
+            containers.append(pd.DataFrame)
+
+        for container in containers:
+            with self.subTest(container=container.__name__):
+                knn_index = self.knn_index(container(x1), k, "cosine")
+                for query, (indices, distances) in (
+                    (x1, knn_index.build()),
+                    (x2, knn_index.query(container(x2), k=k)),
+                ):
+                    true_distances = cdist(query, x1, metric="cosine")
+                    if query is x1:
+                        np.fill_diagonal(true_distances, np.inf)
+                    true_indices = np.argsort(true_distances, axis=1)[:, :k]
+                    np.testing.assert_array_equal(indices, true_indices)
+                    np.testing.assert_allclose(
+                        distances,
+                        np.take_along_axis(true_distances, true_indices, axis=1),
+                    )
+
+    def test_cosine_distance_rejects_rows_of_zeros(self):
+        data = np.vstack([np.zeros(50), self.x1])
+        with self.assertRaises(ValueError):
+            self.knn_index(data, 15, "cosine").build()
 
     def test_uncompiled_callable_metric_same_result(self):
         k = 15
