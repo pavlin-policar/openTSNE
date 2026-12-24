@@ -10,14 +10,22 @@ Notes
 -----
 I list here several implementation details. Many of these improve efficiency.
 
-  - Allocating memory is slow, especially if it has to be done millions of
-    times, therefore avoid allocation whereever possible and use buffers.
-    Allocation should be done through the use of `PyMem_Malloc` as this is the
-    fastest method of allocation. Use this over `libc.stdlib.malloc` because,
-    despite requiring the GIL to allocate, it gets tracked in the Python
-    virtual environment (which is desirable) and includes some minor
-    optimizations. Also, since we need the GIL to allocate, this can warn us of
-    any needless memory allocations.
+  - The tree is built by sorting the points along a Morton (Z-order) curve,
+    which visits the children of a node one after the other, at every level.
+    The points of every node are then one contiguous run of the sorted points.
+    Sorting and building are the same recursion: a node groups its run by child,
+    and each child does the same with its part.
+
+  - The nodes are stored in one array, in the order in which a depth-first
+    traversal visits them, which is also the order the recursion creates them
+    in. Every node knows where its subtree ends, so a traversal is a single loop
+    that moves forward through memory: it steps to the next node to open a node,
+    and jumps to the end of the subtree to skip it. Empty nodes are not stored.
+
+  - With several threads, the recursion stops at nodes with few enough points,
+    and the threads build the subtrees of those nodes separately. The subtrees
+    are then copied into one array. The tree is the same, bit for bit, for any
+    number of threads.
 
   - Structs do not support memoryviews, therefore pointers must be used.
 
@@ -36,177 +44,476 @@ References
 cimport numpy as cnp
 cnp.import_array()
 import numpy as np
-from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from cython.parallel cimport prange
 from libc.float cimport DBL_EPSILON, DBL_MIN
+from libc.stdlib cimport free, malloc, realloc
+from libc.string cimport memcpy
 
 
 cdef extern from "math.h":
     double fabs(double x) nogil
 
 
-cdef void init_node(Node * node, Py_ssize_t n_dim, double * center, double length):
-    node.n_dims = n_dim
-    node.center = <double *>PyMem_Malloc(node.n_dims * sizeof(double))
-    node.center_of_mass = <double *>PyMem_Malloc(node.n_dims * sizeof(double))
-    if not node.center or not node.center_of_mass:
-        raise MemoryError()
+# The tolerance stops nodes from splitting at a depth of about 30. The limit only
+# guards against coordinates that are not finite.
+cdef Py_ssize_t MAX_DEPTH = 40
 
-    cdef Py_ssize_t i
-    for i in range(node.n_dims):
-        node.center[i] = center[i]
-        node.center_of_mass[i] = 0
+# Smaller trees are built faster by one thread
+cdef Py_ssize_t MIN_PARALLEL_POINTS = 5000
 
-    node.length = length
-
-    node.is_leaf = True
-    node.num_points = 0
+# Clusters make some subtrees take much longer than others, so there are more of
+# them than threads
+cdef Py_ssize_t SUBTREES_PER_THREAD = 2
 
 
-cdef Py_ssize_t get_child_idx_for(Node * node, double * point) noexcept nogil:
+# A growing list of nodes, in the layout of the tree
+cdef struct NodeList:
+    Node * nodes
+    double * centers_of_mass
+    Py_ssize_t num_nodes
+    Py_ssize_t capacity
+
+
+# What all the nodes of a tree have in common while it is built
+cdef struct Points:
+    double * coordinates
+    Py_ssize_t n_dims
+    double tolerance
+
+
+# The part of the tree that is under one node
+cdef struct Subtree:
+    # The node's points, as a range of the order, and its box
+    Py_ssize_t start
+    Py_ssize_t num_points
+    Py_ssize_t depth
+    double length
+    double * center
+    # The nodes once they are built, and where they go in the whole tree
+    NodeList nodes
+    Py_ssize_t offset
+
+
+cdef struct SubtreeList:
+    Subtree * subtrees
+    Py_ssize_t num_subtrees
+    Py_ssize_t capacity
+    # Nodes with at most this many points are left for later
+    Py_ssize_t max_points
+
+
+cdef inline bint is_close(
+    double * a, double * b, Py_ssize_t n_dims, double eps
+) noexcept nogil:
+    cdef Py_ssize_t d
+    for d in range(n_dims):
+        if fabs(a[d] - b[d]) >= eps:
+            return False
+    return True
+
+
+cdef inline Py_ssize_t get_child_idx_for(
+    double * center, double * point, Py_ssize_t n_dims
+) noexcept nogil:
     cdef Py_ssize_t idx = 0, d
 
-    for d in range(node.n_dims):
-        idx |= (point[d] > node.center[d]) << d
+    for d in range(n_dims):
+        idx |= (point[d] > center[d]) << d
 
     return idx
 
 
-cdef inline void update_center_of_mass(Node * node, double * point) noexcept nogil:
+cdef void add_to_node(
+    NodeList * tree, Py_ssize_t node, double * point, Py_ssize_t num_points, Py_ssize_t n_dims
+) noexcept nogil:
+    """Add ``num_points`` points, whose center of mass is ``point``."""
     # The running mean moves the center of mass towards the point rather than
     # recomputing it from the sum: the result lies between the old center and
     # the point, give or take an ulp, so the center of mass stays within the
     # range of the points it summarizes instead of drifting with every update.
     # Adding a point equal to the center leaves it unchanged, however many
     # copies arrive.
-    cdef Py_ssize_t d
-    for d in range(node.n_dims):
-        node.center_of_mass[d] += (point[d] - node.center_of_mass[d]) / (node.num_points + 1)
-    node.num_points += 1
+    cdef:
+        double * center_of_mass = &tree.centers_of_mass[node * n_dims]
+        Py_ssize_t total = tree.nodes[node].num_points + num_points
+        Py_ssize_t d
+    for d in range(n_dims):
+        center_of_mass[d] += (point[d] - center_of_mass[d]) * num_points / total
+    tree.nodes[node].num_points = total
 
 
-cdef void add_point_to(Node * node, double * point, double tolerance):
-    # The point must lie inside the node's bounding box. The descent terminates
-    # because each child box is half the size of its parent and still contains
-    # the point, so the box eventually shrinks around it. For a point outside
-    # the box, every child is equally far from it and the descent never ends.
+cdef void summarize_children(NodeList * tree, Py_ssize_t node, Py_ssize_t n_dims) noexcept nogil:
+    cdef Py_ssize_t child = node + 1
 
-    # If the node is a leaf node and empty, we're done. A point within the
-    # tree's tolerance of a leaf's center of mass joins that leaf instead of
-    # splitting it. A leaf narrower than the tolerance therefore never splits,
-    # which bounds the depth of the tree when points coincide. Only leaves take
-    # points in: an internal node that kept one would count it in its own total
-    # but in none of its children, and the point would be lost whenever the
-    # node is opened.
-    if node.is_leaf and (node.num_points == 0 or is_close(node, point, tolerance)):
-        update_center_of_mass(node, point)
-        return
-
-    # Otherwise, we have to split the node and sink the existing points, which
-    # all share the leaf's center of mass, into the appropriate child node
-    cdef Py_ssize_t child_index, d
-    cdef Node * child
-
-    if node.is_leaf:
-        split_node(node)
-        child_index = get_child_idx_for(node, node.center_of_mass)
-        child = &node.children[child_index]
-        for d in range(node.n_dims):
-            child.center_of_mass[d] = node.center_of_mass[d]
-        child.num_points = node.num_points
-
-    update_center_of_mass(node, point)
-
-    # Finally, once the node is properly split, insert the new point into the
-    # corresponding child
-    child_index = get_child_idx_for(node, point)
-    add_point_to(&node.children[child_index], point, tolerance)
-
-
-cdef void split_node(Node * node):
-    cdef double new_length = node.length / 2
-    cdef Py_ssize_t num_children = 1 << node.n_dims
-
-    node.is_leaf = False
-    node.children = <Node *>PyMem_Malloc(num_children * sizeof(Node))
-    if not node.children:
-        raise MemoryError()
-
-    cdef Py_ssize_t i, d
-    cdef double * new_center = <double *>PyMem_Malloc(node.n_dims * sizeof(double))
-    if not new_center:
-        raise MemoryError()
-
-    for i in range(num_children):
-        for d in range(node.n_dims):
-            if i & (1 << d):
-                new_center[d] = node.center[d] + new_length / 2
-            else:
-                new_center[d] = node.center[d] - new_length / 2
-        init_node(&node.children[i], node.n_dims, new_center, new_length)
-
-    PyMem_Free(new_center)
-
-
-cdef inline bint is_close(Node * node, double * point, double eps) noexcept nogil:
-    cdef Py_ssize_t d
-    for d in range(node.n_dims):
-        if fabs(node.center_of_mass[d] - point[d]) >= eps:
-            return False
-    return True
-
-
-cdef inline bint is_in_bounds(Node * node, double * point) noexcept nogil:
-    cdef Py_ssize_t d
-    cdef double half_length = node.length / 2
-    for d in range(node.n_dims):
-        if not node.center[d] - half_length <= point[d] <= node.center[d] + half_length:
-            return False
-    return True
-
-
-cdef raise_out_of_bounds(Node * node, double * point):
-    cdef Py_ssize_t d
-    cdef double half_length = node.length / 2
-    raise ValueError(
-        "Point %s lies outside the bounding box of the tree, which spans %s to "
-        "%s. The bounding box is fixed at construction time by the data the tree "
-        "was built from, and cannot grow to accommodate new points."
-        % (
-            [point[d] for d in range(node.n_dims)],
-            [node.center[d] - half_length for d in range(node.n_dims)],
-            [node.center[d] + half_length for d in range(node.n_dims)],
+    tree.nodes[node].num_points = 0
+    while child < tree.nodes[node].next:
+        add_to_node(
+            tree, node, &tree.centers_of_mass[child * n_dims],
+            tree.nodes[child].num_points, n_dims,
         )
+        child = tree.nodes[child].next
+
+
+cdef Py_ssize_t append_node(
+    NodeList * tree, double sq_length, Py_ssize_t num_points, Py_ssize_t n_dims
+) noexcept nogil:
+    """Append an empty node and return its index, or -1 if out of memory.
+
+    ``num_points`` is the number of points that the node will hold.
+    """
+    cdef:
+        Py_ssize_t node = tree.num_nodes, capacity, d
+        void * memory
+
+    if node == tree.capacity:
+        # Embeddings typically have just under two nodes per point
+        capacity = 2 * max(tree.capacity, num_points)
+        memory = realloc(tree.nodes, capacity * sizeof(Node))
+        if not memory:
+            return -1
+        tree.nodes = <Node *>memory
+        memory = realloc(tree.centers_of_mass, capacity * n_dims * sizeof(double))
+        if not memory:
+            return -1
+        tree.centers_of_mass = <double *>memory
+        tree.capacity = capacity
+
+    tree.nodes[node].sq_length = sq_length
+    tree.nodes[node].num_points = 0
+    for d in range(n_dims):
+        tree.centers_of_mass[node * n_dims + d] = 0
+    tree.num_nodes += 1
+    return node
+
+
+cdef void sort_by_child(
+    Points * points,
+    Py_ssize_t * order,
+    Py_ssize_t * buffer,
+    Py_ssize_t num_points,
+    double * center,
+    Py_ssize_t * child_ends,
+) noexcept nogil:
+    """Group a node's points by child with a counting sort."""
+    cdef:
+        Py_ssize_t n_dims = points.n_dims
+        Py_ssize_t num_children = 1 << n_dims
+        Py_ssize_t i, child, start, count
+
+    for child in range(num_children):
+        child_ends[child] = 0
+    for i in range(num_points):
+        child = get_child_idx_for(center, &points.coordinates[order[i] * n_dims], n_dims)
+        child_ends[child] += 1
+    start = 0
+    for child in range(num_children):
+        count = child_ends[child]
+        child_ends[child] = start
+        start += count
+    # Filling each child's part of the buffer moves its entry from where the
+    # part starts to where it ends
+    for i in range(num_points):
+        child = get_child_idx_for(center, &points.coordinates[order[i] * n_dims], n_dims)
+        buffer[child_ends[child]] = order[i]
+        child_ends[child] += 1
+    memcpy(order, buffer, num_points * sizeof(Py_ssize_t))
+
+
+cdef int postpone_subtree(
+    SubtreeList * postponed,
+    Py_ssize_t start,
+    Py_ssize_t num_points,
+    Py_ssize_t depth,
+    double length,
+    double * center,
+    Py_ssize_t n_dims,
+) noexcept nogil:
+    cdef:
+        Subtree * subtree
+        Py_ssize_t capacity
+        void * memory
+
+    if postponed.num_subtrees == postponed.capacity:
+        capacity = max(64, 2 * postponed.capacity)
+        memory = realloc(postponed.subtrees, capacity * sizeof(Subtree))
+        if not memory:
+            return -1
+        postponed.subtrees = <Subtree *>memory
+        postponed.capacity = capacity
+
+    subtree = &postponed.subtrees[postponed.num_subtrees]
+    subtree.start = start
+    subtree.num_points = num_points
+    subtree.depth = depth
+    subtree.length = length
+    subtree.nodes = NodeList(NULL, NULL, 0, 0)
+    subtree.center = <double *>malloc(n_dims * sizeof(double))
+    if not subtree.center:
+        return -1
+    memcpy(subtree.center, center, n_dims * sizeof(double))
+    postponed.num_subtrees += 1
+    return 0
+
+
+cdef int build_subtree(
+    NodeList * tree,
+    Points * points,
+    Py_ssize_t * order,
+    Py_ssize_t * buffer,
+    Py_ssize_t start,
+    Py_ssize_t num_points,
+    Py_ssize_t depth,
+    double length,
+    double * center,
+    Py_ssize_t * child_ends,
+    SubtreeList * postponed,
+) noexcept nogil:
+    """Append a node with the given points, followed by its subtree.
+
+    The points are ``num_points`` entries of ``order`` from ``start`` on, which
+    are sorted along the Morton curve. ``buffer`` is scratch space of the same
+    size as ``order``. ``center`` and ``child_ends`` are followed by the space
+    for the levels below.
+
+    If ``postponed`` is given, subtrees with few points are added to it instead
+    of being built. Each leaves an empty node in its place, and the nodes above
+    are not summarized.
+
+    Returns -1 if out of memory.
+    """
+    cdef:
+        Py_ssize_t n_dims = points.n_dims
+        Py_ssize_t num_children = 1 << n_dims
+        Py_ssize_t node = append_node(tree, length * length, num_points, n_dims)
+        Py_ssize_t i, d, child, child_start, child_end
+        double * child_center = center + n_dims
+        double * point
+
+    if node < 0:
+        return -1
+
+    if postponed and num_points <= postponed.max_points:
+        tree.nodes[node].next = node + 1
+        return postpone_subtree(
+            postponed, start, num_points, depth, length, center, n_dims
+        )
+
+    # Points that lie within the tolerance of the center of mass of those before
+    # them share a leaf. A node narrower than the tolerance therefore never
+    # splits, which bounds the depth of the tree when points coincide
+    for i in range(start, start + num_points):
+        point = &points.coordinates[order[i] * n_dims]
+        if i > start and depth < MAX_DEPTH and not is_close(
+            &tree.centers_of_mass[node * n_dims], point, n_dims, points.tolerance
+        ):
+            break
+        add_to_node(tree, node, point, 1, n_dims)
+    else:
+        tree.nodes[node].next = node + 1
+        return 0
+
+    sort_by_child(
+        points, order + start, buffer + start, num_points, center, child_ends
     )
 
+    child_start = start
+    for child in range(num_children):
+        child_end = start + child_ends[child]
+        if child_end > child_start:
+            for d in range(n_dims):
+                if child & (1 << d):
+                    child_center[d] = center[d] + length / 4
+                else:
+                    child_center[d] = center[d] - length / 4
+            if build_subtree(
+                tree, points, order, buffer, child_start, child_end - child_start,
+                depth + 1, length / 2, child_center, child_ends + num_children,
+                postponed,
+            ) < 0:
+                return -1
+        child_start = child_end
+    tree.nodes[node].next = tree.num_nodes
 
-cdef void delete_node(Node * node):
-    PyMem_Free(node.center)
-    PyMem_Free(node.center_of_mass)
-    if node.is_leaf:
-        return
+    if not postponed:
+        summarize_children(tree, node, n_dims)
+    return 0
 
-    cdef Py_ssize_t i
-    for i in range(1 << node.n_dims):
-        delete_node(&node.children[i])
-    PyMem_Free(node.children)
+
+cdef int build_from(
+    Subtree * subtree,
+    Points * points,
+    Py_ssize_t * order,
+    Py_ssize_t * buffer,
+    SubtreeList * postponed,
+) noexcept nogil:
+    """Build the nodes of a subtree. Returns -1 if out of memory."""
+    cdef:
+        Py_ssize_t n_dims = points.n_dims
+        Py_ssize_t num_levels = MAX_DEPTH + 1 - subtree.depth
+        # Every level of the recursion keeps the center of its node, and where
+        # the points of each child end
+        double * centers = <double *>malloc(num_levels * n_dims * sizeof(double))
+        Py_ssize_t * child_ends = <Py_ssize_t *>malloc(
+            num_levels * (1 << n_dims) * sizeof(Py_ssize_t)
+        )
+        # Local, since threads that update neighbouring entries of the list of
+        # subtrees all the time would slow each other down
+        NodeList nodes = NodeList(NULL, NULL, 0, 0)
+        int status = -1
+
+    if centers and child_ends:
+        memcpy(centers, subtree.center, n_dims * sizeof(double))
+        status = build_subtree(
+            &nodes, points, order, buffer, subtree.start, subtree.num_points,
+            subtree.depth, subtree.length, centers, child_ends, postponed,
+        )
+    subtree.nodes = nodes
+    free(centers)
+    free(child_ends)
+    return status
+
+
+cdef int join_subtrees(
+    NodeList * tree,
+    NodeList * top,
+    SubtreeList * postponed,
+    Py_ssize_t n_dims,
+    Py_ssize_t num_threads,
+) noexcept nogil:
+    """Put the subtrees in place of the empty nodes that they left in ``top``.
+
+    Returns -1 if out of memory.
+    """
+    cdef:
+        Py_ssize_t i, j, node, num_nodes
+        Subtree * subtree
+        # Where each of the top nodes goes, and where the tree ends
+        Py_ssize_t * positions = <Py_ssize_t *>malloc(
+            (top.num_nodes + 1) * sizeof(Py_ssize_t)
+        )
+
+    if not positions:
+        return -1
+
+    num_nodes = 0
+    j = 0
+    for i in range(top.num_nodes):
+        positions[i] = num_nodes
+        if top.nodes[i].num_points == 0:
+            postponed.subtrees[j].offset = num_nodes
+            num_nodes += postponed.subtrees[j].nodes.num_nodes
+            j += 1
+        else:
+            num_nodes += 1
+    positions[top.num_nodes] = num_nodes
+
+    tree.nodes = <Node *>malloc(num_nodes * sizeof(Node))
+    tree.centers_of_mass = <double *>malloc(num_nodes * n_dims * sizeof(double))
+    if not tree.nodes or not tree.centers_of_mass:
+        free(positions)
+        return -1
+    tree.num_nodes = tree.capacity = num_nodes
+
+    for i in prange(
+        postponed.num_subtrees, schedule="dynamic", chunksize=1, num_threads=num_threads
+    ):
+        subtree = &postponed.subtrees[i]
+        for j in range(subtree.nodes.num_nodes):
+            tree.nodes[subtree.offset + j] = subtree.nodes.nodes[j]
+            tree.nodes[subtree.offset + j].next += subtree.offset
+        memcpy(
+            &tree.centers_of_mass[subtree.offset * n_dims],
+            subtree.nodes.centers_of_mass,
+            subtree.nodes.num_nodes * n_dims * sizeof(double),
+        )
+
+    # Children come after their parents, so going backwards summarizes them first
+    for i in range(top.num_nodes - 1, -1, -1):
+        if top.nodes[i].num_points == 0:
+            continue
+        node = positions[i]
+        tree.nodes[node] = top.nodes[i]
+        tree.nodes[node].next = positions[top.nodes[i].next]
+        memcpy(
+            &tree.centers_of_mass[node * n_dims],
+            &top.centers_of_mass[i * n_dims],
+            n_dims * sizeof(double),
+        )
+        if tree.nodes[node].next > node + 1:
+            summarize_children(tree, node, n_dims)
+
+    free(positions)
+    return 0
+
+
+cdef int build_in_parallel(
+    NodeList * tree,
+    Subtree * whole,
+    Points * points,
+    Py_ssize_t * order,
+    Py_ssize_t * buffer,
+    Py_ssize_t num_threads,
+) noexcept nogil:
+    """Build the same tree as ``build_from``. Returns -1 if out of memory."""
+    cdef:
+        SubtreeList postponed = SubtreeList(
+            NULL, 0, 0, whole.num_points // (SUBTREES_PER_THREAD * num_threads)
+        )
+        Py_ssize_t i
+        int num_failed = 0
+        int status = build_from(whole, points, order, buffer, &postponed)
+
+    if status == 0:
+        for i in prange(
+            postponed.num_subtrees, schedule="dynamic", chunksize=1, num_threads=num_threads
+        ):
+            num_failed += build_from(
+                &postponed.subtrees[i], points, order, buffer, NULL
+            ) < 0
+        if num_failed > 0:
+            status = -1
+        else:
+            status = join_subtrees(
+                tree, &whole.nodes, &postponed, points.n_dims, num_threads
+            )
+
+    for i in range(postponed.num_subtrees):
+        free(postponed.subtrees[i].center)
+        free(postponed.subtrees[i].nodes.nodes)
+        free(postponed.subtrees[i].nodes.centers_of_mass)
+    free(postponed.subtrees)
+    free(whole.nodes.nodes)
+    free(whole.nodes.centers_of_mass)
+    return status
 
 
 cdef class QuadTree:
-    def __init__(self, double[:, ::1] data):
+    def __cinit__(self, double[:, ::1] data, Py_ssize_t num_threads=1):
         cdef:
-            Py_ssize_t n_dim = data.shape[1]
-            double[:] x_min = np.min(data, axis=0)
-            double[:] x_max = np.max(data, axis=0)
+            Py_ssize_t num_points = data.shape[0], n_dims = data.shape[1]
+            double[::1] x_min = np.full(n_dims, np.inf)
+            double[::1] x_max = np.full(n_dims, -np.inf)
+            double[::1] center = np.empty(n_dims)
+            double length = 0, max_abs = 0
+            Py_ssize_t[::1] buffer = np.empty(num_points, dtype=np.intp)
+            NodeList nodes = NodeList(NULL, NULL, 0, 0)
+            Points points
+            Subtree whole
+            int status
+            Py_ssize_t i, d
 
-            double[:] center = np.zeros(n_dim)
-            double length = 0
-            double max_abs = 0
-            Py_ssize_t d, i
+        if num_points == 0:
+            raise ValueError("Cannot build a tree without any points.")
 
-        for d in range(n_dim):
+        # `np.min` and `np.max` are slow along the first axis of a narrow array
+        for i in range(num_points):
+            for d in range(n_dims):
+                x_min[d] = min(x_min[d], data[i, d])
+                x_max[d] = max(x_max[d], data[i, d])
+
+        for d in range(n_dims):
             center[d] = (x_max[d] + x_min[d]) / 2
-            if x_max[d] - x_min[d] > length:
-                length = x_max[d] - x_min[d]
+            length = max(length, x_max[d] - x_min[d])
             max_abs = max(max_abs, fabs(x_min[d]), fabs(x_max[d]))
 
         # Points closer than the tolerance in every coordinate share a leaf.
@@ -218,62 +525,25 @@ cdef class QuadTree:
         # leave identical points at the origin splitting forever.
         self.tolerance = max(1e-9 * length, 64 * DBL_EPSILON * max_abs, DBL_MIN)
 
-        self.root = Node()
-        init_node(&self.root, n_dim, &center[0], length)
+        self.n_dims = n_dims
+        self.order = np.arange(num_points, dtype=np.intp)
 
-        # These points define the bounding box, so they bypass the bounds check
-        # the public insertion methods apply. Rounding in the center and side
-        # length above can leave an extreme point a fraction of an ulp outside
-        # the very box it defines.
-        for i in range(data.shape[0]):
-            add_point_to(&self.root, &data[i, 0], self.tolerance)
-
-    cpdef void add_points(self, double[:, ::1] points):
-        """Insert points into the tree.
-
-        Raises
-        ------
-        ValueError
-            If the points do not match the dimension of the tree, or if any
-            point lies outside the tree's bounding box. No points are inserted
-            in that case.
-
-        """
-        # The tree indexes each point up to its own dimension, so a narrower
-        # array would be read past the end of its rows
-        if points.shape[1] != self.root.n_dims:
-            raise ValueError(
-                "Points have %d dimension(s), but the tree was built for %d."
-                % (points.shape[1], self.root.n_dims)
+        points = Points(&data[0, 0], n_dims, self.tolerance)
+        whole = Subtree(0, num_points, 0, length, &center[0], nodes, 0)
+        if num_threads > 1 and num_points >= MIN_PARALLEL_POINTS:
+            status = build_in_parallel(
+                &nodes, &whole, &points, &self.order[0], &buffer[0], num_threads
             )
+        else:
+            status = build_from(&whole, &points, &self.order[0], &buffer[0], NULL)
+            nodes = whole.nodes
 
-        cdef Py_ssize_t i
-        for i in range(points.shape[0]):
-            if not is_in_bounds(&self.root, &points[i, 0]):
-                raise_out_of_bounds(&self.root, &points[i, 0])
-
-        for i in range(points.shape[0]):
-            add_point_to(&self.root, &points[i, 0], self.tolerance)
-
-    cpdef void add_point(self, double[::1] point):
-        """Insert a single point into the tree.
-
-        Raises
-        ------
-        ValueError
-            If the point does not match the dimension of the tree, or if it
-            lies outside the tree's bounding box.
-
-        """
-        if point.shape[0] != self.root.n_dims:
-            raise ValueError(
-                "Point has %d dimension(s), but the tree was built for %d."
-                % (point.shape[0], self.root.n_dims)
-            )
-
-        if not is_in_bounds(&self.root, &point[0]):
-            raise_out_of_bounds(&self.root, &point[0])
-        add_point_to(&self.root, &point[0], self.tolerance)
+        self.nodes = nodes.nodes
+        self.centers_of_mass = nodes.centers_of_mass
+        self.num_nodes = nodes.num_nodes
+        if status < 0:
+            raise MemoryError()
 
     def __dealloc__(self):
-        delete_node(&self.root)
+        free(self.nodes)
+        free(self.centers_of_mass)

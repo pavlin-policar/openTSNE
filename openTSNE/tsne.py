@@ -2333,6 +2333,7 @@ def kl_divergence_bh(
     should_eval_error=False,
     n_jobs=1,
     compute_dof_grad=False,
+    reference_tree=None,
     **_,
 ):
     if embedding.ndim != 1 and embedding.shape[1] > 3:
@@ -2360,7 +2361,9 @@ def kl_divergence_bh(
         reference_embedding = embedding
 
     # Compute negative gradient
-    tree = QuadTree(reference_embedding)
+    tree = reference_tree
+    if tree is None:
+        tree = QuadTree(reference_embedding, num_threads=n_jobs)
     sum_Q, alpha_grad_neg = _tsne.estimate_negative_gradient_bh(
         tree,
         embedding,
@@ -2834,6 +2837,7 @@ class gradient_descent:
         if dof != "auto":
             dof_ = dof
 
+        is_bh = objective_function is kl_divergence_bh
         is_fft = objective_function is kl_divergence_fft
         is_h2 = objective_function is kl_divergence_h2
         if is_h2:
@@ -2849,6 +2853,9 @@ class gradient_descent:
             "max_num_intervals": max_num_intervals,
         }
         h2_params = {"tolerance": h2_tol}
+        # Not for the callbacks, which may keep their objective until after the
+        # reference has changed
+        reference_params = {}
 
         def prepare_reference():
             """Build what the objective needs of the reference embedding, unless it is
@@ -2871,6 +2878,13 @@ class gradient_descent:
                     reference_embedding.prepare_interpolation_grid(
                         dof=dof, **grid_params
                     )
+
+            # New points do not move the reference embedding, so its tree is the same in
+            # every iteration, unless a callback changes it
+            if is_bh:
+                reference_params["reference_tree"] = QuadTree(
+                    reference_embedding, num_threads=n_jobs
+                )
 
             # If we're running transform and using the interpolation scheme, then we
             # should limit the range where new points can go to. H2 has the same limit:
@@ -2989,6 +3003,7 @@ class gradient_descent:
                     n_jobs=n_jobs,
                     should_eval_error=should_eval_error,
                     compute_dof_grad=compute_dof_grad,
+                    **reference_params,
                 )
                 error = result.error
                 gradient = result.gradient
@@ -3115,6 +3130,7 @@ class gradient_descent:
             # As in the loop: H2 sums in another way with it, within its tolerance, and
             # the error should not jump where an optimization is continued
             compute_dof_grad=compute_dof_grad,
+            **reference_params,
         )
 
         return result.error, embedding

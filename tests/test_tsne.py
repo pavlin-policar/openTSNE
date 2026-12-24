@@ -376,6 +376,67 @@ class TestTSNEInplaceOptimization(unittest.TestCase):
         np.testing.assert_array_equal(np.array(embedding), embedding_copy)
 
 
+class TestReferenceTree(unittest.TestCase):
+    """New points do not move the reference embedding, so optimizing them needs
+    its tree only once. The tree must not outlive the optimization, since the
+    reference embedding may change afterwards."""
+
+    @classmethod
+    def setUpClass(cls):
+        x = np.random.RandomState(0).normal(size=(150, 4))
+        cls.x_new = np.random.RandomState(1).normal(size=(20, 4))
+        cls.embedding = TSNE(
+            early_exaggeration_iter=10, n_iter=10, negative_gradient_method="bh",
+            random_state=0,
+        ).fit(x)
+
+    def optimize(self, embedding):
+        return embedding.prepare_partial(self.x_new).optimize(
+            10, learning_rate=0.1, negative_gradient_method="bh"
+        )
+
+    def test_tree_is_built_once_per_optimization(self):
+        with patch("openTSNE.tsne.QuadTree", wraps=openTSNE.tsne.QuadTree) as tree:
+            first = self.optimize(self.embedding)
+            self.assertEqual(tree.call_count, 1)
+            second = self.optimize(self.embedding)
+            self.assertEqual(tree.call_count, 2)
+        np.testing.assert_array_equal(first, second)
+
+    def test_same_result_as_building_the_tree_in_every_iteration(self):
+        def without_tree(*args, reference_tree, **kwargs):
+            return kl_divergence_bh(*args, **kwargs)
+
+        expected = self.optimize(self.embedding)
+        with patch("openTSNE.tsne.kl_divergence_bh", without_tree):
+            actual = self.optimize(self.embedding)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_moved_reference_gets_a_new_tree(self):
+        embedding = self.embedding.optimize(0)
+        before = self.optimize(embedding)
+        embedding += 5
+        after = self.optimize(embedding)
+        # Moving the reference moves the new points along with it
+        np.testing.assert_allclose(after, before + 5, atol=1e-6)
+
+    def test_objective_kept_by_a_callback_follows_the_reference(self):
+        embedding = self.embedding.optimize(0)
+        states = []
+        partial_embedding = embedding.prepare_partial(self.x_new)
+        partial_embedding.optimize(
+            1, learning_rate=0.1, negative_gradient_method="bh",
+            callbacks=[states.append], callbacks_every_iters=1,
+        )
+        embedding += 5
+        P = partial_embedding.P
+        actual = states[0].objective(states[0].embedding, P, dof=1)
+        expected = kl_divergence_bh(
+            states[0].embedding, P, 1, {"theta": 0.5}, reference_embedding=embedding
+        )
+        np.testing.assert_array_equal(actual.gradient, expected.gradient)
+
+
 class TestTSNECallbackParams(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
