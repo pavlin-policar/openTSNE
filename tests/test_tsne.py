@@ -954,12 +954,12 @@ class TestGradientDescentOptimizer(unittest.TestCase):
         )
 
     def test_gains_are_zeroed_only_for_points_hitting_grid_boundary(self):
-        for n_components in (1, 2):
-            tsne = TSNE(n_components=n_components, negative_gradient_method="fft")
+        for n_components, method in ((1, "fft"), (2, "fft"), (2, "h2")):
+            tsne = TSNE(n_components=n_components, negative_gradient_method=method)
             embedding = tsne.prepare_initial(self.x)
             embedding.optimize(10, inplace=True)
 
-            # Start the first point far outside of the interpolation grid, so
+            # Start the first point far outside of the range of new points, so
             # it is clipped to the boundary in every iteration
             initialization = np.array(embedding.prepare_partial(self.x_test))
             initialization[0] = 1e3
@@ -1533,7 +1533,7 @@ class TestWeightedMeanInitialization(unittest.TestCase):
 
 class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
     """New points are placed relative to the reference embedding, so optimizing
-    them with FFT must not move the reference, wherever it lies."""
+    them must not move the reference, wherever it lies."""
 
     @classmethod
     def setUpClass(cls):
@@ -1545,15 +1545,15 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 n_components=n_components,
                 early_exaggeration_iter=25,
                 n_iter=75,
-                negative_gradient_method="fft",
+                negative_gradient_method="h2" if n_components == 3 else "fft",
                 random_state=0,
             ).fit(cls.x)
-            for n_components in (1, 2)
+            for n_components in (1, 2, 3)
         }
 
     def off_center_reference(self, n_components):
         reference = copy.deepcopy(self.embeddings[n_components])
-        reference += np.array([40, -25])[:n_components]
+        reference += np.array([40, -25, 30])[:n_components]
         return reference
 
     @staticmethod
@@ -1594,8 +1594,8 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 self.assertLess(error, 1e-2 * np.linalg.norm(expected))
 
     def test_boundary_surrounds_the_reference(self):
-        for n_components in (1, 2):
-            with self.subTest(n_components=n_components):
+        for n_components, method in ((1, "fft"), (2, "fft"), (2, "h2"), (3, "h2")):
+            with self.subTest(n_components=n_components, method=method):
                 reference = self.off_center_reference(n_components)
                 points = np.asarray(reference)
                 center = (points.max(axis=0) + points.min(axis=0)) / 2
@@ -1606,7 +1606,7 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 start[1] = center - 1e3
                 partial = reference.prepare_partial(self.x_new, initialization=start)
                 partial = partial.optimize(
-                    1, learning_rate=1e-4, negative_gradient_method="fft"
+                    1, learning_rate=1e-4, negative_gradient_method=method
                 )
 
                 direction = np.ones(n_components) / np.sqrt(n_components)
@@ -1620,10 +1620,10 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 np.testing.assert_allclose(partial[2:], start[2:], atol=1e-2)
 
     def test_first_gradient_is_evaluated_inside_the_boundary(self):
-        """The interpolation is only valid on the grid, so points that start
-        outside of it are moved to the boundary before the first gradient."""
-        for n_components in (1, 2):
-            with self.subTest(n_components=n_components):
+        """Points that start outside of the range around the reference, where FFT
+        has no grid, are moved to the boundary before the first gradient."""
+        for n_components, method in ((1, "fft"), (2, "fft"), (2, "h2"), (3, "h2")):
+            with self.subTest(n_components=n_components, method=method):
                 reference = self.off_center_reference(n_components)
                 points = np.asarray(reference)
                 center = (points.max(axis=0) + points.min(axis=0)) / 2
@@ -1638,7 +1638,7 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 partial.optimize(
                     1,
                     learning_rate=1e-4,
-                    negative_gradient_method="fft",
+                    negative_gradient_method=method,
                     callbacks=lambda state: states.append(state),
                     callbacks_every_iters=1,
                 )
@@ -1656,7 +1656,9 @@ class TestPartialFFTKeepsReferenceInPlace(unittest.TestCase):
                 self.assertLess(error, 1e-2 * np.linalg.norm(expected))
 
     def test_transform_does_not_move_the_reference(self):
-        for n_components, method in itertools.product((1, 2), ("bh", "fft")):
+        for n_components, method in (
+            (1, "bh"), (2, "bh"), (1, "fft"), (2, "fft"), (2, "h2"), (3, "h2")
+        ):
             with self.subTest(n_components=n_components, method=method):
                 reference = self.off_center_reference(n_components)
                 reference.gradient_descent_params["negative_gradient_method"] = method

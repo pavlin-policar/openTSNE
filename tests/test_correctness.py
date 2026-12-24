@@ -1,3 +1,4 @@
+import os
 import unittest
 from functools import partial
 
@@ -62,7 +63,7 @@ class TestTSNECorrectness(unittest.TestCase):
         )
 
     def test_error_exaggeration_correction_with_learned_dof(self):
-        for method in ("bh", "fft", "auto"):
+        for method in ["bh", "fft", "auto", "h2"]:
             with self.subTest(method=method):
                 tsne = openTSNE.TSNE(
                     neighbors="exact", negative_gradient_method=method, dof="auto"
@@ -90,6 +91,27 @@ class TestTSNECorrectness(unittest.TestCase):
         np.testing.assert_allclose(
             approximations.bh_errors, [s.error for s in states], rtol=1e-10
         )
+        # Below 1,000 points, H2 sums over all pairs
+        np.testing.assert_allclose(
+            approximations.h2_errors, approximations.exact_errors, rtol=1e-10
+        )
+        approximations.report()
+
+    def test_error_approximations_of_every_dimension(self):
+        for d in (1, 2, 3):
+            with self.subTest(d=d):
+                tsne = TSNE(n_components=d, early_exaggeration_iter=0, n_iter=5,
+                            initialization="random", negative_gradient_method="bh")
+                embedding = tsne.fit(self.x)
+                approximations = ErrorApproximations(embedding.affinities.P)
+                embedding.optimize(2, callbacks=approximations, callbacks_every_iters=1,
+                                   inplace=True)
+                self.assertEqual(len(approximations.fft_errors), 2 if d < 3 else 0)
+                self.assertEqual(len(approximations.h2_errors), 2)
+                for errors in (approximations.fft_errors, approximations.h2_errors):
+                    if errors:
+                        np.testing.assert_allclose(errors, approximations.exact_errors, rtol=0.05)
+                approximations.report()
 
     def test_iris(self):
         x, y = self.iris.data, self.iris.target
@@ -350,7 +372,7 @@ class TestPartialEmbeddingError(unittest.TestCase):
             )
             return callback_errors + [result.kl_divergence_]
 
-        for method in ("bh", "fft"):
+        for method in ("bh", "fft", "h2"):
             with self.subTest(method=method):
                 one_by_one = [errors([i], method) for i in range(len(new))]
                 np.testing.assert_allclose(
@@ -714,6 +736,29 @@ class TestFFTGradientThreadCounts(unittest.TestCase):
                     np.testing.assert_allclose(gradient, reference, rtol=1e-10, atol=atol)
                     np.testing.assert_allclose(sum_q, results[0][1], rtol=1e-10)
                     np.testing.assert_allclose(dof_grad, results[0][2], rtol=1e-10)
+
+
+class TestFFTGradientReusesThreads(unittest.TestCase):
+    @unittest.skipUnless(os.path.isdir("/proc/self/task"), "Lists threads in /proc")
+    def test_2d(self):
+        """libgomp ends threads when a parallel region asks for fewer than the
+        one before it, and starts new ones for the next larger region. That
+        took longer than the transforms themselves on small grids, so a
+        gradient must run on the same threads as the one before it."""
+        from openTSNE import _tsne
+
+        # Grids of 300 and 720 points a side, both too small to split for all
+        # eight threads
+        for extent in (45, 120):
+            embedding = np.random.RandomState(0).uniform(0, extent, (1000, 2))
+            threads = []
+            for _ in range(3):
+                _tsne.estimate_negative_gradient_fft_2d(
+                    embedding, np.zeros_like(embedding), num_threads=8,
+                )
+                threads.append(set(os.listdir("/proc/self/task")))
+            self.assertEqual(threads[0], threads[1])
+            self.assertEqual(threads[1], threads[2])
 
 
 class TestFFTGradientPointOrder(unittest.TestCase):

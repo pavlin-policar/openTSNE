@@ -5,15 +5,16 @@ import logging
 import multiprocessing
 import warnings
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from time import time
 from types import SimpleNamespace
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from sklearn.base import BaseEstimator
 
-from openTSNE import _tsne, utils
+from openTSNE import _h2, _tsne, utils
 from openTSNE import initialization as initialization_scheme
 from openTSNE.affinity import Affinities, MultiscaleMixture
 from openTSNE.optimizer import (
@@ -99,6 +100,16 @@ class IterationState:
 
     momentum: Optional[float]
         The momentum of this iteration's update.
+
+    objective: Optional[Callable[..., GradientResult]]
+        The objective function with the parameters of this run, which may
+        differ from those the embedding was created with. Call it as
+        ``state.objective(state.embedding, P, dof=state.dof)``, with
+        ``should_eval_error=True`` for the KL divergence. When adding new
+        points, it evaluates against the reference embedding as it is at the
+        time of the call. The FFT method raises a ``ValueError`` there if the
+        reference has moved or if ``dof`` is not that of the run. Pickles and
+        deep copies of the state leave the objective out.
     """
 
     iteration: int
@@ -110,6 +121,14 @@ class IterationState:
     dof_grad: float
     learning_rate: Optional[float] = None
     momentum: Optional[float] = None
+    objective: Optional[Callable[..., GradientResult]] = None
+
+    def __getstate__(self):
+        # Not every objective can be pickled
+        return {**self.__dict__, "objective": None}
+
+    def __copy__(self):
+        return replace(self)
 
 
 def _snapshot_embedding(embedding, dof, optimization_iters):
@@ -257,6 +276,15 @@ def _handle_nice_params(embedding: np.ndarray, optim_params: dict) -> None:
         negative_gradient_method = kl_divergence_bh
     elif negative_gradient_method in {"fft", "FFT", "interpolation"}:
         negative_gradient_method = kl_divergence_fft
+    elif negative_gradient_method in {"h2", "H2"}:
+        # Raise for invalid settings before the optimization starts
+        dof = optim_params.get("dof", 1)
+        _h2.check_settings(
+            embedding.shape[1],
+            optim_params.get("h2_tol", 1e-3),
+            None if isinstance(dof, str) else dof,
+        )
+        negative_gradient_method = kl_divergence_h2
     else:
         raise ValueError(
             "Unrecognized gradient method. Please choose one of "
@@ -434,14 +462,24 @@ class PartialTSNEEmbedding(_EmbeddingArray):
         using one of the following aliases: ``bh``, ``BH`` or ``barnes-hut``.
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
-        ``FFT`` or ``ìnterpolation``. Alternatively, you can use ``auto`` to
-        approximately select the faster method.
+        ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
+        ``h2`` or ``H2`` uses a hierarchy built on the reference embedding
+        in 1-D, 2-D or 3-D.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
         approximation method. Typical values range from 0.2 to 0.8. The value 0
         indicates that no approximation is to be made and produces exact results
         also producing longer runtime.
+
+    h2_tol: float
+        Only used when ``negative_gradient_method="h2"``. The relative accuracy
+        to which the hierarchical matrix is compressed, between 0 and 1. Lower
+        values provide more accurate gradient estimations at the cost of
+        longer runtime. It is not a bound on the error. At the default 0.001,
+        repulsive forces are typically within 0.1% as a whole. The gradient is
+        what is left of them next to the attractive forces, so its relative error
+        grows where the two nearly cancel.
 
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
@@ -604,15 +642,24 @@ class PartialTSNEEmbedding(_EmbeddingArray):
             can be set using one of the following aliases: ``bh``, ``BH`` or
             ``barnes-hut``. For larger data sets, the FFT accelerated
             interpolation method is more appropriate and can be set using one of
-            the following aliases: ``fft``, ``FFT`` or ``ìnterpolation``.
-            Alternatively, you can use ``auto`` to approximately select the
-            faster method.
+            the following aliases: ``fft``, ``FFT`` or ``interpolation``.
+            ``auto`` chooses between these methods. ``h2`` or ``H2`` uses
+            a hierarchy built on the reference embedding in 1-D, 2-D or 3-D.
 
         theta: float
             This is the trade-off parameter between speed and accuracy of the
             tree approximation method. Typical values range from 0.2 to 0.8. The
             value 0 indicates that no approximation is to be made and produces
             exact results also producing longer runtime.
+
+        h2_tol: float
+            Only used when ``negative_gradient_method="h2"``. The relative accuracy
+            to which the hierarchical matrix is compressed, between 0 and 1. Lower
+            values provide more accurate gradient estimations at the cost of
+            longer runtime. It is not a bound on the error. At the default 0.001,
+            repulsive forces are typically within 0.1% as a whole. The gradient is
+            what is left of them next to the attractive forces, so its relative error
+            grows where the two nearly cancel.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -811,14 +858,24 @@ class TSNEEmbedding(_EmbeddingArray):
         using one of the following aliases: ``bh``, ``BH`` or ``barnes-hut``.
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
-        ``FFT`` or ``ìnterpolation``.A lternatively, you can use ``auto`` to
-        approximately select the faster method.
+        ``FFT`` or ``interpolation``. ``auto`` chooses between these methods.
+        ``h2`` or ``H2`` selects the hierarchical matrix approximation
+        for 1-D, 2-D or 3-D embeddings, including ``transform``.
 
     theta: float
         This is the trade-off parameter between speed and accuracy of the tree
         approximation method. Typical values range from 0.2 to 0.8. The value 0
         indicates that no approximation is to be made and produces exact results
         also producing longer runtime.
+
+    h2_tol: float
+        Only used when ``negative_gradient_method="h2"``. The relative accuracy
+        to which the hierarchical matrix is compressed, between 0 and 1. Lower
+        values provide more accurate gradient estimations at the cost of
+        longer runtime. It is not a bound on the error. At the default 0.001,
+        repulsive forces are typically within 0.1% as a whole. The gradient is
+        what is left of them next to the attractive forces, so its relative error
+        grows where the two nearly cancel.
 
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
@@ -973,6 +1030,10 @@ class TSNEEmbedding(_EmbeddingArray):
 
         return obj
 
+    # The H2 tree that new points are optimized against, see `_get_h2_reference`.
+    # Pickles leave it out, and the class attribute stands in for it.
+    _h2_reference = None
+
     # The gradient descent parameters that determine the interpolation grid
     _INTERP_PARAMS = ("n_interpolation_points", "min_num_intervals", "ints_in_interval")
 
@@ -1058,20 +1119,26 @@ class TSNEEmbedding(_EmbeddingArray):
             resulting in faster convergence.
 
         negative_gradient_method: str
-            Specifies the negative gradient approximation method to use. For
-            smaller data sets, the Barnes-Hut approximation is appropriate and
-            can be set using one of the following aliases: ``bh``, ``BH`` or
-            ``barnes-hut``. For larger data sets, the FFT accelerated
-            interpolation method is more appropriate and can be set using one of
-            the following aliases: ``fft``, ``FFT`` or ``ìnterpolation``.
-            Alternatively, you can use ``auto`` to approximately select the
-            faster method.
+            ``h2`` or ``H2`` selects the hierarchical matrix approximation
+            for 1-D, 2-D or 3-D embeddings. ``auto`` never selects H2. It
+            chooses between Barnes-Hut (``bh``, ``BH``,
+            ``barnes-hut``) for smaller data sets and interpolation (``fft``,
+            ``FFT``, ``interpolation``) for larger ones.
 
         theta: float
             This is the trade-off parameter between speed and accuracy of the
             tree approximation method. Typical values range from 0.2 to 0.8. The
             value 0 indicates that no approximation is to be made and produces
             exact results also producing longer runtime.
+
+        h2_tol: float
+            Only used when ``negative_gradient_method="h2"``. The relative accuracy
+            to which the hierarchical matrix is compressed, between 0 and 1. Lower
+            values provide more accurate gradient estimations at the cost of
+            longer runtime. It is not a bound on the error. At the default 0.001,
+            repulsive forces are typically within 0.1% as a whole. The gradient is
+            what is left of them next to the attractive forces, so its relative error
+            grows where the two nearly cancel.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -1517,6 +1584,13 @@ class TSNEEmbedding(_EmbeddingArray):
         radius = (bounds[0][-1] + box_width - lower[0]) / 2
         return lower + radius, radius
 
+    def _padded_ball(self, padding=0.25):
+        """The center and radius of the ball that `_interpolation_grid_ball` finds in a
+        grid with this padding, for methods without a grid."""
+        lower, upper = np.min(self, axis=0), np.max(self, axis=0)
+        center = np.asarray((lower + upper) / 2)
+        return center, np.max(upper - lower) / 2 * (1 + padding)
+
     # Sentinel marking the start of openTSNE-specific pickle state. The
     # numpy ndarray pickle state is a tuple of opaque values, so we append a
     # single tagged dict as the last element. This lets us evolve the schema
@@ -1719,6 +1793,15 @@ class TSNE(BaseEstimator):
         indicates that no approximation is to be made and produces exact results
         also producing longer runtime. Default is 0.5.
 
+    h2_tol: float
+        Only used when ``negative_gradient_method="h2"``. The relative accuracy
+        to which the hierarchical matrix is compressed, between 0 and 1. Lower
+        values provide more accurate gradient estimations at the cost of
+        longer runtime. It is not a bound on the error. At the default 0.001,
+        repulsive forces are typically within 0.1% as a whole. The gradient is
+        what is left of them next to the attractive forces, so its relative error
+        grows where the two nearly cancel.
+
     n_interpolation_points: int
         Only used when ``negative_gradient_method="fft"`` or its other aliases.
         The number of interpolation points to use within each grid cell for
@@ -1803,8 +1886,12 @@ class TSNE(BaseEstimator):
         using one of the following aliases: ``bh``, ``BH`` or ``barnes-hut``.
         For larger data sets, the FFT accelerated interpolation method is more
         appropriate and can be set using one of the following aliases: ``fft``,
-        ``FFT`` or ``ìnterpolation``. Alternatively, you can use ``auto`` to
+        ``FFT`` or ``interpolation``. Alternatively, you can use ``auto`` to
         approximately select the faster method.
+
+        ``h2`` or ``H2`` selects the hierarchical matrix approximation for 1-D,
+        2-D or 3-D embeddings. ``auto`` never selects H2. During ``transform``, the
+        hierarchy is built only on the fitted points.
 
     callbacks: Union[Callable, List[Callable]]
         Callbacks, which will be run every ``callbacks_every_iters`` iterations.
@@ -1854,6 +1941,7 @@ class TSNE(BaseEstimator):
         callbacks_every_iters=50,
         random_state=None,
         verbose=False,
+        h2_tol=1e-3,
     ):
         self.n_components = n_components
         self.perplexity = perplexity
@@ -1881,6 +1969,7 @@ class TSNE(BaseEstimator):
         self.min_num_intervals = min_num_intervals
         self.ints_in_interval = ints_in_interval
         self.max_num_intervals = max_num_intervals
+        self.h2_tol = h2_tol
 
         # Check if the number of components match the initialization dimension
         if isinstance(initialization, np.ndarray):
@@ -1904,6 +1993,10 @@ class TSNE(BaseEstimator):
 
         self.random_state = random_state
         self.verbose = verbose
+
+    def __setstate__(self, state):
+        # Pickles from before H2 was added have no tolerance
+        super().__setstate__({"h2_tol": 1e-3, **state})
 
     def fit(self, X=None, affinities=None, initialization=None):
         """Fit a t-SNE embedding for a given data set.
@@ -2149,6 +2242,8 @@ class TSNE(BaseEstimator):
             "min_num_intervals": self.min_num_intervals,
             "ints_in_interval": self.ints_in_interval,
             "max_num_intervals": self.max_num_intervals,
+            # H2 params
+            "h2_tol": self.h2_tol,
             "max_grad_norm": self.max_grad_norm,
             "max_step_norm": self.max_step_norm,
             "n_jobs": self.n_jobs,
@@ -2177,6 +2272,71 @@ def _log_normalization_term(P, sum_P, sum_Q, sum_Qi):
     )
 
 
+def _check_dof_grad(reference_embedding, compute_dof_grad):
+    if reference_embedding is not None and compute_dof_grad:
+        raise ValueError(
+            "The dof gradient is only defined when optimizing an embedding "
+            "with respect to itself, not against a reference embedding."
+        )
+
+
+def _add_attraction(
+    gradient,
+    sum_Q,
+    alpha_grad_neg,
+    embedding,
+    P,
+    dof,
+    reference_embedding,
+    should_eval_error,
+    n_jobs,
+    compute_dof_grad,
+    sum_Qi=None,
+):
+    """Complete an objective whose repulsion is known.
+
+    ``gradient`` holds the negative gradient, and the positive one is added to
+    it in place. ``sum_Q`` is the normalization, and ``alpha_grad_neg`` the
+    repulsive term of the dof gradient. New points do not share a
+    normalization, so for them ``sum_Qi`` holds the one of each point, which
+    the KL divergence needs."""
+    if reference_embedding is None:
+        reference_embedding = embedding
+
+    # The compiled code below trusts the indices of `P`
+    if P.shape != (len(embedding), len(reference_embedding)):
+        raise ValueError(
+            "Expected affinities of shape %s, one for each pair of a point and a "
+            "reference point, but got %s."
+            % ((len(embedding), len(reference_embedding)), P.shape)
+        )
+
+    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
+        P.indices,
+        P.indptr,
+        P.data,
+        embedding,
+        reference_embedding,
+        gradient,
+        dof,
+        num_threads=n_jobs,
+        should_eval_error=should_eval_error,
+        compute_dof_grad=compute_dof_grad,
+    )
+
+    # Computing positive gradients summed up only unnormalized q_ijs, so we
+    # have to include the normalization term separately
+    if should_eval_error:
+        kl_divergence_ += _log_normalization_term(P, sum_P, sum_Q, sum_Qi)
+
+    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
+    return GradientResult(
+        error=kl_divergence_,
+        gradient=gradient,
+        dof_grad=dof_grad,
+    )
+
+
 def kl_divergence_bh(
     embedding,
     P,
@@ -2200,6 +2360,7 @@ def kl_divergence_bh(
         #     "generally a bad idea)"
         # )
 
+    _check_dof_grad(reference_embedding, compute_dof_grad)
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
 
     # In the event that we wish to embed new points into an existing embedding
@@ -2210,11 +2371,6 @@ def kl_divergence_bh(
     pairwise_normalization = reference_embedding is None
     if reference_embedding is None:
         reference_embedding = embedding
-    elif compute_dof_grad:
-        raise ValueError(
-            "The dof gradient is only defined when optimizing an embedding "
-            "with respect to itself, not against a reference embedding."
-        )
 
     # New points do not interact, so each one has its own normalization, which
     # the error needs as much as the gradient does
@@ -2237,31 +2393,35 @@ def kl_divergence_bh(
     )
     del tree
 
-    # Compute positive gradient
-    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
-        P.indices,
-        P.indptr,
-        P.data,
-        embedding,
-        reference_embedding,
+    return _add_attraction(
         gradient,
-        dof=dof,
-        num_threads=n_jobs,
+        sum_Q,
+        alpha_grad_neg,
+        embedding,
+        P,
+        dof,
+        reference_embedding,
         should_eval_error=should_eval_error,
+        n_jobs=n_jobs,
         compute_dof_grad=compute_dof_grad,
+        sum_Qi=sum_Qi,
     )
 
-    # Computing positive gradients summed up only unnormalized q_ijs, so we
-    # have to include normalziation term separately
-    if should_eval_error:
-        kl_divergence_ += _log_normalization_term(P, sum_P, sum_Q, sum_Qi)
 
-    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
-    return GradientResult(
-        error=kl_divergence_,
-        gradient=gradient,
-        dof_grad=dof_grad,
-    )
+def _check_interpolation_grid(reference_embedding, dof, fft_params):
+    """Raise unless the grid of a reference is one for this dof and these parameters.
+    Read with another number of interpolation points, it gives wrong forces, or is read
+    beyond its end."""
+    grid_params = reference_embedding.interp_params
+    if (
+        grid_params is None
+        or reference_embedding.interp_dof != dof
+        or any(fft_params.get(name, value) != value for name, value in grid_params.items())
+    ):
+        raise ValueError(
+            "The interpolation grid of the reference embedding was built for another "
+            "`dof` or other parameters, or is missing."
+        )
 
 
 def kl_divergence_fft(
@@ -2275,13 +2435,10 @@ def kl_divergence_fft(
     compute_dof_grad=False,
     **_,
 ):
+    _check_dof_grad(reference_embedding, compute_dof_grad)
+    if reference_embedding is not None:
+        _check_interpolation_grid(reference_embedding, dof, fft_params)
     gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
-
-    if reference_embedding is not None and compute_dof_grad:
-        raise ValueError(
-            "The dof gradient is only defined when optimizing an embedding "
-            "with respect to itself, not against a reference embedding."
-        )
     alpha_grad_neg = 0.0
 
     # As in `kl_divergence_bh`, new points are normalized one by one
@@ -2343,32 +2500,111 @@ def kl_divergence_fft(
     if sum_Qi is not None:
         np.maximum(sum_Qi, np.finfo(np.float64).eps, out=sum_Qi)
 
-    # The positive gradient function needs a reference embedding always
-    if reference_embedding is None:
-        reference_embedding = embedding
-
-    # Compute positive gradient
-    sum_P, kl_divergence_, alpha_grad_pos = _tsne.estimate_positive_gradient_nn(
-        P.indices,
-        P.indptr,
-        P.data,
-        embedding,
-        reference_embedding,
+    return _add_attraction(
         gradient,
+        sum_Q,
+        alpha_grad_neg,
+        embedding,
+        P,
         dof,
-        num_threads=n_jobs,
+        reference_embedding,
         should_eval_error=should_eval_error,
+        n_jobs=n_jobs,
         compute_dof_grad=compute_dof_grad,
+        sum_Qi=sum_Qi,
     )
 
-    if should_eval_error:
-        kl_divergence_ += _log_normalization_term(P, sum_P, sum_Q, sum_Qi)
 
-    dof_grad = alpha_grad_pos - alpha_grad_neg if compute_dof_grad else 0.0
-    return GradientResult(
-        error=kl_divergence_,
-        gradient=gradient,
-        dof_grad=dof_grad,
+def _kl_divergence_fft_of_run(embedding, P, dof, reference_embedding, **kwargs):
+    """``kl_divergence_fft`` for the callbacks of a run that adds new points. They may
+    keep it until the grid of the reference is no longer that of its coordinates."""
+    if reference_embedding.interp_positions_hash != reference_embedding._positions_hash():
+        raise ValueError(
+            "The interpolation grid of the reference embedding was built for other "
+            "coordinates."
+        )
+    return kl_divergence_fft(
+        embedding, P, dof, reference_embedding=reference_embedding, **kwargs
+    )
+
+
+def _accepts_h2_params(objective_function):
+    """Whether a custom objective takes ``h2_params``, by name or among any others."""
+    if objective_function in (kl_divergence_bh, kl_divergence_fft):
+        return False
+    try:
+        parameters = inspect.signature(objective_function).parameters
+    except (TypeError, ValueError):
+        return False
+    return "h2_params" in parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+
+
+def _get_h2_reference(reference_embedding, dof, tolerance, n_jobs):
+    """The H2 tree of a reference embedding, kept on the embedding and built
+    again only if its coordinates, the dof or the tolerance have changed."""
+    reference = getattr(reference_embedding, "_h2_reference", None)
+    if reference is None or not reference.matches(reference_embedding, dof, tolerance):
+        reference = _h2.H2Reference(
+            reference_embedding, dof, tolerance=tolerance, num_threads=n_jobs
+        )
+        # A plain array cannot hold attributes
+        if isinstance(reference_embedding, TSNEEmbedding):
+            reference_embedding._h2_reference = reference
+    return reference
+
+
+def kl_divergence_h2(
+    embedding,
+    P,
+    dof,
+    h2_params,
+    reference_embedding=None,
+    should_eval_error=False,
+    n_jobs=1,
+    compute_dof_grad=False,
+    **_,
+):
+    _check_dof_grad(reference_embedding, compute_dof_grad)
+    gradient = np.zeros_like(embedding, dtype=np.float64, order="C")
+
+    # As in `kl_divergence_bh`, new points are normalized one by one
+    sum_Qi = None
+    if reference_embedding is None:
+        sum_Q, alpha_grad_neg = _h2.estimate_negative_gradient_h2(
+            embedding,
+            gradient,
+            dof=dof,
+            **h2_params,
+            num_threads=n_jobs,
+            compute_dof_grad=compute_dof_grad,
+        )
+    else:
+        # An optimization brings its own, which it has checked once. Otherwise, the
+        # coordinates and the dof have to be those of the attraction below
+        reference = h2_params.get("reference")
+        if reference is None:
+            reference = _get_h2_reference(
+                reference_embedding, dof, h2_params["tolerance"], n_jobs
+            )
+        if should_eval_error:
+            sum_Qi = np.empty(len(embedding))
+        sum_Q = reference.subtract(embedding, gradient, n_jobs, sum_Qi)
+        alpha_grad_neg = 0.0
+
+    return _add_attraction(
+        gradient,
+        sum_Q,
+        alpha_grad_neg,
+        embedding,
+        P,
+        dof,
+        reference_embedding,
+        should_eval_error=should_eval_error,
+        n_jobs=n_jobs,
+        compute_dof_grad=compute_dof_grad,
+        sum_Qi=sum_Qi,
     )
 
 
@@ -2425,6 +2661,7 @@ class gradient_descent:
         callbacks_every_iters=50,
         eval_error_every_iter=50,
         verbose=False,
+        h2_tol=1e-3,
     ):
         """Perform batch gradient descent with momentum and gains.
 
@@ -2503,6 +2740,15 @@ class gradient_descent:
             tree approximation method. Typical values range from 0.2 to 0.8. The
             value 0 indicates that no approximation is to be made and produces
             exact results also producing longer runtime.
+
+        h2_tol: float
+            Only used when ``negative_gradient_method="h2"``. The relative accuracy
+            to which the hierarchical matrix is compressed, between 0 and 1. Lower
+            values provide more accurate gradient estimations at the cost of
+            longer runtime. It is not a bound on the error. At the default 0.001,
+            repulsive forces are typically within 0.1% as a whole. The gradient is
+            what is left of them next to the attractive forces, so its relative error
+            grows where the two nearly cancel.
 
         n_interpolation_points: int
             Only used when ``negative_gradient_method="fft"`` or its other
@@ -2598,8 +2844,14 @@ class gradient_descent:
                     "into an existing embedding: against a fixed reference "
                     "embedding the objective has no interior optimum in dof."
                 )
+            # An explicit `initial_dof` restarts learning from that value with
+            # fresh optimizer state; otherwise learning resumes from the
+            # embedding's current `dof_`
             if initial_dof is not None:
                 _check_initial_dof(initial_dof)
+                dof_ = float(initial_dof)
+            else:
+                dof_ = embedding.dof_ if embedding.dof_ is not None else 1.0
             if np.any(np.asarray(exaggeration) != 1):
                 warnings.warn(
                     "Learning the degrees of freedom (`dof='auto'`) with "
@@ -2617,34 +2869,15 @@ class gradient_descent:
                 % (initial_dof, dof),
                 stacklevel=2,
             )
+        if dof != "auto":
+            dof_ = dof
 
-        if reference_embedding is not None:
-            reference_embedding._drop_outdated_interpolation_grid()
-
-        # The interpolation grid encodes the kernel the new points are optimized
-        # with, and is read with their grid parameters, so it is rebuilt whenever
-        # they use a different dof or different parameters
-        if reference_embedding is not None and objective_function is kl_divergence_fft:
-            grid_params = {
-                "n_interpolation_points": n_interpolation_points,
-                "min_num_intervals": min_num_intervals,
-                "ints_in_interval": ints_in_interval,
-            }
-            if (
-                reference_embedding.interp_coeffs is None
-                or reference_embedding.interp_dof != dof
-                or reference_embedding.interp_params != grid_params
-            ):
-                reference_embedding.prepare_interpolation_grid(dof=dof, **grid_params)
-
-        # If we're running transform and using the interpolation scheme, then we
-        # should limit the range where new points can go to
-        should_limit_range = (
-            reference_embedding is not None
-            and reference_embedding.box_x_lower_bounds is not None
-        )
-        if should_limit_range:
-            clip_center, clip_radius = reference_embedding._interpolation_grid_ball()
+        is_fft = objective_function is kl_divergence_fft
+        is_h2 = objective_function is kl_divergence_h2
+        if is_h2:
+            # Not every dof to start from is one that H2 supports. Raise before the
+            # callbacks or the state of the optimizers know of this run
+            _h2.check_settings(embedding.shape[1], h2_tol, dof_)
 
         bh_params = {"theta": theta}
         fft_params = {
@@ -2653,6 +2886,61 @@ class gradient_descent:
             "ints_in_interval": ints_in_interval,
             "max_num_intervals": max_num_intervals,
         }
+        h2_params = {"tolerance": h2_tol}
+
+        def prepare_reference():
+            """Build what the objective needs of the reference embedding, unless it is
+            there and still up to date. Returns the center and the radius of the range
+            to limit the new points to, or None."""
+            reference_embedding._drop_outdated_interpolation_grid()
+
+            # The interpolation grid encodes the kernel the new points are optimized
+            # with, and is read with their grid parameters, so it is rebuilt whenever
+            # they use a different dof or different parameters
+            if is_fft:
+                grid_params = {
+                    name: fft_params[name] for name in reference_embedding._INTERP_PARAMS
+                }
+                if (
+                    reference_embedding.interp_coeffs is None
+                    or reference_embedding.interp_dof != dof
+                    or reference_embedding.interp_params != grid_params
+                ):
+                    reference_embedding.prepare_interpolation_grid(
+                        dof=dof, **grid_params
+                    )
+
+            # If we're running transform and using the interpolation scheme, then we
+            # should limit the range where new points can go to. H2 has the same limit:
+            # its tree sums the forces on distant points one reference point at a time
+            if is_h2:
+                h2_params["reference"] = _get_h2_reference(
+                    reference_embedding, dof, h2_tol, n_jobs
+                )
+                center, radius = reference_embedding._padded_ball()
+                # A reference without extent gives no scale to limit the range by
+                return (center, radius) if radius > 0 else None
+            if reference_embedding.box_x_lower_bounds is not None:
+                return reference_embedding._interpolation_grid_ball()
+            return None
+
+        # The callbacks may keep theirs, and call it after the reference has changed
+        # or with another dof
+        callback_objective = objective_function
+        if is_h2:
+            callback_objective = partial(
+                objective_function, h2_params={"tolerance": h2_tol}
+            )
+            objective_function = partial(objective_function, h2_params=h2_params)
+        elif _accepts_h2_params(objective_function):
+            # Around the H2 objective, perhaps. Other custom objectives may not accept
+            # any parameters than those below
+            objective_function = partial(
+                objective_function, h2_params={"tolerance": h2_tol}
+            )
+            callback_objective = objective_function
+        elif is_fft and reference_embedding is not None:
+            callback_objective = _kl_divergence_fft_of_run
 
         # Lie about the P values for bigger attraction forces: during the loop,
         # `P` holds the affinities multiplied by `current_exaggeration`. It is
@@ -2667,6 +2955,9 @@ class gradient_descent:
             for callback in callbacks:
                 # Only call function if present on object
                 getattr(callback, "optimization_about_to_start", lambda: ...)()
+
+        # Only now, since they may have changed the reference
+        limits = prepare_reference() if reference_embedding is not None else None
 
         timer = utils.Timer(
             "Running optimization with exaggeration=%s, lr=%s for %d iterations..."
@@ -2683,30 +2974,32 @@ class gradient_descent:
             start_time = time()
 
         if dof == "auto":
-            # An explicit `initial_dof` restarts learning from that value with
-            # fresh optimizer state; otherwise learning resumes from the
-            # embedding's current `dof_`
             if initial_dof is not None:
-                dof_ = float(initial_dof)
                 self.optimizers.pop("dof", None)
-            elif embedding.dof_ is not None:
-                dof_ = embedding.dof_
-            else:
-                dof_ = 1.0
             if "dof" not in self.optimizers:
                 # Cap the gain at 1 to prevent runaway, unrecoverable dof during
                 # exaggerated phases of the optimization
                 self.optimizers["dof"] = DeltaBarDeltaOptimizer(max_gain=1)
             compute_dof_grad = True
         else:
-            dof_ = dof
             compute_dof_grad = False
+
+        objective = partial(
+            callback_objective,
+            bh_params=bh_params,
+            fft_params=fft_params,
+            reference_embedding=reference_embedding,
+            n_jobs=n_jobs,
+            should_eval_error=False,
+            compute_dof_grad=compute_dof_grad,
+        )
 
         initial_iter = getattr(embedding, "optimization_iters_", 0) or 0
 
         # New points may start anywhere, but the interpolation is only valid on the
         # grid, so limit them before the first gradient as well
-        if should_limit_range:
+        if limits is not None:
+            clip_center, clip_radius = limits
             _, clipped = utils.clip_to_ball(
                 embedding, clip_radius, inplace=True, center=clip_center
             )
@@ -2771,6 +3064,7 @@ class gradient_descent:
                         dof_grad=dof_grad,
                         learning_rate=float(learning_rate_schedule[iteration]),
                         momentum=momentum,
+                        objective=objective,
                     )
                     # Continue only if all the callbacks say so
                     should_stop = any(bool(c(state)) for c in callbacks)
@@ -2782,6 +3076,10 @@ class gradient_descent:
                         raise OptimizationInterrupt(
                             error=error, final_embedding=embedding
                         )
+                    # They may have moved the reference, or used it with another dof or
+                    # other parameters
+                    if reference_embedding is not None:
+                        limits = prepare_reference()
 
                 if dof == "auto":
                     # Take one gradient-descent step on log_dof = log(dof), then map
@@ -2815,9 +3113,10 @@ class gradient_descent:
                 if reference_embedding is None:
                     embedding -= np.mean(embedding, axis=0)
 
-                # Limit any new points to the range of the interpolation grid, and zero
+                # Limit any new points to the range around the reference, and zero
                 # out the momentum terms for the points that hit the boundary
-                if should_limit_range:
+                if limits is not None:
+                    clip_center, clip_radius = limits
                     _, clipped = utils.clip_to_ball(
                         embedding, clip_radius, inplace=True, center=clip_center
                     )
@@ -2853,7 +3152,9 @@ class gradient_descent:
             reference_embedding=reference_embedding,
             n_jobs=n_jobs,
             should_eval_error=True,
-            compute_dof_grad=False,
+            # As in the loop: H2 sums in another way with it, within its tolerance, and
+            # the error should not jump where an optimization is continued
+            compute_dof_grad=compute_dof_grad,
         )
 
         return result.error, embedding

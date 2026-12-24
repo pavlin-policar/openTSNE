@@ -70,6 +70,12 @@ jobs:
   - script: flake8 . --count --select=E901,E999,F821,F822,F823 --show-source --statistics
     displayName: 'Check for syntax errors'
 
+  # The H2 extension is written in Rust, which the images have. Python is x64 on every image,
+  # and on a macOS image with an ARM processor Rust does not come with that target
+  - bash: rustup target add x86_64-apple-darwin
+    condition: eq(variables['Agent.OS'], 'Darwin')
+    displayName: 'Install the Rust target of the H2 extension'
+
   - script: pip install -v .
     displayName: 'Install package'
 
@@ -95,5 +101,9 @@ jobs:
     displayName: 'Remove source files from path'
 
   - script: pytest -v
-    timeoutInMinutes: 15
+    timeoutInMinutes: 25
     displayName: 'Run unit tests'
+
+  - script: cargo test --locked --manifest-path rust/Cargo.toml -p h2pack
+    timeoutInMinutes: 25
+    displayName: 'Run the unit tests of the H2 extension'

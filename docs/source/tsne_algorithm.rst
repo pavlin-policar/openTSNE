@@ -159,6 +159,17 @@ So clearly, increasing the number of interpolation points can be problematic, so
 
 By shifting most of the computation onto the interpolation points, we have effectively made the computational complexity dependent on the number of interpolation points :math:`p` rather than :math:`N`. The computational complexity, therefore, reduces to :math:`\mathcal{O}(N)` with respect to :math:`N`.
 
+.. _h2:
+
+H2-matrix t-SNE
+~~~~~~~~~~~~~~~
+
+The third approximation, used with ``negative_gradient_method="h2"``, treats the repulsive forces as products of the matrix of all pairwise kernel values with a few vectors [4]_. As in Barnes-Hut, the embedding is partitioned into a tree of boxes. The interactions between well-separated boxes are compressed into low-rank blocks with nested bases, which makes the matrix an :math:`\mathcal{H}^2` matrix and lets the products run in :math:`\mathcal{O}(N)` time. The ``h2_tol`` parameter sets the relative accuracy to which the blocks are compressed: lower values give more accurate forces at the cost of longer runtime. Embeddings of fewer than 1,000 points are summed directly, and so are larger ones in 3-D while the degrees of freedom are learned: up to about 15,000 points, or more at higher degrees of freedom or a stricter tolerance, but never more than 90,000. There, each iteration has another kernel, and compressing it takes longer than the sums. The implementation in openTSNE is not that of the paper: boxes of the same size share their bases, and most sums run in single precision. The running times and errors reported in the paper do not apply to it.
+
+When adding points with ``transform`` or ``prepare_partial``, H2 builds the tree from the reference embedding alone. Each new point interacts only with the reference points, with its own normalization. The forces from the distant part of the reference vary smoothly within a box of the tree, so they are computed once per box, as a polynomial that every new point in the box evaluates. The tree and its compressed sums are kept on the reference embedding and reused by later calls, until its coordinates, the degrees of freedom or ``h2_tol`` change. As with FFT, new points are kept within a ball around the reference, 25% wider than its longer side. FFT needs this limit, because its grid ends there. H2 could evaluate the forces farther out, but only point by point, and keeps the limit so that both methods place new points in the same range. H2 sums the interactions directly for fewer than 1,000 reference points.
+
+H2 computes bases for boxes of a given size, not for the points in them, and keeps recent ones in memory, also after an optimization has finished. In 3-D, this may take several hundred megabytes. A process should not be forked while one of its threads is evaluating H2 forces: the child process could then wait forever in its first own evaluation. Forking between evaluations works.
+
 Optimization
 ------------
 
@@ -209,3 +220,5 @@ References
 .. [2] Van der Maaten, Laurens. `“Accelerating t-SNE using tree-based algorithms” <http://www.jmlr.org/papers/volume15/vandermaaten14a/vandermaaten14a.pdf>`__, Journal of Machine Learning Research (2014).
 
 .. [3] Linderman, George C., et al. `"Fast interpolation-based t-SNE for improved visualization of single-cell RNA-seq data" <https://www.nature.com/articles/s41592-018-0308-4>`__, Nature Methods (2019).
+
+.. [4] Xing, Xin. `“h2-tsne: Linear-Time t-SNE via H² Matrix-Vector Multiplication” <https://arxiv.org/abs/2612.14547>`__, arXiv:2612.14547 (2026).

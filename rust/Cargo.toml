@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["bindings", "h2pack"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+rayon = "1.10"
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

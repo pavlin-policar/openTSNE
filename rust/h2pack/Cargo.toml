@@ -1,0 +1,11 @@
+[package]
+name = "h2pack"
+description = "H2 matrices of the kernels that t-SNE sums over, after H2Pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon.workspace = true
