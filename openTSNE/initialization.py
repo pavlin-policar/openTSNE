@@ -285,7 +285,12 @@ def median(embedding, neighbors, verbose=False):
 
     """
     with utils.Timer("Calculating meadian initialization...", verbose):
-        positions = np.array(embedding[neighbors], dtype=float)
-        positions[neighbors < 0] = np.nan
-        embedding = np.nanmedian(positions, axis=1)
+        # Integer array indexing gives us a private buffer to partition.
+        positions = np.asarray(embedding[neighbors], dtype=float)
+        missing = neighbors < 0
+        if missing.any() or np.isnan(positions).any():
+            positions[missing] = np.nan
+            embedding = np.nanmedian(positions, axis=1)
+        else:
+            embedding = np.median(positions, axis=1, overwrite_input=True)
     return np.ascontiguousarray(embedding)
