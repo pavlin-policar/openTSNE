@@ -418,8 +418,8 @@ class PerplexityBasedNN(Affinities):
 
     @staticmethod
     def check_perplexity(perplexity, k_neighbors):
-        if perplexity <= 0:
-            raise ValueError("Perplexity must be >=0. %.2f given" % perplexity)
+        if not np.isfinite(perplexity) or perplexity <= 0:
+            raise ValueError("Perplexity must be finite and positive.")
 
         if perplexity > k_neighbors:
             old_perplexity, perplexity = perplexity, k_neighbors / 3
@@ -1344,8 +1344,8 @@ class MultiscaleMixture(Affinities):
 
         usable_perplexities = []
         for perplexity in sorted(perplexities):
-            if perplexity <= 0:
-                raise ValueError("Perplexity must be >=0. %.2f given" % perplexity)
+            if not np.isfinite(perplexity) or perplexity <= 0:
+                raise ValueError("Perplexity must be finite and positive.")
 
             if 3 * perplexity > n_samples - 1:
                 new_perplexity = (n_samples - 1) / 3
