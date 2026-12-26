@@ -557,6 +557,26 @@ class TSNEInitialization(unittest.TestCase):
             )
             self.assertEqual(partial_embedding.shape, (10, 2), init)
 
+    def test_random_initialization_rejects_invalid_n_samples(self):
+        for n_samples in [None, "10", 10.0, [1, 2, 3], (10, 2)]:
+            with self.subTest(n_samples=n_samples):
+                with self.assertRaisesRegex(TypeError, "`n_samples` must be"):
+                    initialization.random(n_samples)
+
+    def test_pca_and_spectral_accept_dense_and_sparse_matrices(self):
+        x = np.abs(self.iris)
+        affinities = PerplexityBasedNN(x, perplexity=5).P
+        for init, dense, sparse, kwargs in [
+            (initialization.pca, x, sp.csr_matrix(x), {"svd_solver": "arpack"}),
+            (initialization.spectral, affinities.toarray(), affinities, {}),
+        ]:
+            with self.subTest(init=init.__name__):
+                np.testing.assert_allclose(
+                    init(dense, random_state=0, **kwargs),
+                    init(sparse, random_state=0, **kwargs),
+                    atol=1e-8,
+                )
+
     def test_same_unoptimized_initializations_for_transform(self):
         """Initializations should be deterministic."""
         x_train, x_test = train_test_split(self.iris, test_size=0.33, random_state=42)

@@ -64,7 +64,7 @@ def random(n_samples, n_components=2, random_state=None, verbose=False):
     Parameters
     ----------
     n_samples: Union[int, np.ndarray, scipy.sparse.spmatrix]
-        The number of samples. Also accepts a data matrix, dense or sparse.
+        The number of samples, or a data matrix with one row per sample.
 
     n_components: int
         The dimension of the embedding space.
@@ -83,8 +83,13 @@ def random(n_samples, n_components=2, random_state=None, verbose=False):
 
     """
     random_state = check_random_state(random_state)
-    if not isinstance(n_samples, numbers.Integral):
+    if isinstance(n_samples, np.ndarray) or sp.issparse(n_samples):
         n_samples = n_samples.shape[0]
+    elif not isinstance(n_samples, numbers.Integral):
+        raise TypeError(
+            "`n_samples` must be an integer, a numpy array or a scipy sparse matrix, "
+            f"but got `{type(n_samples).__name__}`."
+        )
     embedding = random_state.normal(0, 1e-4, (n_samples, n_components))
     return np.ascontiguousarray(embedding)
 
@@ -101,8 +106,9 @@ def pca(
 
     Parameters
     ----------
-    X: np.ndarray
-        The data matrix.
+    X: Union[np.ndarray, scipy.sparse.spmatrix]
+        The data matrix. Sparse matrices require scikit-learn 1.4 or later, and
+        a ``svd_solver`` which supports them, e.g. "arpack".
 
     n_components: int
         The dimension of the embedding space.
@@ -157,13 +163,13 @@ def spectral(
     """Initialize an embedding using the spectral embedding of the KNN graph.
 
     Specifically, we initialize data points by computing the diffusion map on
-    the random walk transition matrix of the weighted graph given by the affiniy
+    the random walk transition matrix of the weighted graph given by the affinity
     matrix.
 
     Parameters
     ----------
-    A: Union[sp.csr_matrix, sp.csc_matrix, ...]
-        The graph adjacency matrix.
+    A: Union[np.ndarray, scipy.sparse.spmatrix]
+        The square, symmetric graph adjacency matrix.
 
     n_components: int
         The dimension of the embedding space.
@@ -239,7 +245,8 @@ def weighted_mean(X, embedding, neighbors, distances, verbose=False):
 
     Parameters
     ----------
-    X: np.ndarray
+    X: Union[np.ndarray, scipy.sparse.spmatrix]
+        The data matrix of the new points. Only its number of rows is used.
     embedding: TSNEEmbedding
     neighbors: np.ndarray
         Neighbors with index ``-1``, which the nearest neighbor search did not

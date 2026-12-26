@@ -1430,7 +1430,7 @@ class TSNEEmbedding(_EmbeddingArray):
         # Random initialization with isotropic normal distribution
         elif initialization == "random":
             embedding = initialization_scheme.random(
-                X, self.shape[1], self.random_state
+                X.shape[0], self.shape[1], self.random_state
             )
         elif initialization == "weighted":
             embedding = initialization_scheme.weighted_mean(
