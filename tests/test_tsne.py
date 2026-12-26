@@ -9,6 +9,7 @@ from typing import Callable, Any, Tuple, Optional
 from unittest.mock import patch, MagicMock
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.spatial.distance import pdist, squareform
 from sklearn import datasets
 from sklearn.metrics import accuracy_score
@@ -599,6 +600,43 @@ class TSNEInitialization(unittest.TestCase):
 
         with self.assertRaises(ValueError, msg="transform::incorrect number of dimensions"):
             embedding.transform(X=self.x, initialization=self.x[:, :4])
+
+    def test_random_initialization_accepts_sparse_data_matrix(self):
+        x = sp.csr_matrix(np.abs(self.x))
+
+        init = initialization.random(x, random_state=0)
+        np.testing.assert_array_equal(
+            init, initialization.random(x.shape[0], random_state=0)
+        )
+
+        embedding = TSNE(
+            early_exaggeration_iter=0, n_iter=5, perplexity=5, random_state=0
+        ).fit(x)
+        for init in self.transform_initializations:
+            partial_embedding = embedding.prepare_partial(
+                x[:10], initialization=init, perplexity=5
+            )
+            self.assertEqual(partial_embedding.shape, (10, 2), init)
+
+    def test_random_initialization_rejects_invalid_n_samples(self):
+        for n_samples in [None, "10", 10.0, [1, 2, 3], (10, 2)]:
+            with self.subTest(n_samples=n_samples):
+                with self.assertRaisesRegex(TypeError, "`n_samples` must be"):
+                    initialization.random(n_samples)
+
+    def test_pca_and_spectral_accept_dense_and_sparse_matrices(self):
+        x = np.abs(self.iris)
+        affinities = PerplexityBasedNN(x, perplexity=5).P
+        for init, dense, sparse, kwargs in [
+            (initialization.pca, x, sp.csr_matrix(x), {"svd_solver": "arpack"}),
+            (initialization.spectral, affinities.toarray(), affinities, {}),
+        ]:
+            with self.subTest(init=init.__name__):
+                np.testing.assert_allclose(
+                    init(dense, random_state=0, **kwargs),
+                    init(sparse, random_state=0, **kwargs),
+                    atol=1e-8,
+                )
 
     def test_same_unoptimized_initializations_for_transform(self):
         """Initializations should be deterministic."""
