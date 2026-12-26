@@ -23,6 +23,8 @@ def rescale(x, inplace=False, target_std=1e-4):
     """
     if not inplace:
         x = np.array(x, copy=True)
+        if np.issubdtype(x.dtype, np.integer):
+            x = x.astype(float)
 
     x /= np.std(x[:, 0]) / target_std
 
@@ -48,6 +50,8 @@ def jitter(x, inplace=False, scale=0.01, random_state=None):
     """
     if not inplace:
         x = np.array(x, copy=True)
+        if np.issubdtype(x.dtype, np.integer):
+            x = x.astype(float)
 
     target_std = np.std(x[:, 0]) * scale
     random_state = check_random_state(random_state)
