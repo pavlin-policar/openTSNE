@@ -102,7 +102,15 @@ def _mark_missing_neighbors(indices, distances, n_samples, library, skip=None):
     if not incomplete.any():
         return indices, distances
 
-    indices, distances = indices.copy(), distances.copy()
+    # The missing-neighbor sentinels require signed indices and floating distances.
+    if np.issubdtype(indices.dtype, np.unsignedinteger):
+        indices = indices.astype(np.int64)
+    else:
+        indices = indices.copy()
+    if np.issubdtype(distances.dtype, np.integer):
+        distances = distances.astype(float)
+    else:
+        distances = distances.copy()
     for i in np.flatnonzero(incomplete):
         row_missing = missing[i]
         found = np.flatnonzero(~row_missing)
